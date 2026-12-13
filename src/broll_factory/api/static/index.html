@@ -20,6 +20,8 @@
   .card { width: min(880px, 100%); margin: 0 auto 18px; background: #15202b; border: 2px solid #26334d; border-radius: 18px; overflow: hidden; }
   .card.active { border-color: #1d9bf0; box-shadow: 0 0 0 3px rgba(29,155,240,0.25); }
   .card video { width: 100%; display: block; background: #000; aspect-ratio: 16 / 9; }
+  .card audio { width: 100%; display: block; background: #0d1626; }
+  .card .waveform { width: 100%; display: block; background: #0d1626; }
   .meta { padding: 14px 18px; }
   .title { font-weight: 600; margin-bottom: 8px; overflow-wrap: anywhere; }
   .chips span { display: inline-block; background: #1d2c44; border-radius: 999px; padding: 2px 10px; margin: 0 6px 6px 0; font-size: 13px; color: #b9d7f5; }
@@ -48,6 +50,10 @@
 </header>
 <div id="layout">
   <main>
+    <div style="display:flex;gap:10px;margin-bottom:12px">
+      <button type="button" id="mode-video-btn" class="mode-btn" data-media-type="video">Vídeos</button>
+      <button type="button" id="mode-sfx-btn" class="mode-btn secondary" data-media-type="sfx">Efeitos Sonoros (SFX)</button>
+    </div>
     <div id="queue-label">Fila do inbox</div>
     <div id="queue"></div>
   </main>
@@ -59,6 +65,14 @@
         <button type="button" class="secondary prefix-btn" data-prefix="tipo:">tipo:</button>
         <button type="button" class="secondary prefix-btn" data-prefix="tema:">tema:</button>
         <button type="button" class="secondary prefix-btn" data-prefix="uso:">uso:</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="sfx:whoosh">sfx:whoosh</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="sfx:pop">sfx:pop</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="sfx:click">sfx:click</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="sfx:impact">sfx:impact</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="sfx:riser">sfx:riser</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="sfx:glitch">sfx:glitch</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="sfx:typing">sfx:typing</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="sfx:notification">sfx:notification</button>
       </div>
       <input type="text" id="tags-input" placeholder="ent:exemplo, tipo:footage">
       <div style="height:10px"></div>
@@ -91,6 +105,15 @@
     <button type="button" id="headline-generate-btn">Gerar B-roll (headline)</button>
     <div id="manual-report"></div>
 
+    <h2>Upload Local</h2>
+    <input type="file" id="upload-file">
+    <div style="height:8px"></div>
+    <input type="text" id="upload-tags" placeholder="tags separadas por vírgula">
+    <div style="height:10px"></div>
+    <button type="button" id="upload-btn">Enviar upload</button>
+    <button type="button" id="seed-sfx-btn" class="secondary">Gerar Pack SFX Inicial (8 efeitos)</button>
+    <div id="upload-report"></div>
+
     <h2>Busca semântica</h2>
     <input type="text" id="search-input" placeholder="Descreva o B-roll...">
     <div style="height:10px"></div>
@@ -111,7 +134,7 @@
   "use strict";
   var queueEl = document.getElementById("queue");
   var tagsInput = document.getElementById("tags-input");
-  var state = { assets: [], activeIndex: 0 };
+  var state = { assets: [], activeIndex: 0, mediaType: "video" };
 
   function activeAsset() {
     return state.assets[state.activeIndex] || null;
@@ -167,27 +190,45 @@
     card.className = "card" + (index === state.activeIndex ? " active" : "");
     card.dataset.assetId = String(asset.id);
 
-    var video = document.createElement("video");
-    video.src = "/media/" + asset.id;
-    if (asset.thumb_path) { video.poster = "/thumbs/" + asset.id; }
-    video.muted = true;
-    video.loop = true;
-    video.playsInline = true;
-    video.setAttribute("muted", "");
-    video.setAttribute("playsinline", "");
-    card.addEventListener("mouseenter", function () {
-      setActive(index);
-      var p = video.play();
-      if (p && p.catch) { p.catch(function () {}); }
-    });
-    card.addEventListener("mouseleave", function () { video.pause(); });
-    card.addEventListener("focusin", function () {
-      setActive(index);
-      var p = video.play();
-      if (p && p.catch) { p.catch(function () {}); }
-    });
-    card.addEventListener("click", function () { setActive(index); });
-    card.appendChild(video);
+    if (asset.media_type === "sfx") {
+      var sfxWrap = document.createElement("div");
+      var waveform = document.createElement("img");
+      waveform.className = "waveform";
+      waveform.src = "/thumbs/" + asset.id;
+      waveform.alt = "Waveform";
+      sfxWrap.appendChild(waveform);
+      var audio = document.createElement("audio");
+      audio.controls = true;
+      audio.preload = "metadata";
+      audio.setAttribute("preload", "metadata");
+      audio.src = "/media/" + asset.id;
+      sfxWrap.appendChild(audio);
+      card.addEventListener("mouseenter", function () { setActive(index); });
+      card.addEventListener("click", function () { setActive(index); });
+      card.appendChild(sfxWrap);
+    } else {
+      var video = document.createElement("video");
+      video.src = "/media/" + asset.id;
+      if (asset.thumb_path) { video.poster = "/thumbs/" + asset.id; }
+      video.muted = true;
+      video.loop = true;
+      video.playsInline = true;
+      video.setAttribute("muted", "");
+      video.setAttribute("playsinline", "");
+      card.addEventListener("mouseenter", function () {
+        setActive(index);
+        var p = video.play();
+        if (p && p.catch) { p.catch(function () {}); }
+      });
+      card.addEventListener("mouseleave", function () { video.pause(); });
+      card.addEventListener("focusin", function () {
+        setActive(index);
+        var p = video.play();
+        if (p && p.catch) { p.catch(function () {}); }
+      });
+      card.addEventListener("click", function () { setActive(index); });
+      card.appendChild(video);
+    }
 
     var meta = document.createElement("div");
     meta.className = "meta";
@@ -249,7 +290,9 @@
   }
 
   async function loadQueue() {
-    var response = await fetch("/api/assets?status=inbox&limit=100");
+    var response = await fetch(
+      "/api/assets?status=inbox&media_type=" + state.mediaType + "&limit=100"
+    );
     if (!response.ok) { throw new Error("HTTP " + response.status); }
     state.assets = await response.json();
     state.activeIndex = 0;
@@ -365,7 +408,8 @@
     var resultsEl = document.getElementById("results");
     resultsEl.replaceChildren();
     var query = document.getElementById("search-input").value;
-    var response = await fetch("/api/search", {
+    var searchUrl = state.mediaType === "sfx" ? "/api/sfx/search" : "/api/search";
+    var response = await fetch(searchUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ query: query, limit: 10 })
@@ -419,6 +463,57 @@
     await loadQueue();
   });
 
+  document.querySelectorAll(".mode-btn").forEach(function (button) {
+    button.addEventListener("click", async function () {
+      state.mediaType = button.getAttribute("data-media-type") || "video";
+      document.getElementById("queue-label").textContent =
+        state.mediaType === "sfx" ? "Fila de SFX (inbox)" : "Fila do inbox";
+      try {
+        await loadQueue();
+      } catch (error) {
+        reportError(error);
+      }
+    });
+  });
+
+  document.getElementById("upload-btn").addEventListener("click", async function () {
+    var reportEl = document.getElementById("upload-report");
+    var fileInput = document.getElementById("upload-file");
+    var file = fileInput.files && fileInput.files[0];
+    if (!file) {
+      reportEl.textContent = "Selecione um arquivo.";
+      return;
+    }
+    var ext = (file.name.split(".").pop() || "").toLowerCase();
+    var audioExts = ["wav", "mp3", "ogg", "flac", "m4a", "aac"];
+    var isAudio = audioExts.indexOf(ext) >= 0;
+    var endpoint = isAudio ? "/api/upload/sfx" : "/api/upload/media";
+    var form = new FormData();
+    form.append("file", file);
+    form.append("tags", document.getElementById("upload-tags").value);
+    if (!isAudio) { form.append("ken_burns", "true"); }
+    try {
+      var response = await fetch(endpoint, { method: "POST", body: form });
+      if (!response.ok) { throw new Error(await response.text()); }
+      reportEl.textContent = "Upload criado no inbox.";
+      await loadQueue();
+    } catch (error) {
+      reportEl.textContent = "Erro no upload: " + error.message;
+    }
+  });
+
+  document.getElementById("seed-sfx-btn").addEventListener("click", async function () {
+    var reportEl = document.getElementById("upload-report");
+    try {
+      var response = await fetch("/api/sfx/seed?auto_approve=true", { method: "POST" });
+      if (!response.ok) { throw new Error(await response.text()); }
+      reportEl.textContent = "Pack SFX inicial gerado (8 efeitos).";
+      await loadQueue();
+    } catch (error) {
+      reportEl.textContent = "Erro no seed SFX: " + error.message;
+    }
+  });
+
   document.addEventListener("keydown", async function (event) {
     var target = event.target;
     var tagName = target && target.tagName ? target.tagName : "";
@@ -427,6 +522,20 @@
     }
     var asset = activeAsset();
     if (!asset) { return; }
+    if (event.code === "Space" && asset.media_type === "sfx") {
+      event.preventDefault();
+      var cardNode = queueEl.querySelector('[data-asset-id="' + asset.id + '"]');
+      var audioEl = cardNode ? cardNode.querySelector("audio") : null;
+      if (audioEl) {
+        if (audioEl.paused) {
+          var playPromise = audioEl.play();
+          if (playPromise && playPromise.catch) { playPromise.catch(function () {}); }
+        } else {
+          audioEl.pause();
+        }
+      }
+      return;
+    }
     if (event.key === "a" || event.key === "A") {
       event.preventDefault();
       approve(asset).catch(reportError);

@@ -15,6 +15,7 @@ from broll_factory.db import AssetRepository, normalize_tag
 from broll_factory.doctor import run_doctor
 from broll_factory.extractors.tweet import TweetData, download_image_as_data_uri
 from broll_factory.extractors.video import search_youtube_urls
+from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import IngestPipeline
 from broll_factory.pipeline.maintenance import (
     backup_database,
@@ -22,10 +23,12 @@ from broll_factory.pipeline.maintenance import (
     reindex_embeddings,
 )
 from broll_factory.pipeline.matcher import (
+    attach_sfx_suggestions,
     group_cues_into_windows,
     match_cues,
     parse_srt,
 )
+from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.renderer import (
     HeadlineCardPayload,
     QuoteCardPayload,
@@ -37,7 +40,11 @@ from broll_factory.render.renderer import (
     render_site_3d,
     render_tweet_card,
 )
-from broll_factory.search.embedder import SemanticSearchEngine, SiglipEmbedder
+from broll_factory.search.embedder import (
+    SemanticSearchEngine,
+    SiglipEmbedder,
+    search_sfx_lexical,
+)
 
 
 def _settings_from_args(args: argparse.Namespace) -> Settings:
@@ -384,6 +391,8 @@ def _cmd_match_script(args: argparse.Namespace) -> int:
             min_score=resolved_min_score,
             allow_intra_video_reuse=bool(args.allow_reuse),
         )
+        if not getattr(args, "no_sfx", False):
+            attach_sfx_suggestions(plan, repo, engine)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"erro ao montar plano: {exc}", file=sys.stderr)
         return 1
@@ -497,6 +506,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             f"dry_run={report.dry_run} orphan_db_rows={len(report.orphan_db_rows)} "
             f"orphan_media_files={len(report.orphan_media_files)} "
             f"orphan_thumb_files={len(report.orphan_thumb_files)} "
+            f"orphan_sfx_files={len(report.orphan_sfx_files)} "
             f"tmp_files_removed={report.tmp_files_removed}"
         )
     return 0
@@ -513,6 +523,196 @@ def _cmd_backup(args: argparse.Namespace) -> int:
         print(f"erro no backup: {exc}", file=sys.stderr)
         return 1
     print(str(dest))
+    return 0
+
+
+def _build_sfx_pipeline(
+    settings: Settings, repo: AssetRepository, no_embed: bool = False
+) -> SfxIngestPipeline:
+    embedder = None if no_embed else SiglipEmbedder(settings)
+    return SfxIngestPipeline(settings, repo, embedder)
+
+
+def _cmd_seed_sfx(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    pipeline = _build_sfx_pipeline(settings, repo, no_embed=bool(args.no_embed))
+    try:
+        records = pipeline.seed_starter_pack(auto_approve=not bool(args.inbox))
+    except (OSError, RuntimeError) as exc:
+        print(f"erro ao gerar pack SFX: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                [record.model_dump(mode="json") for record in records],
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"criados: {len(records)}")
+        for record in records:
+            print(f"#{record.id} {record.title}")
+    return 0
+
+
+def _cmd_ingest_sfx(args: argparse.Namespace) -> int:
+    try:
+        tags = _validate_tags(list(args.tag or []))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    source = str(args.source)
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    pipeline = _build_sfx_pipeline(settings, repo, no_embed=bool(args.no_embed))
+    try:
+        if source.startswith(("http://", "https://")):
+            record = pipeline.ingest_url(
+                source,
+                start_sec=args.start,
+                end_sec=args.end,
+                title=args.title or None,
+                extra_tags=tags,
+                auto_approve=bool(args.approve),
+            )
+            print(f"#{record.id} {record.file_path}")
+            return 0
+        source_path = Path(source)
+        if source_path.is_dir():
+            report = pipeline.ingest_folder(
+                source_path,
+                extra_tags=tags,
+                auto_approve=bool(args.approve),
+            )
+            if getattr(args, "json", False):
+                print(report.model_dump_json())
+            else:
+                print(f"criados: {len(report.created)}")
+                for path, error_type, message in report.errors:
+                    print(f"{path}: {error_type}: {message}", file=sys.stderr)
+            return 0 if not report.errors else 2
+        if source_path.is_file():
+            record = pipeline.ingest_file(
+                source_path,
+                title=args.title or None,
+                extra_tags=tags,
+                auto_approve=bool(args.approve),
+            )
+            print(f"#{record.id} {record.file_path}")
+            return 0
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"erro ao ingerir SFX: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"fonte não encontrada (informe URL http(s):// ou caminho existente): {source}",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _cmd_search_sfx(args: argparse.Namespace) -> int:
+    query = str(args.query)
+    if not query.strip():
+        print("query de busca vazia", file=sys.stderr)
+        return 2
+    try:
+        tags = _validate_tags(list(args.tag or []))
+        prefer_tags = _validate_tags(list(getattr(args, "prefer_tag", []) or []))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    try:
+        if getattr(args, "no_embed", False):
+            hits = search_sfx_lexical(
+                repo,
+                query,
+                tags=tags or None,
+                prefer_tags=prefer_tags or None,
+                limit=int(args.limit),
+            )
+        else:
+            engine = _build_engine(settings, repo)
+            hits = engine.search_sfx(
+                query,
+                tags=tags or None,
+                prefer_tags=prefer_tags or None,
+                limit=int(args.limit),
+            )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        print(f"erro na busca SFX: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps([hit.model_dump(mode="json") for hit in hits], ensure_ascii=False))
+    else:
+        for hit in hits:
+            file_path = hit.asset.file_path if hit.asset is not None else ""
+            print(f"#{hit.asset_id} score={hit.score:.4f} {file_path}")
+        if not hits:
+            print("nenhum resultado")
+    return 0
+
+
+def _cmd_export_fcpxml(args: argparse.Namespace) -> int:
+    srt_path = Path(args.srt)
+    if not srt_path.exists():
+        print(f"arquivo SRT não encontrado: {srt_path}", file=sys.stderr)
+        return 1
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    engine = _build_engine(settings, repo)
+    resolved_min_score = (
+        settings.min_search_score
+        if getattr(args, "min_score", None) is None
+        else float(args.min_score)
+    )
+    try:
+        cues = group_cues_into_windows(parse_srt(srt_path.read_text(encoding="utf-8-sig")))
+        plan = match_cues(cues, engine, min_score=resolved_min_score)
+        if not getattr(args, "no_sfx", False):
+            attach_sfx_suggestions(plan, repo, engine)
+        dest = export_match_plan_fcpxml(
+            plan,
+            Path(args.out),
+            project_name=str(args.project_name),
+            fps=int(args.fps),
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"erro ao exportar FCPXML: {exc}", file=sys.stderr)
+        return 1
+    print(str(dest))
+    return 0
+
+
+def _cmd_mcp_config(args: argparse.Namespace) -> int:
+    if getattr(args, "project_dir", None):
+        project_dir = Path(args.project_dir).resolve()
+    else:
+        project_dir = Path.cwd().resolve()
+    if getattr(args, "use_python", False):
+        command = sys.executable
+        mcp_args = ["-m", "broll_factory.cli", "mcp"]
+    else:
+        command = str(project_dir / "abrir-mcp.bat")
+        mcp_args = []
+    config = {
+        "mcpServers": {
+            "broll-factory": {
+                "command": command,
+                "args": mcp_args,
+                "cwd": str(project_dir),
+            }
+        }
+    }
+    print(json.dumps(config, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -632,6 +832,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("--min-window", type=float, default=2.0)
     p_match.add_argument("--max-window", type=float, default=8.0)
     p_match.add_argument("--allow-reuse", action="store_true")
+    p_match.add_argument("--no-sfx", action="store_true")
     p_match.add_argument("--out", default=None)
     p_match.add_argument("--json", action="store_true")
     p_match.set_defaults(handler=_cmd_match_script)
@@ -671,6 +872,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup = subparsers.add_parser("backup", parents=[common], help="backup do SQLite")
     p_backup.add_argument("--out", required=True)
     p_backup.set_defaults(handler=_cmd_backup)
+
+    p_seed_sfx = subparsers.add_parser(
+        "seed-sfx", parents=[common], help="gerar pack inicial de 8 SFX sintetizados"
+    )
+    p_seed_sfx.add_argument("--inbox", action="store_true")
+    p_seed_sfx.add_argument("--no-embed", action="store_true")
+    p_seed_sfx.add_argument("--json", action="store_true")
+    p_seed_sfx.set_defaults(handler=_cmd_seed_sfx)
+
+    p_ingest_sfx = subparsers.add_parser(
+        "ingest-sfx", parents=[common], help="ingerir SFX de arquivo, pasta ou URL"
+    )
+    p_ingest_sfx.add_argument("source")
+    p_ingest_sfx.add_argument("--tag", action="append", default=[])
+    p_ingest_sfx.add_argument("--start", type=float, default=None)
+    p_ingest_sfx.add_argument("--end", type=float, default=None)
+    p_ingest_sfx.add_argument("--title", default=None)
+    p_ingest_sfx.add_argument("--approve", action="store_true")
+    p_ingest_sfx.add_argument("--no-embed", action="store_true")
+    p_ingest_sfx.add_argument("--json", action="store_true")
+    p_ingest_sfx.set_defaults(handler=_cmd_ingest_sfx)
+
+    p_search_sfx = subparsers.add_parser(
+        "search-sfx", parents=[common], help="buscar efeitos sonoros"
+    )
+    p_search_sfx.add_argument("query")
+    p_search_sfx.add_argument("--tag", action="append", default=[])
+    p_search_sfx.add_argument("--prefer-tag", action="append", default=[], dest="prefer_tag")
+    p_search_sfx.add_argument("--limit", type=int, default=5)
+    p_search_sfx.add_argument("--no-embed", action="store_true")
+    p_search_sfx.add_argument("--json", action="store_true")
+    p_search_sfx.set_defaults(handler=_cmd_search_sfx)
+
+    p_export = subparsers.add_parser(
+        "export-fcpxml", parents=[common], help="exportar plano SRT para FCPXML"
+    )
+    p_export.add_argument("--srt", required=True)
+    p_export.add_argument("--out", required=True)
+    p_export.add_argument("--project-name", default="broll_plan")
+    p_export.add_argument("--fps", type=int, default=30)
+    p_export.add_argument("--min-score", type=float, default=None)
+    p_export.add_argument("--no-sfx", action="store_true")
+    p_export.set_defaults(handler=_cmd_export_fcpxml)
+
+    p_mcp_config = subparsers.add_parser(
+        "mcp-config", parents=[common], help="imprimir JSON de configuração MCP"
+    )
+    p_mcp_config.add_argument("--project-dir", type=Path, default=None)
+    p_mcp_config.add_argument("--use-python", action="store_true")
+    p_mcp_config.set_defaults(handler=_cmd_mcp_config)
 
     p_serve = subparsers.add_parser("serve", parents=[common], help="API + UI local")
     p_serve.add_argument("--host", default=None)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 try:
@@ -10,13 +11,16 @@ except ImportError:  # mcp >= 2 renomeou FastMCP para MCPServer
     from mcp.server.mcpserver import MCPServer as FastMCP
 
 from broll_factory.config import Settings
-from broll_factory.db import AssetRecord, AssetRepository
+from broll_factory.db import AssetNotFoundError, AssetRecord, AssetRepository
+from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
 from broll_factory.pipeline.matcher import (
+    attach_sfx_suggestions,
     group_cues_into_windows,
     match_cues,
     parse_srt,
 )
+from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.search.embedder import (
     Embedder,
     SemanticSearchEngine,
@@ -29,6 +33,7 @@ repo: AssetRepository | None = None
 search_engine: SemanticSearchEngine | None = None
 pipeline: IngestPipeline | None = None
 embedder: Embedder | None = None
+sfx_pipeline: SfxIngestPipeline | None = None
 
 
 class _Context:
@@ -38,11 +43,13 @@ class _Context:
         resolved_repo: AssetRepository,
         resolved_engine: SemanticSearchEngine,
         resolved_pipeline: IngestPipeline,
+        resolved_sfx_pipeline: SfxIngestPipeline | None = None,
     ) -> None:
         self.settings = resolved_settings
         self.repo = resolved_repo
         self.search_engine = resolved_engine
         self.pipeline = resolved_pipeline
+        self.sfx_pipeline = resolved_sfx_pipeline
 
 
 def configure_mcp(
@@ -51,6 +58,7 @@ def configure_mcp(
     search_engine: SemanticSearchEngine | None = None,
     pipeline: IngestPipeline | None = None,
     embedder: Embedder | None = None,
+    sfx_pipeline: SfxIngestPipeline | None = None,
 ) -> _Context:
     """Configura as dependências globais usadas pelas tools (injeção de teste)."""
     globals()["settings"] = settings
@@ -58,11 +66,12 @@ def configure_mcp(
     globals()["search_engine"] = search_engine
     globals()["pipeline"] = pipeline
     globals()["embedder"] = embedder
+    globals()["sfx_pipeline"] = sfx_pipeline
     return _resolve_context()
 
 
 def _resolve_context() -> _Context:
-    global settings, repo, search_engine, pipeline, embedder
+    global settings, repo, search_engine, pipeline, embedder, sfx_pipeline
     resolved_settings = settings if settings is not None else Settings()
     resolved_settings.ensure_dirs()
     resolved_repo = repo if repo is not None else AssetRepository(resolved_settings)
@@ -83,12 +92,24 @@ def _resolve_context() -> _Context:
         if pipeline is not None
         else IngestPipeline(resolved_settings, resolved_repo, resolved_embedder)
     )
+    resolved_sfx_pipeline = (
+        sfx_pipeline
+        if sfx_pipeline is not None
+        else SfxIngestPipeline(resolved_settings, resolved_repo, resolved_embedder)
+    )
     settings = resolved_settings
     repo = resolved_repo
     search_engine = resolved_engine
     pipeline = resolved_pipeline
     embedder = resolved_embedder
-    return _Context(resolved_settings, resolved_repo, resolved_engine, resolved_pipeline)
+    sfx_pipeline = resolved_sfx_pipeline
+    return _Context(
+        resolved_settings,
+        resolved_repo,
+        resolved_engine,
+        resolved_pipeline,
+        resolved_sfx_pipeline,
+    )
 
 
 def _asset_to_dict(asset: Any) -> dict[str, object]:
@@ -99,6 +120,7 @@ def _asset_to_dict(asset: Any) -> dict[str, object]:
             "duration_sec": float(asset.get("duration_sec", 0) or 0),
             "has_alpha": bool(asset.get("has_alpha", False)),
             "tags": list(asset.get("tags") or []),
+            "media_type": asset.get("media_type", "video"),
             "status": asset.get("status"),
             "title": asset.get("title", ""),
             "use_count": asset.get("use_count", 0),
@@ -111,6 +133,7 @@ def _asset_to_dict(asset: Any) -> dict[str, object]:
             "duration_sec": float(asset.duration_sec),
             "has_alpha": bool(asset.has_alpha),
             "tags": list(asset.tags),
+            "media_type": asset.media_type,
             "status": asset.status,
             "title": asset.title,
             "use_count": int(asset.use_count),
@@ -122,6 +145,7 @@ def _asset_to_dict(asset: Any) -> dict[str, object]:
         "duration_sec": float(getattr(asset, "duration_sec", 0) or 0),
         "has_alpha": bool(getattr(asset, "has_alpha", False)),
         "tags": list(getattr(asset, "tags", []) or []),
+        "media_type": getattr(asset, "media_type", "video"),
         "status": getattr(asset, "status", None),
         "title": getattr(asset, "title", ""),
         "use_count": getattr(asset, "use_count", 0),
@@ -260,6 +284,7 @@ def match_script_brolls(
     min_window_sec: float = 2.0,
     max_window_sec: float = 8.0,
     allow_intra_video_reuse: bool = False,
+    include_sfx: bool = True,
 ) -> dict[str, object]:
     """Casa um roteiro SRT com B-rolls locais e retorna o plano (com gaps)."""
     context = _resolve_context()
@@ -279,7 +304,113 @@ def match_script_brolls(
         min_score=resolved_min_score,
         allow_intra_video_reuse=bool(allow_intra_video_reuse),
     )
+    if include_sfx:
+        attach_sfx_suggestions(plan, context.repo, context.search_engine)
     return plan.model_dump(mode="json")
+
+
+@mcp.tool()  # type: ignore[untyped-decorator]
+def search_sfx(
+    query: str,
+    tags: list[str] | None = None,
+    prefer_tags: list[str] | None = None,
+    limit: int = 5,
+) -> list[dict[str, object]]:
+    """Busca efeitos sonoros aprovados no banco local."""
+    context = _resolve_context()
+    hits = context.search_engine.search_sfx(
+        query, tags=tags, prefer_tags=prefer_tags, limit=limit
+    )
+    results: list[dict[str, object]] = []
+    for hit in list(hits):
+        mapped = _hit_to_dict(hit)
+        if mapped is not None:
+            results.append(mapped)
+    return results
+
+
+@mcp.tool()  # type: ignore[untyped-decorator]
+def mark_sfx_used(asset_id: int) -> dict[str, object]:
+    """Marca um SFX como usado (valida ``media_type == "sfx"``)."""
+    context = _resolve_context()
+    record = context.repo.get_asset(int(asset_id))
+    if record is None:
+        raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
+    if record.media_type != "sfx":
+        raise ValueError(f"asset {asset_id} não é SFX (media_type={record.media_type})")
+    return _asset_to_dict(context.repo.mark_used(int(asset_id)))
+
+
+@mcp.tool()  # type: ignore[untyped-decorator]
+def ingest_sfx(
+    source: str,
+    extra_tags: list[str] | None = None,
+    auto_approve: bool = False,
+) -> dict[str, object]:
+    """Ingere SFX de URL, arquivo ou pasta local."""
+    context = _resolve_context()
+    assert context.sfx_pipeline is not None
+    tags = list(extra_tags or [])
+    if str(source).startswith(("http://", "https://")):
+        record = context.sfx_pipeline.ingest_url(
+            str(source), extra_tags=tags, auto_approve=bool(auto_approve)
+        )
+        return _asset_to_dict(record)
+    source_path = Path(str(source))
+    if source_path.is_dir():
+        report = context.sfx_pipeline.ingest_folder(
+            source_path, extra_tags=tags, auto_approve=bool(auto_approve)
+        )
+        return _report_to_dict(report)
+    if source_path.is_file():
+        record = context.sfx_pipeline.ingest_file(
+            source_path, extra_tags=tags, auto_approve=bool(auto_approve)
+        )
+        return _asset_to_dict(record)
+    raise FileNotFoundError(f"fonte SFX não encontrada: {source}")
+
+
+@mcp.tool()  # type: ignore[untyped-decorator]
+def export_timeline_fcpxml(
+    srt_content: str,
+    output_path: str,
+    project_name: str = "broll_plan",
+    fps: int = 30,
+    include_sfx: bool = True,
+    min_score: float | None = None,
+) -> dict[str, object]:
+    """Gera o MatchPlan do SRT e exporta FCPXML com B-rolls + SFX."""
+    context = _resolve_context()
+    resolved_min_score = (
+        context.settings.min_search_score
+        if min_score is None
+        else float(min_score)
+    )
+    cues = group_cues_into_windows(parse_srt(srt_content))
+    plan = match_cues(
+        cues,
+        context.search_engine,
+        min_score=resolved_min_score,
+    )
+    if include_sfx:
+        attach_sfx_suggestions(plan, context.repo, context.search_engine)
+    destination = export_match_plan_fcpxml(
+        plan,
+        Path(output_path),
+        project_name=project_name,
+        fps=int(fps),
+    )
+    return {
+        "output_path": str(destination),
+        "project_name": project_name,
+        "fps": int(fps),
+        "total_cues": int(plan.total_cues),
+        "matched_count": int(plan.matched_count),
+        "gap_count": int(plan.gap_count),
+        "coverage_ratio": float(plan.coverage_ratio),
+        "sfx_count": len(plan.sfx_suggestions),
+        "sfx_suggestions": len(plan.sfx_suggestions),
+    }
 
 
 @mcp.tool()  # type: ignore[untyped-decorator]
@@ -334,14 +465,19 @@ run_server = run_mcp_server
 
 __all__ = [
     "configure_mcp",
+    "export_timeline_fcpxml",
+    "ingest_sfx",
     "ingest_urls",
     "list_entities",
-    "match_script_brolls",
     "mark_broll_used",
+    "mark_sfx_used",
+    "match_script_brolls",
     "mcp",
     "repo",
     "run_mcp_server",
     "search_broll",
     "search_engine",
+    "search_sfx",
     "settings",
+    "sfx_pipeline",
 ]

@@ -15,8 +15,9 @@ from pydantic import BaseModel, Field
 from broll_factory.config import Settings
 
 AssetStatus = Literal["inbox", "approved", "rejected"]
+MediaType = Literal["video", "sfx"]
 
-ALLOWED_TAG_PREFIXES: tuple[str, ...] = ("ent", "tipo", "tema", "uso")
+ALLOWED_TAG_PREFIXES: tuple[str, ...] = ("ent", "tipo", "tema", "uso", "sfx")
 
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
@@ -36,7 +37,11 @@ CREATE TABLE IF NOT EXISTS assets (
     title TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     last_used_at TEXT,
-    use_count INTEGER NOT NULL DEFAULT 0
+    use_count INTEGER NOT NULL DEFAULT 0,
+    media_type TEXT NOT NULL DEFAULT 'video',
+    description TEXT NOT NULL DEFAULT '',
+    lufs REAL,
+    peak_db REAL
 );
 CREATE TABLE IF NOT EXISTS tags (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,6 +119,10 @@ class AssetCreate(BaseModel):
     has_alpha: bool = False
     status: AssetStatus = "inbox"
     title: str = ""
+    media_type: MediaType = "video"
+    description: str = ""
+    lufs: float | None = None
+    peak_db: float | None = None
     created_at: datetime | None = None
     tags: list[str] = Field(default_factory=list)
 
@@ -133,6 +142,10 @@ class AssetRecord(BaseModel):
     has_alpha: bool = False
     status: AssetStatus = "inbox"
     title: str = ""
+    media_type: MediaType = "video"
+    description: str = ""
+    lufs: float | None = None
+    peak_db: float | None = None
     created_at: datetime
     last_used_at: datetime | None = None
     use_count: int = 0
@@ -187,9 +200,26 @@ class AssetRepository:
         return conn
 
     def init_schema(self) -> None:
-        """Cria as tabelas se ainda não existirem (idempotente)."""
+        """Cria as tabelas se ainda não existirem e migra colunas (idempotente)."""
         with closing(self._connect()) as conn:
             conn.executescript(_SCHEMA)
+            columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(assets)").fetchall()
+            }
+            migrations = {
+                "media_type": "TEXT NOT NULL DEFAULT 'video'",
+                "description": "TEXT NOT NULL DEFAULT ''",
+                "lufs": "REAL",
+                "peak_db": "REAL",
+            }
+            for column, ddl in migrations.items():
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE assets ADD COLUMN {column} {ddl}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_media_type_status "
+                "ON assets(media_type, status)"
+            )
             conn.commit()
 
     # -- helpers ---------------------------------------------------------
@@ -221,6 +251,17 @@ class AssetRepository:
         status = str(row["status"])
         if status not in ("inbox", "approved", "rejected"):
             raise ValueError(f"status inválido no banco: {status!r}")
+        keys = set(row.keys())
+
+        def col(name: str, default: object = None) -> object:
+            return row[name] if name in keys else default
+
+        media_type_value = col("media_type", "video")
+        media_type = str(media_type_value or "video")
+        if media_type not in ("video", "sfx"):
+            raise ValueError(f"media_type inválido no banco: {media_type!r}")
+        lufs_value = col("lufs")
+        peak_value = col("peak_db")
         thumb = row["thumb_path"]
         return AssetRecord(
             id=int(row["id"]),
@@ -235,6 +276,10 @@ class AssetRepository:
             has_alpha=bool(int(row["has_alpha"])),
             status=status,  # type: ignore[arg-type]
             title=str(row["title"] or ""),
+            media_type=media_type,  # type: ignore[arg-type]
+            description=str(col("description", "") or ""),
+            lufs=float(lufs_value) if isinstance(lufs_value, (int, float)) else None,
+            peak_db=float(peak_value) if isinstance(peak_value, (int, float)) else None,
             created_at=_parse_dt(str(row["created_at"])) or _now_utc(),
             last_used_at=_parse_dt(
                 str(row["last_used_at"]) if row["last_used_at"] is not None else None
@@ -276,8 +321,9 @@ class AssetRepository:
                 cursor = conn.execute(
                     "INSERT INTO assets (file_path, sha256, thumb_path, source_url, "
                     "source_type, duration_sec, width, height, has_alpha, status, "
-                    "title, created_at, last_used_at, use_count) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)",
+                    "title, created_at, last_used_at, use_count, media_type, "
+                    "description, lufs, peak_db) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)",
                     (
                         str(payload.file_path),
                         sha256,
@@ -291,6 +337,10 @@ class AssetRepository:
                         payload.status,
                         payload.title,
                         _format_dt(created_at),
+                        payload.media_type,
+                        payload.description,
+                        float(payload.lufs) if payload.lufs is not None else None,
+                        float(payload.peak_db) if payload.peak_db is not None else None,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -330,15 +380,21 @@ class AssetRepository:
         tags: Sequence[str] | None = None,
         limit: int = 100,
         offset: int = 0,
+        media_type: MediaType | None = None,
     ) -> list[AssetRecord]:
         normalized_tags = _normalize_tags(list(tags)) if tags else []
         if limit < 0 or offset < 0:
             raise ValueError("limit e offset devem ser >= 0")
+        if media_type is not None and media_type not in ("video", "sfx"):
+            raise ValueError(f"media_type inválido: {media_type!r}")
         clauses: list[str] = []
         params: list[object] = []
         if status is not None:
             clauses.append("a.status = ?")
             params.append(status)
+        if media_type is not None:
+            clauses.append("a.media_type = ?")
+            params.append(media_type)
         for tag in normalized_tags:
             clauses.append(
                 "EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
@@ -423,13 +479,19 @@ class AssetRepository:
         self,
         status: AssetStatus | None = "approved",
         tags: Sequence[str] | None = None,
+        media_type: MediaType | None = None,
     ) -> list[EmbeddingRow]:
         normalized_tags = _normalize_tags(list(tags)) if tags else []
+        if media_type is not None and media_type not in ("video", "sfx"):
+            raise ValueError(f"media_type inválido: {media_type!r}")
         clauses: list[str] = []
         params: list[object] = []
         if status is not None:
             clauses.append("a.status = ?")
             params.append(status)
+        if media_type is not None:
+            clauses.append("a.media_type = ?")
+            params.append(media_type)
         for tag in normalized_tags:
             clauses.append(
                 "EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
@@ -457,6 +519,45 @@ class AssetRepository:
             for row in rows
         ]
 
+    def search_assets_by_text(
+        self,
+        query: str,
+        media_type: MediaType = "sfx",
+        status: AssetStatus = "approved",
+        tags: Sequence[str] | None = None,
+        limit: int = 20,
+    ) -> list[AssetRecord]:
+        """Busca textual case-insensitive em título, descrição e tags."""
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query de busca textual não pode ser vazia")
+        if media_type not in ("video", "sfx"):
+            raise ValueError(f"media_type inválido: {media_type!r}")
+        if limit < 0:
+            raise ValueError("limit deve ser >= 0")
+        if limit == 0:
+            return []
+        terms = [term for term in re.findall(r"[a-z0-9]+", query.lower()) if term]
+        if not terms:
+            return []
+        candidates = self.list_assets(
+            status=status,
+            tags=list(tags) if tags else None,
+            limit=100000,
+            media_type=media_type,
+        )
+        results: list[AssetRecord] = []
+        for asset in candidates:
+            haystacks = [
+                asset.title.lower(),
+                asset.description.lower(),
+                *(tag.lower() for tag in asset.tags),
+            ]
+            if any(term in haystack for term in terms for haystack in haystacks):
+                results.append(asset)
+            if len(results) >= int(limit):
+                break
+        return results
+
     def list_all_tags(self) -> list[str]:
         """Todas as tags cadastradas, ordenadas (apoio a ``list_entities``)."""
         with closing(self._connect()) as conn:
@@ -479,5 +580,6 @@ __all__ = [
     "AssetStatus",
     "DuplicateAssetError",
     "EmbeddingRow",
+    "MediaType",
     "normalize_tag",
 ]

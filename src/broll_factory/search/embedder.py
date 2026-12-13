@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from broll_factory.db import (
     AssetRecord,
     AssetRepository,
     AssetStatus,
+    MediaType,
     normalize_tag,
 )
 
@@ -239,10 +241,24 @@ class SemanticSearchEngine:
         self.embedder = embedder
 
     def index_asset(self, asset_id: int) -> None:
-        """Gera e persiste o embedding da thumbnail do asset."""
+        """Indexa o asset: imagem p/ vídeo, texto (título/descrição/tags) p/ SFX."""
         record = self.repo.get_asset(int(asset_id))
         if record is None:
             raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
+        if record.media_type == "sfx":
+            text = f"{record.title} {record.description} {' '.join(record.tags)}".strip()
+            if not text:
+                raise ValueError(f"asset SFX {asset_id} sem texto para indexação")
+            sfx_vector = _normalize_vector(
+                np.asarray(self.embedder.embed_text(text), dtype=np.float32)
+            )
+            self.repo.upsert_embedding(
+                int(asset_id),
+                str(self.embedder.model_id),
+                sfx_vector.astype(np.float32).tobytes(),
+                dim=int(sfx_vector.size),
+            )
+            return
         if record.thumb_path is None:
             raise FileNotFoundError(
                 f"asset {asset_id} sem thumb_path para indexação"
@@ -275,6 +291,7 @@ class SemanticSearchEngine:
         tag_boost: float = 0.12,
         min_score: float = 0.0,
         virtual_used_at: Mapping[int, datetime] | None = None,
+        media_type: MediaType = "video",
     ) -> list[SearchHit]:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query de busca não pode ser vazia")
@@ -295,7 +312,11 @@ class SemanticSearchEngine:
             return []
         moment = now or datetime.now(UTC)
         tag_list = list(tags) if tags is not None else None
-        rows = self.repo.load_embeddings(status=status, tags=tag_list)
+        if media_type not in ("video", "sfx"):
+            raise ValueError(f"media_type inválido: {media_type!r}")
+        rows = self.repo.load_embeddings(
+            status=status, tags=tag_list, media_type=media_type
+        )
         if not rows:
             return []
         query_vector = _normalize_vector(
@@ -380,9 +401,137 @@ class SemanticSearchEngine:
         return hits
 
 
+    def search_sfx(
+        self,
+        query: str,
+        tags: Sequence[str] | None = None,
+        prefer_tags: Sequence[str] | None = None,
+        limit: int = 5,
+        status: AssetStatus = "approved",
+        min_score: float = 0.0,
+        recency_weight: float = 0.25,
+        cooldown_hours: float = 168.0,
+        virtual_used_at: Mapping[int, datetime] | None = None,
+        now: datetime | None = None,
+    ) -> list[SearchHit]:
+        """Busca SFX: semântica se houver embeddings compatíveis, senão lexical."""
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query de busca SFX não pode ser vazia")
+        sfx_rows = self.repo.load_embeddings(status=status, media_type="sfx")
+        has_compatible = any(
+            row.model_id == self.embedder.model_id for row in sfx_rows
+        )
+        if has_compatible:
+            return self.search(
+                query,
+                tags=tags,
+                prefer_tags=prefer_tags,
+                min_score=float(min_score),
+                limit=limit,
+                status=status,
+                recency_weight=float(recency_weight),
+                cooldown_hours=float(cooldown_hours),
+                virtual_used_at=virtual_used_at,
+                now=now,
+                media_type="sfx",
+            )
+        return search_sfx_lexical(
+            self.repo,
+            query,
+            tags=tags,
+            prefer_tags=prefer_tags,
+            limit=limit,
+            status=status,
+            virtual_used_at=virtual_used_at,
+            now=now,
+        )
+
+
+def _tokenize_text(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", str(text).lower()))
+
+
+def search_sfx_lexical(
+    repo: AssetRepository,
+    query: str,
+    tags: Sequence[str] | None = None,
+    prefer_tags: Sequence[str] | None = None,
+    limit: int = 5,
+    status: AssetStatus = "approved",
+    virtual_used_at: Mapping[int, datetime] | None = None,
+    now: datetime | None = None,
+) -> list[SearchHit]:
+    """Fallback lexical determinístico de SFX (sem embedder/GPU)."""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query de busca SFX não pode ser vazia")
+    if int(limit) < 0:
+        raise ValueError("limit deve ser >= 0")
+    if int(limit) == 0:
+        return []
+    preferred_set = (
+        {normalize_tag(tag) for tag in prefer_tags} if prefer_tags else set()
+    )
+    moment = now or datetime.now(UTC)
+    query_tokens = _tokenize_text(query)
+    candidates = repo.search_assets_by_text(
+        query, media_type="sfx", status=status, tags=tags, limit=100000
+    )
+    scored: list[tuple[float, bool, str, int, float, float, AssetRecord]] = []
+    for asset in candidates:
+        field_tokens = _tokenize_text(asset.title) | _tokenize_text(
+            asset.description
+        )
+        for tag in asset.tags:
+            field_tokens |= _tokenize_text(tag)
+        overlap = len(query_tokens & field_tokens)
+        overlap_ratio = (overlap / len(query_tokens)) if query_tokens else 0.0
+        boost = 0.0
+        if preferred_set:
+            matched_ratio = len(preferred_set & set(asset.tags)) / len(preferred_set)
+            boost = 0.12 * matched_ratio
+        virtual_last = (
+            virtual_used_at.get(int(asset.id)) if virtual_used_at is not None else None
+        )
+        effective_last = _latest_datetime(asset.last_used_at, virtual_last)
+        penalty = 0.0
+        if effective_last is not None:
+            aligned_last = _align_timezone(effective_last, moment)
+            aligned_now = _align_timezone(moment, aligned_last)
+            hours = max(0.0, (aligned_now - aligned_last).total_seconds() / 3600.0)
+            penalty = float(0.25 * math.exp(-hours / 168.0))
+        final_score = overlap_ratio + boost - penalty
+        scored.append(
+            (
+                -final_score,
+                effective_last is not None,
+                _normalized_iso(effective_last),
+                int(asset.id),
+                float(overlap_ratio),
+                float(penalty),
+                asset,
+            )
+        )
+    scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [
+        SearchHit(
+            asset_id=asset_id,
+            score=float(-neg_final),
+            cosine_similarity=float(base_sim),
+            base_similarity=float(base_sim),
+            final_score=float(-neg_final),
+            penalty=float(penalty),
+            asset=asset,
+        )
+        for neg_final, _unused, _iso, asset_id, base_sim, penalty, asset in scored[
+            : int(limit)
+        ]
+    ]
+
+
 __all__ = [
     "Embedder",
     "SiglipEmbedder",
     "SearchHit",
     "SemanticSearchEngine",
+    "search_sfx_lexical",
 ]

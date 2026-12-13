@@ -1,0 +1,300 @@
+"""Pipeline de ingestão de efeitos sonoros (SFX) locais."""
+
+from __future__ import annotations
+
+import contextlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+
+from broll_factory.config import Settings
+from broll_factory.db import AssetCreate, AssetRecord, AssetRepository, normalize_tag
+from broll_factory.extractors.video import VideoExtractionError, _build_ytdlp_auth_args
+from broll_factory.media.audio import (
+    SUPPORTED_AUDIO_EXTENSIONS,
+    generate_waveform_png,
+    normalize_sfx,
+)
+from broll_factory.media.ffmpeg import compute_sha256
+from broll_factory.media.sfx_synth import SFX_PRESETS, synthesize_sfx
+from broll_factory.pipeline.ingest import BatchIngestReport
+from broll_factory.search.embedder import Embedder, SemanticSearchEngine
+
+_TAG_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("sfx:whoosh", ("whoosh", "swoosh", "swish")),
+    ("sfx:pop", ("pop", "bubble")),
+    ("sfx:click", ("click", "tap")),
+    ("sfx:riser", ("riser", "build")),
+    ("sfx:impact", ("impact", "hit", "boom", "thud")),
+    ("sfx:glitch", ("glitch", "static")),
+    ("sfx:typing", ("type", "typing", "keyboard", "key")),
+    ("sfx:notification", ("notif", "ding", "chime", "bell")),
+)
+
+
+def infer_sfx_tags_from_name(name: str) -> list[str]:
+    """Infere tags ``sfx:`` determinísticas do nome/título de um SFX."""
+    normalized = re.sub(r"[^a-z0-9]+", " ", str(name).lower())
+    padded = f" {normalized.strip()} "
+    tags: list[str] = ["tipo:sfx"]
+    for tag, keywords in _TAG_KEYWORDS:
+        if any(keyword in padded for keyword in keywords):
+            tags.append(tag)
+    return tags
+
+
+def _merged_sfx_tags(mandatory: Sequence[str], extra_tags: Sequence[str]) -> list[str]:
+    merged = [normalize_tag(tag) for tag in mandatory]
+    merged.extend(normalize_tag(tag) for tag in extra_tags)
+    return list(dict.fromkeys(merged))
+
+
+class SfxIngestPipeline:
+    """Ingere arquivos, pastas e URLs de áudio como assets ``media_type=sfx``."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        repo: AssetRepository,
+        embedder: Embedder | None = None,
+    ) -> None:
+        self.settings = settings
+        self.repo = repo
+        self.embedder = embedder
+        self.settings.ensure_dirs()
+
+    def _sfx_dir(self) -> Path:
+        sfx_dir = Path(self.settings.sfx_dir or (self.settings.data_dir / "sfx"))
+        sfx_dir.mkdir(parents=True, exist_ok=True)
+        return sfx_dir
+
+    def _thumb_dir(self) -> Path:
+        thumb_dir = Path(
+            self.settings.thumb_dir or (self.settings.data_dir / "thumbs")
+        )
+        thumb_dir.mkdir(parents=True, exist_ok=True)
+        return thumb_dir
+
+    def _tmp_dir(self) -> Path:
+        tmp_dir = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        return tmp_dir
+
+    def ingest_file(
+        self,
+        audio_path: Path,
+        title: str | None = None,
+        description: str = "",
+        extra_tags: Sequence[str] = (),
+        auto_approve: bool = False,
+    ) -> AssetRecord:
+        """Normaliza um arquivo de áudio e registra como SFX no banco."""
+        source = Path(audio_path)
+        if not source.exists():
+            raise FileNotFoundError(f"arquivo de áudio não encontrado: {source}")
+        suffix = source.suffix.lower()
+        if suffix not in SUPPORTED_AUDIO_EXTENSIONS:
+            raise ValueError(
+                f"extensão de áudio não suportada: {suffix or '<sem extensão>'}; "
+                f"esperado uma de {sorted(SUPPORTED_AUDIO_EXTENSIONS)}"
+            )
+        resolved_title = (title or "").strip() or source.stem
+        mandatory = infer_sfx_tags_from_name(f"{source.stem} {resolved_title}")
+        tags = _merged_sfx_tags(mandatory, list(extra_tags))
+
+        work_dir = Path(tempfile.mkdtemp(prefix="sfx-ingest-", dir=str(self._tmp_dir())))
+        try:
+            temp_normalized = work_dir / "normalized.wav"
+            info = normalize_sfx(
+                source,
+                temp_normalized,
+                target_lufs=float(self.settings.sfx_target_lufs),
+                true_peak_db=float(self.settings.sfx_true_peak_db),
+            )
+            sha256 = compute_sha256(temp_normalized)
+            existing = self.repo.get_by_sha256(sha256)
+            if existing is not None:
+                return existing
+            slug = re.sub(r"[^A-Za-z0-9]+", "-", resolved_title).strip("-").lower()
+            stem = f"{slug or 'sfx'}_{sha256[:12]}"
+            final_path = self._sfx_dir() / f"{stem}.wav"
+            if final_path.exists():
+                final_path.unlink()
+            shutil.move(str(temp_normalized), str(final_path))
+            thumb_path = self._thumb_dir() / f"{stem}.png"
+            generate_waveform_png(final_path, thumb_path)
+            payload = AssetCreate(
+                file_path=final_path,
+                sha256=sha256,
+                thumb_path=thumb_path,
+                source_url=None,
+                source_type="sfx",
+                duration_sec=float(info.duration_sec),
+                width=0,
+                height=0,
+                has_alpha=False,
+                status="approved" if auto_approve else "inbox",
+                title=resolved_title,
+                media_type="sfx",
+                description=description or "",
+                lufs=float(info.lufs) if info.lufs is not None else None,
+                peak_db=float(info.peak_db) if info.peak_db is not None else None,
+            )
+            record = self.repo.create_asset(payload, tags=tags)
+            if self.embedder is not None:
+                SemanticSearchEngine(self.repo, self.embedder).index_asset(record.id)
+            return record
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def ingest_folder(
+        self,
+        folder: Path,
+        extra_tags: Sequence[str] = (),
+        auto_approve: bool = False,
+        recursive: bool = True,
+    ) -> BatchIngestReport:
+        """Ingere todos os áudios suportados de uma pasta, sem abortar o lote."""
+        source_dir = Path(folder)
+        if not source_dir.exists():
+            raise FileNotFoundError(f"pasta de SFX não encontrada: {source_dir}")
+        if not source_dir.is_dir():
+            raise NotADirectoryError(f"o caminho não é um diretório: {source_dir}")
+        if recursive:
+            candidates = sorted(source_dir.rglob("*"), key=lambda item: str(item))
+        else:
+            candidates = sorted(source_dir.iterdir(), key=lambda item: str(item))
+        report = BatchIngestReport()
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            if candidate.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
+                continue
+            try:
+                record = self.ingest_file(
+                    candidate,
+                    extra_tags=list(extra_tags),
+                    auto_approve=bool(auto_approve),
+                )
+                report.created.append(record)
+            except Exception as exc:
+                report.errors.append(
+                    (str(candidate), type(exc).__name__, str(exc))
+                )
+        return report
+
+    def ingest_url(
+        self,
+        url: str,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        title: str | None = None,
+        extra_tags: Sequence[str] = (),
+        auto_approve: bool = False,
+    ) -> AssetRecord:
+        """Baixa o áudio de uma URL via yt-dlp e delega para ``ingest_file``."""
+        target_url = str(url).strip()
+        if not target_url:
+            raise ValueError("url não pode ser vazia")
+        if (start_sec is None) != (end_sec is None):
+            raise ValueError("start_sec e end_sec devem ser informados juntos")
+        if start_sec is not None and end_sec is not None and (
+            start_sec < 0 or not start_sec < end_sec
+        ):
+            raise ValueError("esperado 0 <= start_sec < end_sec")
+        work_dir = Path(tempfile.mkdtemp(prefix="sfx-url-", dir=str(self._tmp_dir())))
+        try:
+            auth_args = _build_ytdlp_auth_args(
+                self.settings.ytdlp_cookies_file,
+                self.settings.ytdlp_cookies_from_browser,
+                self.settings.ytdlp_js_runtime,
+            )
+            cmd: list[str] = [
+                sys.executable,
+                "-m",
+                "yt_dlp",
+                "-x",
+                "--audio-format",
+                "wav",
+                *auth_args,
+            ]
+            if start_sec is not None and end_sec is not None:
+                cmd += [
+                    "--download-sections",
+                    f"*{start_sec}-{end_sec}",
+                    "--force-keyframes-at-cuts",
+                ]
+            cmd += [
+                "-o",
+                str(work_dir / "%(title).200B [%(id)s].%(ext)s"),
+                "--print",
+                "after_move:filepath",
+                target_url,
+            ]
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=600,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
+            if result.returncode != 0:
+                detail = result.stderr.strip()[-4000:]
+                raise VideoExtractionError(
+                    f"yt-dlp falhou (exit {result.returncode}): {detail}"
+                )
+            lines = [
+                line.strip() for line in result.stdout.splitlines() if line.strip()
+            ]
+            if not lines:
+                raise VideoExtractionError(
+                    "yt-dlp concluiu sem retornar o caminho do áudio baixado"
+                )
+            downloaded = Path(lines[-1])
+            return self.ingest_file(
+                downloaded,
+                title=title,
+                description="",
+                extra_tags=list(extra_tags),
+                auto_approve=bool(auto_approve),
+            )
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def seed_starter_pack(self, auto_approve: bool = True) -> list[AssetRecord]:
+        """Gera os 8 presets sintetizados de forma idempotente (por sha256)."""
+        records: list[AssetRecord] = []
+        for spec in SFX_PRESETS:
+            work_dir = Path(
+                tempfile.mkdtemp(prefix=f"sfx-seed-{spec.preset}-", dir=str(self._tmp_dir()))
+            )
+            try:
+                raw_path = work_dir / f"{spec.preset}.wav"
+                synthesize_sfx(spec.preset, raw_path)
+                record = self.ingest_file(
+                    raw_path,
+                    title=spec.title,
+                    description=spec.description,
+                    extra_tags=list(spec.tags),
+                    auto_approve=bool(auto_approve),
+                )
+                records.append(record)
+            finally:
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(work_dir, ignore_errors=True)
+        return records
+
+
+__all__ = [
+    "SfxIngestPipeline",
+    "infer_sfx_tags_from_name",
+]

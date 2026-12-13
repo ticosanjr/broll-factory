@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
@@ -23,17 +23,24 @@ from broll_factory.db import (
     AssetRepository,
     AssetStatus,
     DuplicateAssetError,
+    MediaType,
     normalize_tag,
 )
 from broll_factory.doctor import DoctorReport, run_doctor
+from broll_factory.extractors.video import VideoExtractionError
+from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
+from broll_factory.media.ffmpeg import image_to_ken_burns, normalize_video
+from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
 from broll_factory.pipeline.matcher import (
     MatchPlan,
     ScriptCue,
+    attach_sfx_suggestions,
     group_cues_into_windows,
     match_cues,
     parse_srt,
 )
+from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.renderer import (
     HeadlineCardPayload,
     RenderOptions,
@@ -47,6 +54,7 @@ from broll_factory.search.embedder import (
     SearchHit,
     SemanticSearchEngine,
     SiglipEmbedder,
+    search_sfx_lexical,
 )
 
 _STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
@@ -74,6 +82,37 @@ class MatchScriptRequest(BaseModel):
     max_window_sec: float = 8.0
     min_score: float | None = None
     allow_intra_video_reuse: bool = False
+    include_sfx: bool = True
+
+
+class SfxSearchRequest(BaseModel):
+    query: str
+    tags: list[str] | None = None
+    prefer_tags: list[str] | None = None
+    limit: int = 10
+    min_score: float = 0.0
+
+
+class SfxFolderRequest(BaseModel):
+    folder_path: str
+    extra_tags: list[str] = Field(default_factory=list)
+    auto_approve: bool = False
+    recursive: bool = True
+
+
+class SfxUrlRequest(BaseModel):
+    url: str
+    start_sec: float | None = None
+    end_sec: float | None = None
+    title: str | None = None
+    extra_tags: list[str] = Field(default_factory=list)
+    auto_approve: bool = False
+
+
+class ExportFcpxmlRequest(BaseModel):
+    plan: MatchPlan
+    project_name: str = "broll_plan"
+    fps: int = 30
 
 
 class ManualTweetRequest(BaseModel):
@@ -109,6 +148,7 @@ def create_app(
     search_engine: SemanticSearchEngine | None = None,
     pipeline: IngestPipeline | None = None,
     embedder: Embedder | None = None,
+    sfx_pipeline: SfxIngestPipeline | None = None,
 ) -> FastAPI:
     """Cria a aplicação FastAPI com dependências injetáveis (testável)."""
     resolved_settings = settings if settings is not None else Settings()
@@ -131,6 +171,17 @@ def create_app(
         if pipeline is not None
         else IngestPipeline(resolved_settings, resolved_repo, resolved_embedder)
     )
+    if sfx_pipeline is not None:
+        resolved_sfx_pipeline = sfx_pipeline
+    else:
+        sfx_embedder: Embedder | None = None
+        if search_engine is not None:
+            sfx_embedder = search_engine.embedder
+        elif embedder is not None:
+            sfx_embedder = embedder
+        resolved_sfx_pipeline = SfxIngestPipeline(
+            resolved_settings, resolved_repo, sfx_embedder
+        )
 
     app = FastAPI(title="broll-factory", version=__version__)
     app.state.settings = resolved_settings
@@ -138,6 +189,7 @@ def create_app(
     app.state.search_engine = resolved_engine
     app.state.pipeline = resolved_pipeline
     app.state.embedder = resolved_embedder
+    app.state.sfx_pipeline = resolved_sfx_pipeline
 
     def _get_asset_or_404(asset_id: int) -> AssetRecord:
         record = resolved_repo.get_asset(int(asset_id))
@@ -261,10 +313,15 @@ def create_app(
         tags: Annotated[list[str] | None, Query()] = None,
         limit: Annotated[int, Query(ge=0)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
+        media_type: MediaType | None = None,
     ) -> list[AssetRecord]:
         try:
             return resolved_repo.list_assets(
-                status=status, tags=tags, limit=limit, offset=offset
+                status=status,
+                tags=tags,
+                limit=limit,
+                offset=offset,
+                media_type=media_type,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -369,12 +426,15 @@ def create_app(
                 min_window_sec=float(body.min_window_sec),
                 max_window_sec=float(body.max_window_sec),
             )
-            return match_cues(
+            plan = match_cues(
                 windowed,
                 resolved_engine,
                 min_score=resolved_min_score,
                 allow_intra_video_reuse=bool(body.allow_intra_video_reuse),
             )
+            if body.include_sfx:
+                attach_sfx_suggestions(plan, resolved_repo, resolved_engine)
+            return plan
 
         try:
             return await asyncio.to_thread(_run_match)
@@ -432,6 +492,255 @@ def create_app(
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.post("/api/sfx/search", response_model=list[SearchHit])
+    async def search_sfx(body: SfxSearchRequest) -> list[SearchHit]:
+        try:
+            search_sfx_fn = getattr(resolved_engine, "search_sfx", None)
+            hits: list[SearchHit]
+            if callable(search_sfx_fn):
+                hits = search_sfx_fn(
+                    body.query,
+                    tags=body.tags,
+                    prefer_tags=body.prefer_tags,
+                    limit=body.limit,
+                    min_score=float(body.min_score),
+                )
+            else:
+                hits = search_sfx_lexical(
+                    resolved_repo,
+                    body.query,
+                    tags=body.tags,
+                    prefer_tags=body.prefer_tags,
+                    limit=body.limit,
+                    status="approved",
+                )
+            return hits
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sfx/seed", response_model=list[AssetRecord])
+    async def seed_sfx(auto_approve: bool = True) -> list[AssetRecord]:
+        try:
+            return await asyncio.to_thread(
+                resolved_sfx_pipeline.seed_starter_pack, bool(auto_approve)
+            )
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/sfx/ingest-folder", response_model=BatchIngestReport)
+    async def ingest_sfx_folder(body: SfxFolderRequest) -> BatchIngestReport:
+        try:
+            return await asyncio.to_thread(
+                resolved_sfx_pipeline.ingest_folder,
+                Path(body.folder_path),
+                extra_tags=list(body.extra_tags),
+                auto_approve=bool(body.auto_approve),
+                recursive=bool(body.recursive),
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (NotADirectoryError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/sfx/ingest-url", status_code=201, response_model=AssetRecord)
+    async def ingest_sfx_url(body: SfxUrlRequest) -> AssetRecord:
+        try:
+            return await asyncio.to_thread(
+                resolved_sfx_pipeline.ingest_url,
+                body.url,
+                start_sec=body.start_sec,
+                end_sec=body.end_sec,
+                title=body.title,
+                extra_tags=list(body.extra_tags),
+                auto_approve=bool(body.auto_approve),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError, VideoExtractionError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/upload/sfx", status_code=201, response_model=AssetRecord)
+    async def upload_sfx(
+        file: Annotated[UploadFile, File()],
+        title: str = Form(default=""),
+        description: str = Form(default=""),
+        tags: str = Form(default=""),
+        auto_approve: bool = Form(default=False),
+    ) -> AssetRecord:
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in SUPPORTED_AUDIO_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"extensão de áudio não suportada: {suffix or '<sem extensão>'}",
+            )
+        content = await file.read()
+        if len(content) > 50 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="arquivo excede 50 MB")
+        parsed_tags = [part.strip() for part in tags.replace(",", " ").split() if part.strip()]
+        validated_tags = _validate_extra_tags(parsed_tags)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="upload-sfx-",
+                suffix=suffix,
+                dir=str(_tmp_dir()),
+                delete=False,
+            ) as handle:
+                handle.write(content)
+                temp_path = Path(handle.name)
+            return await asyncio.to_thread(
+                resolved_sfx_pipeline.ingest_file,
+                temp_path,
+                title=title or None,
+                description=description,
+                extra_tags=validated_tags,
+                auto_approve=bool(auto_approve),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
+            await file.close()
+
+    @app.post("/api/upload/media", status_code=201, response_model=AssetRecord)
+    async def upload_media(
+        file: Annotated[UploadFile, File()],
+        tags: str = Form(default=""),
+        ken_burns: bool = Form(default=True),
+        auto_approve: bool = Form(default=False),
+    ) -> AssetRecord:
+        suffix = Path(file.filename or "").suffix.lower()
+        video_exts = {".mp4", ".mov", ".mkv", ".webm"}
+        image_exts = {".png", ".jpg", ".jpeg", ".webp"}
+        if suffix not in video_exts and suffix not in image_exts:
+            raise HTTPException(
+                status_code=400, detail=f"extensão de mídia não suportada: {suffix}"
+            )
+        parsed_tags = [part.strip() for part in tags.replace(",", " ").split() if part.strip()]
+        validated_tags = _validate_extra_tags(parsed_tags)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="upload-media-",
+                suffix=suffix,
+                dir=str(_tmp_dir()),
+                delete=False,
+            ) as handle:
+                temp_path = Path(handle.name)
+                total = 0
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 500 * 1024 * 1024:
+                        raise HTTPException(
+                            status_code=413, detail="arquivo excede 500 MB"
+                        )
+                    handle.write(chunk)
+
+            def _process_upload() -> AssetRecord:
+                assert temp_path is not None
+                work_dir = Path(
+                    tempfile.mkdtemp(prefix="upload-media-", dir=str(_tmp_dir()))
+                )
+                try:
+                    normalized_temp = work_dir / "normalized.mp4"
+                    if suffix in image_exts:
+                        image_to_ken_burns(
+                            temp_path,
+                            normalized_temp,
+                            zoom_end=1.12 if ken_burns else 1.0,
+                            encoder=resolved_settings.video_encoder,
+                        )
+                    else:
+                        normalize_video(
+                            temp_path,
+                            normalized_temp,
+                            encoder=resolved_settings.video_encoder,
+                        )
+                    merged_tags = list(
+                        dict.fromkeys(
+                            ["tipo:footage", "uso:fullscreen", *validated_tags]
+                        )
+                    )
+                    record = _register_manual_file(
+                        normalized_temp,
+                        Path(file.filename or "media").stem,
+                        "video",
+                        Path(file.filename or "media").stem,
+                        merged_tags,
+                    )
+                    if auto_approve and record.status != "approved":
+                        record = resolved_repo.set_status(record.id, "approved")
+                    return record
+                finally:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+
+            return await asyncio.to_thread(_process_upload)
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
+            await file.close()
+
+    @app.post("/api/export/fcpxml")
+    async def export_fcpxml(body: ExportFcpxmlRequest) -> Response:
+        if int(body.plan.total_cues) <= 0:
+            raise HTTPException(status_code=400, detail="plan vazio: nada para exportar")
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="export-fcpxml-",
+                suffix=".fcpxml",
+                dir=str(_tmp_dir()),
+                delete=False,
+            ) as handle:
+                temp_path = Path(handle.name)
+            await asyncio.to_thread(
+                export_match_plan_fcpxml,
+                body.plan,
+                temp_path,
+                project_name=body.project_name,
+                fps=int(body.fps),
+            )
+            content = temp_path.read_bytes()
+            safe_name = (
+                str(body.project_name).replace('"', "_").replace("/", "_").strip()
+                or "broll_plan"
+            )
+            return Response(
+                content=content,
+                media_type="application/xml",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{safe_name}.fcpxml"'
+                },
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
+
     @app.get("/media/{asset_id}", include_in_schema=False)
     async def asset_media(asset_id: int) -> FileResponse:
         record = _get_asset_or_404(asset_id)
@@ -460,11 +769,15 @@ def create_app(
 
 
 __all__ = [
+    "ExportFcpxmlRequest",
     "IngestRequest",
     "ManualHeadlineRequest",
     "ManualTweetRequest",
     "MatchScriptRequest",
     "SearchRequest",
+    "SfxFolderRequest",
+    "SfxSearchRequest",
+    "SfxUrlRequest",
     "TagsUpdate",
     "create_app",
 ]

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "broll-factory"
-version = "0.2.0"
+version = "0.3.0"
 description = "Plataforma local custo 0 para biblioteca de B-rolls: SQLite + busca semântica SigLIP, motor HTML determinístico para vídeo, extratores yt-dlp/PySceneDetect, UI de aprovação, API FastAPI e servidor MCP"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,6 +20,7 @@ dependencies = [
     "yt-dlp>=2024.5",
     "scenedetect[opencv]>=0.6.3",
     "fastapi>=0.111",
+    "python-multipart>=0.0.9",
     "uvicorn[standard]>=0.30",
     "mcp>=1.2,<3",
 ]

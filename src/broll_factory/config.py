@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     ytdlp_js_runtime: str | None = None
     default_alpha_format: AlphaFormatChoice = "mov"
     min_search_score: float = Field(default=0.22, ge=0.0, le=1.0)
+    sfx_dir: Path | None = None
+    sfx_target_lufs: float = Field(default=-16.0, ge=-36.0, le=-6.0)
+    sfx_true_peak_db: float = Field(default=-1.5, ge=-6.0, le=0.0)
 
     @field_validator("ytdlp_cookies_file", mode="before")
     @classmethod
@@ -68,6 +71,8 @@ class Settings(BaseSettings):
             self.thumb_dir = self.data_dir / "thumbs"
         if self.tmp_dir is None:
             self.tmp_dir = self.data_dir / "tmp"
+        if self.sfx_dir is None:
+            self.sfx_dir = self.data_dir / "sfx"
         if self.twitterapi_io_key is not None and not self.twitterapi_io_key.strip():
             self.twitterapi_io_key = None
         if self.ytdlp_cookies_from_browser is not None and (
@@ -100,7 +105,7 @@ class Settings(BaseSettings):
 
     def all_dirs(self) -> list[Path]:
         dirs = [self.data_dir]
-        for derived in (self.media_dir, self.thumb_dir, self.tmp_dir):
+        for derived in (self.media_dir, self.thumb_dir, self.tmp_dir, self.sfx_dir):
             if derived is not None:
                 dirs.append(derived)
         return dirs

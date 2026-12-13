@@ -10,7 +10,14 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from broll_factory.search.embedder import SearchHit, SemanticSearchEngine
+from broll_factory.db import AssetRecord, AssetRepository
+from broll_factory.search.embedder import (
+    SearchHit,
+    SemanticSearchEngine,
+    _latest_datetime,
+    _normalized_iso,
+    search_sfx_lexical,
+)
 
 _TIMESTAMP_RE = re.compile(
     r"(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s+-->\s+(\d+):(\d{2}):(\d{2})[,.](\d{1,3})"
@@ -65,6 +72,19 @@ class GapSlot(BaseModel):
     best_similarity: float | None = None
 
 
+class SfxSuggestion(BaseModel):
+    """SFX sugerido para o início de um slot casado."""
+
+    cue_index: int
+    start_sec: float
+    trigger_reason: str
+    asset_id: int
+    file_path: str
+    duration_sec: float
+    tags: list[str]
+    score: float
+
+
 class MatchPlan(BaseModel):
     """Plano completo de casamento roteiro→B-rolls."""
 
@@ -73,6 +93,7 @@ class MatchPlan(BaseModel):
     gap_count: int
     coverage_ratio: float
     matched: list[MatchedSlot] = Field(default_factory=list)
+    sfx_suggestions: list[SfxSuggestion] = Field(default_factory=list)
     gaps: list[GapSlot] = Field(default_factory=list)
 
 
@@ -306,11 +327,174 @@ def match_cues(
     )
 
 
+_SFX_TAGS_BY_BROLL_TAG: dict[str, tuple[str, ...]] = {
+    "tipo:tweet": ("sfx:pop", "sfx:notification"),
+    "tipo:tweet-video": ("sfx:pop", "sfx:notification"),
+    "tipo:site3d": ("sfx:whoosh",),
+    "tipo:headline": ("sfx:impact", "sfx:whoosh"),
+    "tipo:quote": ("sfx:click", "sfx:pop"),
+    "tipo:kenburns": ("sfx:whoosh",),
+}
+
+
+def _desired_sfx_tags(slot: MatchedSlot) -> tuple[list[str], str]:
+    desired: list[str] = []
+    trigger_tag = ""
+    for tag in slot.tags:
+        mapped = _SFX_TAGS_BY_BROLL_TAG.get(tag)
+        if not mapped:
+            continue
+        if not trigger_tag:
+            trigger_tag = tag
+        for sfx_tag in mapped:
+            if sfx_tag not in desired:
+                desired.append(sfx_tag)
+    return desired, trigger_tag
+
+
+def _approved_sfx_pool(repo: AssetRepository) -> list[AssetRecord]:
+    try:
+        return list(
+            repo.list_assets(status="approved", media_type="sfx", limit=100000)
+        )
+    except TypeError:
+        return [
+            asset
+            for asset in repo.list_assets(status="approved", limit=100000)
+            if getattr(asset, "media_type", "video") == "sfx"
+        ]
+
+
+def attach_sfx_suggestions(
+    plan: MatchPlan,
+    repo: AssetRepository,
+    search_engine: SemanticSearchEngine | None = None,
+    min_gap_sec: float = 3.0,
+    now: datetime | None = None,
+) -> MatchPlan:
+    """Anexa sugestões de SFX aos slots casados, com rotação anti-repetição."""
+    if float(min_gap_sec) < 0:
+        raise ValueError("min_gap_sec deve ser >= 0")
+    pool = _approved_sfx_pool(repo)
+    if not pool:
+        return plan
+    pool_by_id = {int(asset.id): asset for asset in pool}
+    ref_now = now or datetime.now(UTC)
+    virtual_used: dict[int, datetime] = {}
+    suggestions: list[SfxSuggestion] = []
+    last_sfx_start: float | None = None
+
+    def effective_used(asset: AssetRecord) -> datetime | None:
+        return _latest_datetime(asset.last_used_at, virtual_used.get(int(asset.id)))
+
+    for slot in sorted(plan.matched, key=lambda item: float(item.start_sec)):
+        if (
+            last_sfx_start is not None
+            and float(slot.start_sec) - float(last_sfx_start) < float(min_gap_sec)
+        ):
+            continue
+        desired, trigger_tag = _desired_sfx_tags(slot)
+        if not desired:
+            continue
+        chosen_asset: AssetRecord | None = None
+        chosen_score: float | None = None
+        if search_engine is not None:
+            try:
+                hits = search_engine.search_sfx(
+                    slot.query,
+                    prefer_tags=desired,
+                    limit=10,
+                    status="approved",
+                    virtual_used_at=dict(virtual_used),
+                    now=ref_now,
+                )
+            except AttributeError:
+                hits = []
+            for hit in hits:
+                candidate = pool_by_id.get(int(hit.asset_id))
+                if candidate is not None and any(
+                    tag in candidate.tags for tag in desired
+                ):
+                    chosen_asset = candidate
+                    chosen_score = float(hit.score)
+                    break
+        if chosen_asset is None and search_engine is None:
+            try:
+                lexical_hits = search_sfx_lexical(
+                    repo,
+                    slot.query,
+                    prefer_tags=desired,
+                    limit=10,
+                    status="approved",
+                    virtual_used_at=dict(virtual_used),
+                    now=ref_now,
+                )
+            except ValueError:
+                lexical_hits = []
+            for hit in lexical_hits:
+                candidate = pool_by_id.get(int(hit.asset_id))
+                if candidate is not None and any(
+                    tag in candidate.tags for tag in desired
+                ):
+                    chosen_asset = candidate
+                    chosen_score = float(hit.score)
+                    break
+        if chosen_asset is None:
+            candidates = [
+                asset
+                for asset in pool
+                if any(tag in asset.tags for tag in desired)
+            ]
+            if not candidates:
+                continue
+
+            best_key: tuple[bool, str, int, int] | None = None
+            for candidate_asset in candidates:
+                matched_count = sum(
+                    1 for tag in desired if tag in candidate_asset.tags
+                )
+                candidate_effective = effective_used(candidate_asset)
+                candidate_key = (
+                    candidate_effective is not None,
+                    _normalized_iso(candidate_effective),
+                    -matched_count,
+                    int(candidate_asset.id),
+                )
+                if best_key is None or candidate_key < best_key:
+                    best_key = candidate_key
+                    chosen_asset = candidate_asset
+        assert chosen_asset is not None
+        matched_tags = [tag for tag in desired if tag in chosen_asset.tags]
+        score = (
+            float(chosen_score)
+            if chosen_score is not None
+            else (len(matched_tags) / len(desired) if desired else 0.0)
+        )
+        suggestions.append(
+            SfxSuggestion(
+                cue_index=int(slot.cue_index),
+                start_sec=float(slot.start_sec),
+                trigger_reason=f"{matched_tags[0] if matched_tags else 'sfx'} para {trigger_tag}",
+                asset_id=int(chosen_asset.id),
+                file_path=str(chosen_asset.file_path),
+                duration_sec=float(chosen_asset.duration_sec),
+                tags=list(chosen_asset.tags),
+                score=float(score),
+            )
+        )
+        virtual_used[int(chosen_asset.id)] = ref_now
+        last_sfx_start = float(slot.start_sec)
+    plan.sfx_suggestions = suggestions
+    return plan
+
+
 __all__ = [
     "GapSlot",
     "MatchPlan",
     "MatchedSlot",
     "ScriptCue",
+    "SfxSuggestion",
+    "attach_sfx_suggestions",
     "build_cues_from_srt",
     "group_cues_into_windows",
     "match_cues",
