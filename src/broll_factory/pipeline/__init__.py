@@ -6,6 +6,8 @@ from broll_factory.pipeline.ingest import (
     IngestPipeline,
     classify_url,
 )
+from broll_factory.pipeline.jobs import JobManager, JobRecord, JobStatus
+from broll_factory.pipeline.maintenance import DhashBackfillReport, backfill_dhashes
 from broll_factory.pipeline.matcher import (
     GapSlot,
     MatchedSlot,
@@ -22,14 +24,19 @@ from broll_factory.pipeline.sfx import SfxIngestPipeline, infer_sfx_tags_from_na
 
 __all__ = [
     "BatchIngestReport",
+    "DhashBackfillReport",
     "GapSlot",
     "IngestPipeline",
+    "JobManager",
+    "JobRecord",
+    "JobStatus",
     "MatchPlan",
     "MatchedSlot",
     "ScriptCue",
     "SfxIngestPipeline",
     "SfxSuggestion",
     "attach_sfx_suggestions",
+    "backfill_dhashes",
     "build_cues_from_srt",
     "classify_url",
     "export_match_plan_fcpxml",

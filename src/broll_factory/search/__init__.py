@@ -5,6 +5,7 @@ from broll_factory.search.embedder import (
     SearchHit,
     SemanticSearchEngine,
     SiglipEmbedder,
+    search_sfx_lexical,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "SearchHit",
     "SemanticSearchEngine",
     "SiglipEmbedder",
+    "search_sfx_lexical",
 ]

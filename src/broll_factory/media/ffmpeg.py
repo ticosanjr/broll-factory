@@ -88,17 +88,17 @@ def require_binary(name: BinaryName) -> str:
     return resolved
 
 
-def _stderr_tail(text: str, limit: int = 4000) -> str:
+def stderr_tail(text: str, limit: int = 4000) -> str:
     cleaned = text.strip()
     return cleaned[-limit:] if len(cleaned) > limit else cleaned
 
 
-def _remove_partial(path: Path) -> None:
+def remove_partial(path: Path) -> None:
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
 
 
-def _run_ffmpeg(cmd: list[str], *, cleanup: Path | None = None) -> None:
+def run_ffmpeg(cmd: list[str], *, cleanup: Path | None = None) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(
             cmd,
@@ -111,19 +111,20 @@ def _run_ffmpeg(cmd: list[str], *, cleanup: Path | None = None) -> None:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         if cleanup is not None:
-            _remove_partial(cleanup)
+            remove_partial(cleanup)
         raise MediaProcessingError(f"falha ao executar {cmd[0]}: {exc}") from exc
     if result.returncode != 0:
         if cleanup is not None:
-            _remove_partial(cleanup)
+            remove_partial(cleanup)
         raise MediaProcessingError(
             f"{cmd[0]} falhou (exit {result.returncode}): "
-            f"{_stderr_tail(result.stderr)}"
+            f"{stderr_tail(result.stderr)}"
         )
+    return result
 
 
 @cache
-def _listed_encoders() -> frozenset[str]:
+def list_ffmpeg_encoders() -> frozenset[str]:
     ffmpeg = require_binary("ffmpeg")
     result = subprocess.run(
         [ffmpeg, "-hide_banner", "-encoders"],
@@ -136,7 +137,7 @@ def _listed_encoders() -> frozenset[str]:
     )
     if result.returncode != 0:
         raise MediaProcessingError(
-            f"ffmpeg -encoders falhou: {_stderr_tail(result.stderr)}"
+            f"ffmpeg -encoders falhou: {stderr_tail(result.stderr)}"
         )
     encoders: set[str] = set()
     for line in result.stdout.splitlines():
@@ -186,7 +187,7 @@ def resolve_h264_encoder(
         return "libx264"
     if preference not in ("auto", "h264_nvenc"):
         raise ValueError(f"preferência de encoder inválida: {preference!r}")
-    listed = "h264_nvenc" in _listed_encoders()
+    listed = "h264_nvenc" in list_ffmpeg_encoders()
     works = listed and _nvenc_encode_works()
     if preference == "h264_nvenc":
         if not works:
@@ -196,6 +197,23 @@ def resolve_h264_encoder(
             )
         return "h264_nvenc"
     return "h264_nvenc" if works else "libx264"
+
+
+def _h264_encode_args(resolved: ResolvedEncoder) -> list[str]:
+    if resolved == "h264_nvenc":
+        return [
+            "-c:v",
+            "h264_nvenc",
+            "-rc",
+            "vbr",
+            "-cq",
+            "19",
+            "-b:v",
+            "0",
+            "-preset",
+            "p4",
+        ]
+    return ["-c:v", "libx264", "-crf", "18", "-preset", "veryfast"]
 
 
 def _parse_frame_rate(value: object) -> float:
@@ -243,7 +261,7 @@ def probe_media(path: Path) -> MediaInfo:
     )
     if result.returncode != 0:
         raise MediaProcessingError(
-            f"ffprobe falhou para {media_path}: {_stderr_tail(result.stderr)}"
+            f"ffprobe falhou para {media_path}: {stderr_tail(result.stderr)}"
         )
     try:
         parsed: object = json.loads(result.stdout)
@@ -361,26 +379,32 @@ def normalize_video(
         "-an",
         "-vf",
         video_filter,
-        "-c:v",
-        resolved,
+        *_h264_encode_args(resolved),
         "-pix_fmt",
         "yuv420p",
         "-movflags",
         "+faststart",
         str(destination),
     ]
-    _run_ffmpeg(cmd, cleanup=destination)
+    run_ffmpeg(cmd, cleanup=destination)
     return probe_media(destination)
 
 
-def extract_middle_frame(video_path: Path, output_png: Path) -> Path:
+def extract_middle_frame(
+    video_path: Path, output_png: Path, duration_sec: float | None = None
+) -> Path:
     """Extrai 1 frame PNG em ``duration/2`` (fallback 0.0 se < 0.2s)."""
     source = Path(video_path)
     destination = Path(output_png)
     if not source.exists():
         raise FileNotFoundError(f"vídeo não encontrado: {source}")
-    info = probe_media(source)
-    seek_sec = info.duration_sec / 2 if info.duration_sec >= 0.2 else 0.0
+    if duration_sec is not None and float(duration_sec) < 0:
+        raise ValueError("duration_sec não pode ser negativo")
+    if duration_sec is not None and float(duration_sec) > 0:
+        effective_duration = float(duration_sec)
+    else:
+        effective_duration = float(probe_media(source).duration_sec)
+    seek_sec = effective_duration / 2 if effective_duration >= 0.2 else 0.0
     ffmpeg = require_binary("ffmpeg")
     destination.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -395,7 +419,7 @@ def extract_middle_frame(video_path: Path, output_png: Path) -> Path:
         "1",
         str(destination),
     ]
-    _run_ffmpeg(cmd, cleanup=destination)
+    run_ffmpeg(cmd, cleanup=destination)
     return destination
 
 
@@ -461,15 +485,14 @@ def image_to_ken_burns(
         "-t",
         f"{duration_sec:.6f}",
         "-an",
-        "-c:v",
-        resolved,
+        *_h264_encode_args(resolved),
         "-pix_fmt",
         "yuv420p",
         "-movflags",
         "+faststart",
         str(destination),
     ]
-    _run_ffmpeg(cmd, cleanup=destination)
+    run_ffmpeg(cmd, cleanup=destination)
     return probe_media(destination)
 
 
@@ -490,7 +513,7 @@ def _read_stderr_tail(handle: BufferedIOBase) -> str:
         content = handle.read()
     except OSError:
         return ""
-    return _stderr_tail(content.decode("utf-8", errors="replace"))
+    return stderr_tail(content.decode("utf-8", errors="replace"))
 
 
 def encode_png_stream(
@@ -525,8 +548,7 @@ def encode_png_stream(
     if not alpha:
         cmd += [
             "-an",
-            "-c:v",
-            resolve_h264_encoder(encoder),
+            *_h264_encode_args(resolve_h264_encoder(encoder)),
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -577,33 +599,33 @@ def encode_png_stream(
                     proc.stdin.write(bytes(frame))
             except ValueError:
                 _close_and_wait(proc)
-                _remove_partial(destination)
+                remove_partial(destination)
                 raise
             except (BrokenPipeError, OSError) as exc:
                 _close_and_wait(proc)
-                _remove_partial(destination)
+                remove_partial(destination)
                 raise MediaProcessingError(
                     f"falha ao enviar frames para ffmpeg: "
                     f"{_read_stderr_tail(stderr_file)}"
                 ) from exc
             except BaseException:
                 _close_and_wait(proc)
-                _remove_partial(destination)
+                remove_partial(destination)
                 raise
             _close_and_wait(proc)
             if frame_count == 0:
-                _remove_partial(destination)
+                remove_partial(destination)
                 raise ValueError("encode_png_stream recebeu 0 frames")
             if proc.returncode != 0:
                 detail = _read_stderr_tail(stderr_file)
-                _remove_partial(destination)
+                remove_partial(destination)
                 raise MediaProcessingError(
                     f"ffmpeg falhou (exit {proc.returncode}): {detail}"
                 )
         except (OSError, subprocess.TimeoutExpired) as exc:
             if proc is not None:
                 _close_and_wait(proc)
-            _remove_partial(destination)
+            remove_partial(destination)
             raise MediaProcessingError(
                 f"falha ao executar ffmpeg: {exc}"
             ) from exc
@@ -623,8 +645,12 @@ __all__ = [
     "encode_png_stream",
     "extract_middle_frame",
     "image_to_ken_burns",
+    "list_ffmpeg_encoders",
     "normalize_video",
     "probe_media",
+    "remove_partial",
     "require_binary",
     "resolve_h264_encoder",
+    "run_ffmpeg",
+    "stderr_tail",
 ]

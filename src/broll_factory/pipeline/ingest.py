@@ -19,6 +19,7 @@ from broll_factory.db import (
     AssetCreate,
     AssetRecord,
     AssetRepository,
+    format_dhash,
     normalize_tag,
 )
 from broll_factory.extractors.tweet import (
@@ -38,6 +39,7 @@ from broll_factory.media.ffmpeg import (
     normalize_video,
     probe_media,
 )
+from broll_factory.media.quality import compute_dhash, hamming_distance
 from broll_factory.render.renderer import (
     RenderOptions,
     Site3DPayload,
@@ -94,6 +96,13 @@ def _validate_max_duplicate_sim(value: float | None) -> None:
         return
     if isinstance(value, bool) or not (0.0 < float(value) <= 1.0):
         raise ValueError("max_duplicate_sim deve estar no intervalo (0.0, 1.0]")
+
+
+def _validate_max_dhash_distance(value: int | None) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or int(value) < 0:
+        raise ValueError("max_dhash_distance deve ser >= 0")
 
 
 class IngestPipeline:
@@ -156,6 +165,7 @@ class IngestPipeline:
         title: str,
         tags: Sequence[str],
         max_duplicate_sim: float | None = None,
+        max_dhash_distance: int | None = None,
     ) -> AssetRecord:
         source_temp = Path(temp_file)
         if not source_temp.exists():
@@ -179,6 +189,23 @@ class IngestPipeline:
         info = probe_media(final_path)
         thumb_path = thumb_dir / f"{stem}.png"
         extract_middle_frame(final_path, thumb_path)
+        candidate_dhash = compute_dhash(thumb_path)
+        candidate_dhash_hex = format_dhash(candidate_dhash)
+        if max_dhash_distance is not None:
+            for existing_id, existing_hash in self.repo.list_dhashes(
+                media_type="video", statuses=("inbox", "approved")
+            ):
+                if (
+                    hamming_distance(candidate_dhash, existing_hash)
+                    <= int(max_dhash_distance)
+                ):
+                    existing_record = self.repo.get_asset(existing_id)
+                    if existing_record is not None:
+                        with contextlib.suppress(OSError):
+                            final_path.unlink(missing_ok=True)
+                        with contextlib.suppress(OSError):
+                            thumb_path.unlink(missing_ok=True)
+                        return existing_record
         if self.embedder is not None and max_duplicate_sim is not None:
             duplicate_id = self._find_visual_duplicate(
                 thumb_path, float(max_duplicate_sim)
@@ -203,6 +230,7 @@ class IngestPipeline:
             has_alpha=bool(info.has_alpha),
             status="inbox",
             title=title or "",
+            dhash=candidate_dhash_hex,
         )
         record = self.repo.create_asset(payload, tags=list(tags))
         if self.embedder is not None:
@@ -228,6 +256,7 @@ class IngestPipeline:
         alpha: bool,
         prefer_tweet_video: bool = True,
         max_duplicate_sim: float | None = 0.95,
+        max_dhash_distance: int | None = 6,
     ) -> list[AssetRecord]:
         provider = resolve_tweet_provider(self.settings)
         tweet: TweetData = provider.fetch(url)
@@ -259,6 +288,7 @@ class IngestPipeline:
                     title=(tweet.text or "")[:80],
                     tags=video_tags,
                     max_duplicate_sim=max_duplicate_sim,
+                    max_dhash_distance=max_dhash_distance,
                 )
             )
             if not alpha:
@@ -300,6 +330,7 @@ class IngestPipeline:
             title=(tweet.text or "")[:80],
             tags=tags,
             max_duplicate_sim=max_duplicate_sim,
+            max_dhash_distance=max_dhash_distance,
         )
         records.append(record)
         return records
@@ -312,6 +343,7 @@ class IngestPipeline:
         alpha: bool,
         include_ken_burns: bool,
         max_duplicate_sim: float | None = 0.95,
+        max_dhash_distance: int | None = 6,
     ) -> list[AssetRecord]:
         capture_dir = work_dir / "capture"
         capture_dir.mkdir(parents=True, exist_ok=True)
@@ -345,6 +377,7 @@ class IngestPipeline:
                 title=title or url,
                 tags=site_tags,
                 max_duplicate_sim=max_duplicate_sim,
+                max_dhash_distance=max_dhash_distance,
             )
         ]
         if include_ken_burns:
@@ -371,6 +404,7 @@ class IngestPipeline:
                         title=image_path.stem,
                         tags=ken_tags,
                         max_duplicate_sim=max_duplicate_sim,
+                        max_dhash_distance=max_dhash_distance,
                     )
                 )
         return records
@@ -384,6 +418,7 @@ class IngestPipeline:
         start_sec: float | None,
         end_sec: float | None,
         max_duplicate_sim: float | None = 0.95,
+        max_dhash_distance: int | None = 6,
     ) -> list[AssetRecord]:
         download_dir = work_dir / "download"
         downloaded = download_video_section(
@@ -411,6 +446,7 @@ class IngestPipeline:
             title=Path(downloaded).stem,
             tags=tags,
             max_duplicate_sim=max_duplicate_sim,
+            max_dhash_distance=max_dhash_distance,
         )
         return [record]
 
@@ -426,8 +462,10 @@ class IngestPipeline:
         include_ken_burns: bool = False,
         prefer_tweet_video: bool = True,
         max_duplicate_sim: float | None = 0.95,
+        max_dhash_distance: int | None = 6,
     ) -> list[AssetRecord]:
         _validate_max_duplicate_sim(max_duplicate_sim)
+        _validate_max_dhash_distance(max_dhash_distance)
         kind = classify_url(url)
         # Valida tags extras antes de qualquer trabalho custoso (fail-fast).
         _merged_tags([], list(extra_tags))
@@ -441,6 +479,7 @@ class IngestPipeline:
                     bool(alpha),
                     prefer_tweet_video=bool(prefer_tweet_video),
                     max_duplicate_sim=max_duplicate_sim,
+                    max_dhash_distance=max_dhash_distance,
                 )
             if kind == "website":
                 return self._ingest_website(
@@ -450,6 +489,7 @@ class IngestPipeline:
                     bool(alpha),
                     bool(include_ken_burns),
                     max_duplicate_sim=max_duplicate_sim,
+                    max_dhash_distance=max_dhash_distance,
                 )
             return self._ingest_video(
                 url,
@@ -459,6 +499,7 @@ class IngestPipeline:
                 start_sec,
                 end_sec,
                 max_duplicate_sim=max_duplicate_sim,
+                max_dhash_distance=max_dhash_distance,
             )
         finally:
             self._cleanup_dir(work_dir)
@@ -471,8 +512,10 @@ class IngestPipeline:
         auto_approve: bool = False,
         extra_tags: Sequence[str] = (),
         max_duplicate_sim: float | None = 0.95,
+        max_dhash_distance: int | None = 6,
     ) -> list[AssetRecord]:
         _validate_max_duplicate_sim(max_duplicate_sim)
+        _validate_max_dhash_distance(max_dhash_distance)
         entity_tag = normalize_tag(f"ent:{entity_slug}")
         mandatory = [entity_tag, "tipo:footage", "uso:fullscreen"]
         tags = _merged_tags(mandatory, list(extra_tags))
@@ -514,6 +557,7 @@ class IngestPipeline:
                     title=f"{entity_slug} clip {index}",
                     tags=tags,
                     max_duplicate_sim=max_duplicate_sim,
+                    max_dhash_distance=max_dhash_distance,
                 )
                 if auto_approve and record.status != "approved":
                     record = self.repo.set_status(record.id, "approved")
@@ -532,6 +576,7 @@ class IngestPipeline:
         include_ken_burns: bool = False,
         prefer_tweet_video: bool = True,
         max_duplicate_sim: float | None = 0.95,
+        max_dhash_distance: int | None = 6,
     ) -> BatchIngestReport:
         report = BatchIngestReport()
         for url in list(urls):
@@ -545,6 +590,7 @@ class IngestPipeline:
                     include_ken_burns=bool(include_ken_burns),
                     prefer_tweet_video=bool(prefer_tweet_video),
                     max_duplicate_sim=max_duplicate_sim,
+                    max_dhash_distance=max_dhash_distance,
                 )
                 report.created.extend(records)
             except Exception as exc:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import sqlite3
 import subprocess
@@ -12,6 +13,7 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
+import broll_factory.media.audio as audio_module
 from broll_factory.config import Settings
 from broll_factory.db import AssetCreate, AssetRepository, normalize_tag
 from broll_factory.media.audio import (
@@ -20,7 +22,7 @@ from broll_factory.media.audio import (
     normalize_sfx,
     probe_audio,
 )
-from broll_factory.media.ffmpeg import MediaProcessingError
+from broll_factory.media.ffmpeg import MediaProcessingError, run_ffmpeg
 from broll_factory.media.sfx_synth import SFX_PRESETS, synthesize_sfx
 
 EXPECTED_PRESETS = [
@@ -286,6 +288,28 @@ def test_normalize_sfx_silence_fallback(tmp_path: Path) -> None:
     info = normalize_sfx(silence, output)
     assert output.exists()
     assert info.duration_sec > 0.05
+    # Silêncio: loudnorm emite -inf -> métricas devem virar None (nunca -inf).
+    assert info.lufs is None or math.isfinite(info.lufs)
+    assert info.peak_db is None or math.isfinite(info.peak_db)
+
+
+def test_normalize_sfx_single_ffmpeg_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = synthesize_sfx("whoosh", tmp_path / "raw.wav")
+    calls = {"count": 0}
+
+    def counting_run_ffmpeg(
+        cmd: list[str], *, cleanup: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        calls["count"] += 1
+        return run_ffmpeg(cmd, cleanup=cleanup)
+
+    monkeypatch.setattr(audio_module, "run_ffmpeg", counting_run_ffmpeg)
+    info = normalize_sfx(source, tmp_path / "normalized.wav")
+    assert calls["count"] == 1
+    assert info.lufs is None or math.isfinite(info.lufs)
+    assert info.peak_db is None or math.isfinite(info.peak_db)
 
 
 def test_supported_audio_extensions() -> None:

@@ -6,8 +6,8 @@ import json
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
+from conftest import FakeEmbedder
 from PIL import Image
 
 import broll_factory.cli as cli_module
@@ -18,33 +18,6 @@ from broll_factory.media.sfx_synth import synthesize_sfx
 from broll_factory.pipeline.maintenance import garbage_collect
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.search.embedder import SemanticSearchEngine
-
-
-class FakeEmbedder:
-    model_id = "fake-model-v1"
-
-    def embed_image(self, image_path: Path) -> np.ndarray:
-        with Image.open(Path(image_path)) as image:
-            pixel = image.convert("RGB").resize((1, 1)).getpixel((0, 0))
-        assert isinstance(pixel, tuple)
-        vector = np.zeros(8, dtype=np.float32)
-        vector[0] = float(pixel[0]) / 255.0
-        vector[1] = float(pixel[1]) / 255.0
-        vector[2] = float(pixel[2]) / 255.0
-        norm = float(np.linalg.norm(vector))
-        return vector / norm if norm > 0 else vector
-
-    def embed_text(self, text: str) -> np.ndarray:
-        vector = np.zeros(8, dtype=np.float32)
-        lowered = text.lower()
-        if "red" in lowered or "pop" in lowered:
-            vector[0] = 1.0
-        elif "whoosh" in lowered:
-            vector[1] = 1.0
-        else:
-            vector[0] = 1.0
-        norm = float(np.linalg.norm(vector))
-        return (vector / norm).astype(np.float32) if norm > 0 else vector
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -281,8 +254,8 @@ def test_cli_mcp_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     assert "broll-factory" in raw
     config = json.loads(raw)
     server = config["mcpServers"]["broll-factory"]
-    assert server["command"].endswith("abrir-mcp.bat")
-    assert server["args"] == []
+    assert server["command"].endswith("broll-factory.bat")
+    assert server["args"] == ["mcp"]
     assert server["cwd"] == str(tmp_path.resolve())
 
     capsys.readouterr()

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -20,12 +19,13 @@ from broll_factory.config import Settings
 from broll_factory.media.ffmpeg import (
     EncoderUnavailableError,
     FfmpegNotFoundError,
+    MediaProcessingError,
+    list_ffmpeg_encoders,
     resolve_h264_encoder,
 )
 
 CheckStatus = Literal["ok", "warn", "fail"]
 _TIMEOUT_SEC = 10
-_ENCODER_LINE_RE = re.compile(r"^[VAS][A-Z.]{5}$")
 
 
 class CheckResult(BaseModel):
@@ -142,33 +142,15 @@ def _check_h264_nvenc(settings: Settings) -> CheckResult:
 
 def _check_alpha_encoders(settings: Settings) -> CheckResult:
     _ = settings
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        return CheckResult(
-            name="alpha_encoders",
-            status="fail",
-            detail="ffmpeg ausente no PATH",
-            fix_hint="instale o FFmpeg completo (com libvpx e ProRes)",
-        )
     try:
-        result = _run_capture([ffmpeg, "-hide_banner", "-encoders"])
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        listed = list_ffmpeg_encoders()
+    except (FfmpegNotFoundError, MediaProcessingError) as exc:
         return CheckResult(
             name="alpha_encoders",
             status="fail",
             detail=f"falha ao listar encoders: {exc}",
+            fix_hint="instale o FFmpeg completo (com libvpx e ProRes)",
         )
-    if result.returncode != 0:
-        return CheckResult(
-            name="alpha_encoders",
-            status="fail",
-            detail=f"ffmpeg -encoders exit {result.returncode}: {result.stderr.strip()}",
-        )
-    listed: set[str] = set()
-    for line in result.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and _ENCODER_LINE_RE.match(parts[0]):
-            listed.add(parts[1])
     required = ("prores_ks", "libvpx-vp9")
     missing = [name for name in required if name not in listed]
     if missing:

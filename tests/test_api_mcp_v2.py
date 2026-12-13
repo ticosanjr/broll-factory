@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
-import numpy as np
 import pytest
+from conftest import FakeEmbedder, FakePipeline
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -19,52 +18,8 @@ from broll_factory.mcp_server import (
     match_script_brolls,
     search_broll,
 )
-from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
+from broll_factory.pipeline.ingest import IngestPipeline
 from broll_factory.search.embedder import SemanticSearchEngine
-
-
-class FakeEmbedder:
-    model_id = "fake-model-v1"
-
-    def embed_image(self, image_path: Path) -> np.ndarray:
-        with Image.open(Path(image_path)) as image:
-            pixel = image.convert("RGB").resize((1, 1)).getpixel((0, 0))
-        assert isinstance(pixel, tuple)
-        vector = np.zeros(8, dtype=np.float32)
-        vector[0] = float(pixel[0]) / 255.0
-        vector[1] = float(pixel[1]) / 255.0
-        vector[2] = float(pixel[2]) / 255.0
-        norm = float(np.linalg.norm(vector))
-        return vector / norm if norm > 0 else vector
-
-    def embed_text(self, text: str) -> np.ndarray:
-        vector = np.zeros(8, dtype=np.float32)
-        lowered = text.lower()
-        if "red" in lowered:
-            vector[0] = 1.0
-        if "green" in lowered:
-            vector[1] = 1.0
-        if "blue" in lowered:
-            vector[2] = 1.0
-        if not np.any(vector):
-            vector[0] = 1.0
-        norm = float(np.linalg.norm(vector))
-        return (vector / norm).astype(np.float32) if norm > 0 else vector
-
-
-class FakePipeline:
-    embedder = FakeEmbedder()
-
-    def ingest_urls_batch(
-        self,
-        urls: Sequence[str],
-        extra_tags: Sequence[str] = (),
-        alpha: bool = False,
-        **kwargs: object,
-    ) -> BatchIngestReport:
-        _ = (urls, extra_tags, alpha, kwargs)
-        return BatchIngestReport()
-
 
 EnvTuple = tuple[Settings, AssetRepository, SemanticSearchEngine, FakePipeline, TestClient]
 

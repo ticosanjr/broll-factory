@@ -13,8 +13,11 @@ from broll_factory.extractors.tweet import (
     resolve_tweet_provider,
 )
 from broll_factory.extractors.video import (
+    DiscoveredVideo,
     VideoExtractionError,
+    build_ytdlp_auth_args,
     download_video_section,
+    search_youtube_urls,
     slice_video_into_brolls,
 )
 from broll_factory.extractors.web import (
@@ -26,6 +29,7 @@ from broll_factory.extractors.web import (
 )
 
 __all__ = [
+    "DiscoveredVideo",
     "ManualTweetProvider",
     "ProviderNotConfiguredError",
     "SyndicationTweetProvider",
@@ -36,6 +40,7 @@ __all__ = [
     "VideoExtractionError",
     "WebCaptureError",
     "WebCaptureResult",
+    "build_ytdlp_auth_args",
     "capture_website",
     "capture_website_fullpage",
     "download_image_as_data_uri",
@@ -43,5 +48,6 @@ __all__ = [
     "extract_large_images",
     "extract_tweet_id",
     "resolve_tweet_provider",
+    "search_youtube_urls",
     "slice_video_into_brolls",
 ]

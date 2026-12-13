@@ -1,4 +1,4 @@
-"""Testes estáticos dos launchers Windows .bat (Fase 6 v0.3)."""
+"""Testes estáticos do launcher único Windows (Fase 6 v0.4)."""
 
 from __future__ import annotations
 
@@ -7,67 +7,114 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BAT_SCRIPTS = ["instalar.bat", "abrir.bat", "atualizar.bat", "abrir-mcp.bat"]
+BAT_NAME = "broll-factory.bat"
+OLD_BATS = ["instalar.bat", "abrir.bat", "atualizar.bat", "abrir-mcp.bat"]
 
 
-def _read(name: str) -> tuple[bytes, str]:
-    path = REPO_ROOT / name
-    raw = path.read_bytes()
-    return raw, raw.decode("ascii")
+def _read(name: str = BAT_NAME) -> tuple[bytes, str]:
+    raw = (REPO_ROOT / name).read_bytes()
+    return raw, raw.decode("ascii").replace("\r\n", "\n")
 
 
-@pytest.mark.parametrize("name", BAT_SCRIPTS)
-def test_bat_exists_ascii_crlf_and_header(name: str) -> None:
-    path = REPO_ROOT / name
-    assert path.exists(), f"script ausente: {name}"
-    raw, text = _read(name)
-    # decode ascii já falharia acima se houver acento; CRLF obrigatório
+def _segment(text: str, start_marker: str, end_marker: str) -> str:
+    start = text.index(start_marker)
+    end = text.index(end_marker, start)
+    return text[start:end]
+
+
+def test_single_root_bat_exists_and_old_ones_removed() -> None:
+    root_bats = sorted(path.name for path in REPO_ROOT.glob("*.bat"))
+    assert root_bats == [BAT_NAME]
+    for old in OLD_BATS:
+        assert not (REPO_ROOT / old).exists()
+
+
+def test_bat_header_ascii_and_crlf() -> None:
+    raw, text = _read()
     assert b"\r\n" in raw
     assert b"\n" not in raw.replace(b"\r\n", b"")
     lines = text.splitlines()
-    assert lines[0].strip().lower() == "@echo off"
-    assert "setlocal enabledelayedexpansion" in text
-    assert 'cd /d "%~dp0"' in text
+    assert lines[0] == "@echo off"
+    assert lines[1] == "setlocal enabledelayedexpansion"
+    assert lines[2] == 'cd /d "%~dp0"'
 
 
-def test_instalar_bat_contents() -> None:
-    _raw, text = _read("instalar.bat")
-    assert "py -3.11" in text
-    assert "sys.version_info >= (3,11)" in text
-    assert "nvidia-smi" in text
-    assert "TORCH_CUDA_INDEX_URL" in text
-    assert "https://download.pytorch.org/whl/cu124" in text
-    assert 'pip install -e ".[ai,dev]"' in text
-    assert "playwright install chromium" in text
-    assert "Gyan.FFmpeg" in text
-    assert "seed-sfx --no-embed" in text
-    assert "doctor" in text
-    assert "errorlevel" in text
+def test_bat_dispatch_modes_present() -> None:
+    _raw, text = _read()
+    for mode in ["mcp", "install", "install-lite", "open", "update", "doctor", "mcp-config"]:
+        assert f'if /I "%~1"=="{mode}" goto :mode_' in text
+    assert "goto :usage_error" in text
 
 
-def test_abrir_bat_contents() -> None:
-    _raw, text = _read("abrir.bat")
-    assert "/api/health" in text
-    assert "urllib.request" in text
-    assert "webbrowser.open" in text
-    assert "serve --host" in text
-    assert "instalar.bat" in text
+def test_bat_menu_items_present() -> None:
+    _raw, text = _read()
+    for item in [
+        "[1] Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)",
+        "[2] Instalar Leve (sem PyTorch / IA)",
+        "[3] Abrir Interface Web (UI)",
+        "[4] Atualizar (yt-dlp + dependencias + pacote)",
+        "[5] Diagnostico do Ambiente (doctor)",
+        "[6] Gerar Configuracao MCP (JSON)",
+        "[0] Sair",
+    ]:
+        assert item in text
 
 
-def test_atualizar_bat_contents() -> None:
-    _raw, text = _read("atualizar.bat")
-    assert "yt-dlp" in text
-    assert "pip install -e . --no-deps" in text
-    assert "doctor" in text
+def test_mode_mcp_is_silent() -> None:
+    _raw, text = _read()
+    segment = _segment(text, "\n:mode_mcp\n", "\n:mode_install_full\n")
+    assert "pause" not in segment.lower()
+    for line in segment.splitlines():
+        if line.strip().lower().startswith("echo"):
+            assert "1>&2" in line
+    assert "shift" in segment
+    assert 'broll-factory.exe" mcp' in segment
+    assert "exit /b %errorlevel%" in segment
 
 
-def test_abrir_mcp_bat_no_stdout_echo_or_pause() -> None:
-    _raw, text = _read("abrir-mcp.bat")
-    lowered = text.lower()
-    assert "pause" not in lowered
-    for line in text.splitlines():
-        stripped = line.strip().lower()
-        if stripped.startswith("echo"):
-            assert "1>&2" in line, f"echo em stdout no abrir-mcp.bat: {line}"
-    assert ".venv\\Scripts\\broll-factory.exe\" mcp" in text
-    assert "exit /b %errorlevel%" in text
+def test_install_lite_segment_skips_gpu_and_torch() -> None:
+    _raw, text = _read()
+    segment = _segment(text, "\n:mode_install_lite\n", "\n:install_common\n")
+    assert 'set "NO_AI=1"' in segment
+    assert "nvidia-smi" not in segment.lower()
+    assert "torch" not in segment.lower()
+
+
+def test_install_common_contents() -> None:
+    _raw, text = _read()
+    segment = _segment(text, "\n:install_common\n", "\n:mode_open\n")
+    assert "py -3.11" in segment
+    assert "sys.version_info >= (3,11)" in segment
+    assert "nvidia-smi" in segment
+    assert "TORCH_CUDA_INDEX_URL" in segment
+    assert "https://download.pytorch.org/whl/cu124" in segment
+    assert 'pip install -e ".[ai,dev]"' in segment
+    assert "playwright install chromium" in segment
+    assert "Gyan.FFmpeg" in segment
+    assert "seed-sfx" in segment
+    assert "doctor" in segment
+
+
+def test_update_mode_without_no_deps() -> None:
+    _raw, text = _read()
+    assert "--no-deps" not in text
+    segment = _segment(text, "\n:mode_update\n", "\n:mode_doctor\n")
+    assert "yt-dlp" in segment
+    assert 'pip install -e ".[ai]"' in segment
+    assert "doctor" in segment
+
+
+def test_open_mode_waits_on_health() -> None:
+    _raw, text = _read()
+    segment = _segment(text, "\n:mode_open\n", "\n:mode_update\n")
+    assert "/api/health" in segment
+    assert segment.count("/api/health") >= 2
+    assert "webbrowser.open" in segment
+    assert "serve --host" in segment
+    assert "urllib.request" in segment
+
+
+@pytest.mark.parametrize("mode_label", [":mode_doctor", ":mode_mcp_config", ":menu"])
+def test_mode_labels_present(mode_label: str) -> None:
+    _raw, text = _read()
+    assert mode_label in text

@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 import pytest
+from conftest import FakeEmbedder
 from PIL import Image
 
 import broll_factory.pipeline.ingest as ingest_module
@@ -318,26 +319,6 @@ def test_twitterapi_parses_video() -> None:
 # -- pipeline: tweet vídeo + near-duplicate -------------------------------------
 
 
-class FakeEmbedder:
-    model_id = "fake-model-v1"
-
-    def embed_image(self, image_path: Path) -> np.ndarray:
-        with Image.open(Path(image_path)) as image:
-            pixel = image.convert("RGB").resize((1, 1)).getpixel((0, 0))
-        assert isinstance(pixel, tuple)
-        vector = np.zeros(8, dtype=np.float32)
-        vector[0] = float(pixel[0]) / 255.0
-        vector[1] = float(pixel[1]) / 255.0
-        vector[2] = float(pixel[2]) / 255.0
-        norm = float(np.linalg.norm(vector))
-        return vector / norm if norm > 0 else vector
-
-    def embed_text(self, text: str) -> np.ndarray:
-        vector = np.zeros(8, dtype=np.float32)
-        vector[0] = 1.0
-        return vector
-
-
 _VIDEO_CACHE: dict[str, bytes] = {}
 
 
@@ -495,7 +476,10 @@ def test_pipeline_tweet_video_and_card_when_alpha(
     _settings, _repo, pipeline = _make_pipeline(
         tmp_path, monkeypatch, FakeTweetProvider(_tweet_with_video()), downloader, renderer
     )
-    records = pipeline.ingest_url("https://x.com/sama/status/123", alpha=True)
+    # Vídeos fake sólidos teriam dhash 0 igual; desliga o bloqueio por dHash aqui.
+    records = pipeline.ingest_url(
+        "https://x.com/sama/status/123", alpha=True, max_dhash_distance=None
+    )
     assert len(records) == 2
     assert "tipo:tweet-video" in records[0].tags
     assert "tipo:tweet" in records[1].tags

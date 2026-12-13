@@ -54,6 +54,7 @@
 </head>
 <body>
 <div id="stage"></div>
+<script src="_common.js"></script>
 <script>
 (function () {
   "use strict";
@@ -61,60 +62,20 @@
   var cardEl = null;
   var markEl = null;
   var cameraPreset = "zoom_in";
+  var Common = window.__BrollCommon;
+  var clamp01 = Common.clamp01;
+  var easeOutBack = Common.easeOutBack;
+  var easeInOut = Common.easeInOut;
+  var el = Common.el;
+  var waitForImages = Common.waitForImages;
 
-  function clamp01(value) {
-    if (!isFinite(value)) { return 0; }
-    return Math.min(1, Math.max(0, value));
-  }
 
-  function easeOutBack(x) {
-    x = clamp01(x);
-    var c1 = 1.70158;
-    var c3 = c1 + 1;
-    var shifted = x - 1;
-    return 1 + c3 * shifted * shifted * shifted + c1 * shifted * shifted;
-  }
 
-  function easeInOut(x) {
-    x = clamp01(x);
-    return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
-  }
 
-  function el(tag, className, text) {
-    var node = document.createElement(tag);
-    if (className) { node.className = className; }
-    if (typeof text === "string" && text.length > 0) { node.textContent = text; }
-    return node;
-  }
 
-  function waitForImages(root) {
-    var images = Array.prototype.slice.call(root.querySelectorAll("img"));
-    return Promise.all(images.map(function (img) {
-      if (img.complete && img.naturalWidth > 0) { return Promise.resolve(); }
-      return new Promise(function (resolve) {
-        img.addEventListener("load", resolve, { once: true });
-        img.addEventListener("error", resolve, { once: true });
-      });
-    }));
-  }
 
   function buildText(container, payload) {
-    var text = typeof payload.text === "string" ? payload.text : "";
-    var phrase = typeof payload.highlight_phrase === "string" ? payload.highlight_phrase : "";
-    var index = phrase ? text.indexOf(phrase) : -1;
-    if (index < 0) {
-      container.appendChild(document.createTextNode(text));
-      return;
-    }
-    if (index > 0) {
-      container.appendChild(document.createTextNode(text.slice(0, index)));
-    }
-    markEl = el("mark", "highlight", phrase);
-    container.appendChild(markEl);
-    var rest = text.slice(index + phrase.length);
-    if (rest.length > 0) {
-      container.appendChild(document.createTextNode(rest));
-    }
+    markEl = Common.appendHighlighted(container, payload.text, payload.highlight_phrase);
   }
 
   function buildAvatar(header, payload) {
@@ -152,7 +113,7 @@
   window.__initTemplate = async function (payload) {
     state = payload || {};
     var presets = ["center", "pan_left", "pan_right", "zoom_in", "zoom_out"];
-    cameraPreset = presets.indexOf(state.camera_preset) >= 0 ? state.camera_preset : "zoom_in";
+    cameraPreset = Common.resolveCameraPreset(state.camera_preset, presets, "zoom_in");
     markEl = null;
     document.body.className = [
       state.theme === "light" ? "light" : "",
@@ -209,35 +170,9 @@
 
   window.__renderFrame = function (frameIndex, totalFrames) {
     if (!cardEl) { return true; }
-    var t = clamp01(Number(frameIndex) / Math.max(1, Number(totalFrames) - 1));
-    var entry = easeOutBack(t / 0.15);
-    var zoomProgress = easeInOut(clamp01((t - 0.15) / 0.85));
-    var presetScale = 1.0;
-    var presetX = 0;
-    if (cameraPreset === "zoom_in") {
-      presetScale = 1.0 + 0.04 * zoomProgress;
-    } else if (cameraPreset === "zoom_out") {
-      presetScale = 1.06 - 0.06 * zoomProgress;
-    } else if (cameraPreset === "pan_left") {
-      presetScale = 1.04;
-      presetX = (0.5 - zoomProgress) * 96;
-    } else if (cameraPreset === "pan_right") {
-      presetScale = 1.04;
-      presetX = (zoomProgress - 0.5) * 96;
-    }
-    var scale = entry * presetScale;
-    var translateY = (1 - clamp01(entry)) * 26;
-    cardEl.style.opacity = String(clamp01(t / 0.1) * (t === 0 ? 0.25 : 1));
-    cardEl.style.transform =
-      "translate(" + presetX.toFixed(3) + "px, " + translateY.toFixed(3) + "px)" +
-      " scale(" + scale.toFixed(5) + ")";
-    if (markEl) {
-      var highlightProgress = clamp01((t - 0.25) / 0.5);
-      var pct = (highlightProgress * 100).toFixed(2) + "%";
-      markEl.style.backgroundSize = pct + " 100%";
-    }
-    return true;
+    return Common.applyCardMotion(cardEl, markEl, cameraPreset, frameIndex, totalFrames);
   };
+
 })();
 </script>
 </body>

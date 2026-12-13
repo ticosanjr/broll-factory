@@ -43,7 +43,7 @@ class DiscoveredVideo(BaseModel):
     channel: str = ""
 
 
-def _build_ytdlp_auth_args(
+def build_ytdlp_auth_args(
     cookies_file: Path | None = None,
     cookies_from_browser: str | None = None,
     js_runtime: str | None = None,
@@ -64,6 +64,9 @@ def _build_ytdlp_auth_args(
     if runtime:
         args += ["--js-runtimes", runtime]
     return args
+
+
+_build_ytdlp_auth_args = build_ytdlp_auth_args
 
 
 def download_video_section(
@@ -100,7 +103,7 @@ def download_video_section(
         raise FileNotFoundError(
             f"arquivo de cookies yt-dlp não encontrado: {cookies_path}"
         )
-    auth_args = _build_ytdlp_auth_args(
+    auth_args = build_ytdlp_auth_args(
         cookies_path,
         cookies_from_browser,
         js_runtime,
@@ -208,7 +211,7 @@ def search_youtube_urls(
         and min_duration_sec > max_duration_sec
     ):
         raise ValueError("min_duration_sec deve ser <= max_duration_sec")
-    auth_args = _build_ytdlp_auth_args(cookies_file, None, js_runtime)
+    auth_args = build_ytdlp_auth_args(cookies_file, None, js_runtime)
     cmd = [
         sys.executable,
         "-m",

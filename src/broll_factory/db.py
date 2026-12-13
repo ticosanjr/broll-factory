@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from broll_factory.config import Settings
 
@@ -20,6 +20,7 @@ MediaType = Literal["video", "sfx"]
 ALLOWED_TAG_PREFIXES: tuple[str, ...] = ("ent", "tipo", "tema", "uso", "sfx")
 
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_DHASH_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS assets (
@@ -67,6 +68,22 @@ class AssetNotFoundError(LookupError):
 
 class DuplicateAssetError(RuntimeError):
     """``file_path`` ou ``sha256`` já cadastrado."""
+
+
+def format_dhash(value: int) -> str:
+    """Formata um dHash de 64 bits como hex de 16 chars (imune a overflow)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"dhash deve ser int, recebido: {value!r}")
+    if not (0 <= int(value) < (1 << 64)):
+        raise ValueError(f"dhash fora do intervalo de 64 bits: {value!r}")
+    return f"{int(value):016x}"
+
+
+def parse_dhash(raw: str) -> int:
+    """Converte hex de 16 chars (canônico) de volta para o inteiro de 64 bits."""
+    if not isinstance(raw, str) or not _DHASH_RE.match(raw.strip()):
+        raise ValueError(f"dhash hex inválido (esperado 16 chars hex): {raw!r}")
+    return int(raw.strip().lower(), 16)
 
 
 def normalize_tag(raw: str) -> str:
@@ -123,8 +140,16 @@ class AssetCreate(BaseModel):
     description: str = ""
     lufs: float | None = None
     peak_db: float | None = None
+    dhash: str | None = None
     created_at: datetime | None = None
     tags: list[str] = Field(default_factory=list)
+
+    @field_validator("dhash", mode="after")
+    @classmethod
+    def _validate_dhash(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return format_dhash(parse_dhash(value))
 
 
 class AssetRecord(BaseModel):
@@ -146,10 +171,18 @@ class AssetRecord(BaseModel):
     description: str = ""
     lufs: float | None = None
     peak_db: float | None = None
+    dhash: str | None = None
     created_at: datetime
     last_used_at: datetime | None = None
     use_count: int = 0
     tags: list[str] = Field(default_factory=list)
+
+    @field_validator("dhash", mode="after")
+    @classmethod
+    def _validate_dhash(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return format_dhash(parse_dhash(value))
 
 
 class EmbeddingRow(BaseModel):
@@ -212,6 +245,7 @@ class AssetRepository:
                 "description": "TEXT NOT NULL DEFAULT ''",
                 "lufs": "REAL",
                 "peak_db": "REAL",
+                "dhash": "TEXT",
             }
             for column, ddl in migrations.items():
                 if column not in columns:
@@ -219,6 +253,10 @@ class AssetRepository:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_assets_media_type_status "
                 "ON assets(media_type, status)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_media_type_dhash "
+                "ON assets(media_type, dhash)"
             )
             conn.commit()
 
@@ -280,6 +318,7 @@ class AssetRepository:
             description=str(col("description", "") or ""),
             lufs=float(lufs_value) if isinstance(lufs_value, (int, float)) else None,
             peak_db=float(peak_value) if isinstance(peak_value, (int, float)) else None,
+            dhash=str(col("dhash")) if col("dhash") is not None else None,
             created_at=_parse_dt(str(row["created_at"])) or _now_utc(),
             last_used_at=_parse_dt(
                 str(row["last_used_at"]) if row["last_used_at"] is not None else None
@@ -322,8 +361,8 @@ class AssetRepository:
                     "INSERT INTO assets (file_path, sha256, thumb_path, source_url, "
                     "source_type, duration_sec, width, height, has_alpha, status, "
                     "title, created_at, last_used_at, use_count, media_type, "
-                    "description, lufs, peak_db) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)",
+                    "description, lufs, peak_db, dhash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?)",
                     (
                         str(payload.file_path),
                         sha256,
@@ -341,6 +380,7 @@ class AssetRepository:
                         payload.description,
                         float(payload.lufs) if payload.lufs is not None else None,
                         float(payload.peak_db) if payload.peak_db is not None else None,
+                        payload.dhash,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -519,6 +559,42 @@ class AssetRepository:
             for row in rows
         ]
 
+    def list_dhashes(
+        self,
+        media_type: MediaType = "video",
+        statuses: Sequence[AssetStatus] = ("inbox", "approved"),
+    ) -> list[tuple[int, int]]:
+        """Pares ``(asset_id, dhash_int)`` com hash persistido nos status dados."""
+        if media_type not in ("video", "sfx"):
+            raise ValueError(f"media_type inválido: {media_type!r}")
+        status_list = list(statuses)
+        for status in status_list:
+            if status not in ("inbox", "approved", "rejected"):
+                raise ValueError(f"status inválido: {status!r}")
+        if not status_list:
+            return []
+        placeholders = ",".join("?" for _ in status_list)
+        query = (
+            "SELECT id, dhash FROM assets WHERE media_type = ? "
+            f"AND status IN ({placeholders}) AND dhash IS NOT NULL ORDER BY id"
+        )
+        with closing(self._connect()) as conn:
+            rows = conn.execute(query, [media_type, *status_list]).fetchall()
+        return [(int(row["id"]), parse_dhash(str(row["dhash"]))) for row in rows]
+
+    def update_dhash(self, asset_id: int, dhash_hex: str) -> AssetRecord:
+        """Grava o dHash canônico de um asset existente."""
+        canonical = format_dhash(parse_dhash(dhash_hex))
+        with closing(self._connect()) as conn, conn:
+            self._require(conn, int(asset_id))
+            conn.execute(
+                "UPDATE assets SET dhash = ? WHERE id = ?", (canonical, int(asset_id))
+            )
+        record = self.get_asset(int(asset_id))
+        if record is None:
+            raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
+        return record
+
     def search_assets_by_text(
         self,
         query: str,
@@ -581,5 +657,7 @@ __all__ = [
     "DuplicateAssetError",
     "EmbeddingRow",
     "MediaType",
+    "format_dhash",
     "normalize_tag",
+    "parse_dhash",
 ]

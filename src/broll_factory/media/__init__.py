@@ -9,10 +9,14 @@ from broll_factory.media.ffmpeg import (
     encode_png_stream,
     extract_middle_frame,
     image_to_ken_burns,
+    list_ffmpeg_encoders,
     normalize_video,
     probe_media,
+    remove_partial,
     require_binary,
     resolve_h264_encoder,
+    run_ffmpeg,
+    stderr_tail,
 )
 from broll_factory.media.quality import (
     FrameQuality,
@@ -36,8 +40,12 @@ __all__ = [
     "hamming_distance",
     "image_to_ken_burns",
     "is_visual_duplicate",
+    "list_ffmpeg_encoders",
     "normalize_video",
     "probe_media",
+    "remove_partial",
     "require_binary",
     "resolve_h264_encoder",
+    "run_ffmpeg",
+    "stderr_tail",
 ]

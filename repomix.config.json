@@ -11,10 +11,7 @@
     "tests/**/*",
     "pyproject.toml",
     "README.md",
-    "PLANO.md",
-    "PLANO_V2.md",
-    "PLANO_V3.md",
-    "*.bat",
+    "broll-factory.bat",
     "repomix.config.json",
     ".env.example",
     ".gitignore"

@@ -7,8 +7,8 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-import numpy as np
 import pytest
+from conftest import FakeEmbedder
 from PIL import Image
 
 import broll_factory.cli as cli_module
@@ -30,35 +30,6 @@ ALL_COMMANDS = [
     ["serve", "--help"],
     ["mcp", "--help"],
 ]
-
-
-class FakeEmbedder:
-    model_id = "fake-model-v1"
-
-    def embed_image(self, image_path: Path) -> np.ndarray:
-        with Image.open(Path(image_path)) as image:
-            pixel = image.convert("RGB").resize((1, 1)).getpixel((0, 0))
-        assert isinstance(pixel, tuple)
-        vector = np.zeros(8, dtype=np.float32)
-        vector[0] = float(pixel[0]) / 255.0
-        vector[1] = float(pixel[1]) / 255.0
-        vector[2] = float(pixel[2]) / 255.0
-        norm = float(np.linalg.norm(vector))
-        return vector / norm if norm > 0 else vector
-
-    def embed_text(self, text: str) -> np.ndarray:
-        vector = np.zeros(8, dtype=np.float32)
-        lowered = text.lower()
-        if "red" in lowered:
-            vector[0] = 1.0
-        if "green" in lowered:
-            vector[1] = 1.0
-        if "blue" in lowered:
-            vector[2] = 1.0
-        if not np.any(vector):
-            vector[0] = 1.0
-        norm = float(np.linalg.norm(vector))
-        return (vector / norm).astype(np.float32) if norm > 0 else vector
 
 
 @pytest.mark.parametrize("argv", ALL_COMMANDS)

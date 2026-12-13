@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import NamedTuple
 from xml.etree.ElementTree import Element, SubElement, tostring
 
-from broll_factory.pipeline.matcher import GapSlot, MatchedSlot, MatchPlan, SfxSuggestion
+from broll_factory.pipeline.matcher import (
+    GapSlot,
+    MatchedSlot,
+    MatchPlan,
+    SfxSuggestion,
+)
 
 _ALLOWED_FPS = (24, 25, 30, 50, 60)
+
+
+class _SpineEntry(NamedTuple):
+    element: Element
+    start_frames: int
+    end_frames: int
 
 
 def to_fcpxml_time(seconds: float, fps: int = 30) -> str:
@@ -33,29 +45,15 @@ def path_to_file_uri(path: Path) -> str:
     return Path(path).resolve().as_uri()
 
 
-def export_match_plan_fcpxml(
-    plan: MatchPlan,
-    output_path: Path,
-    project_name: str = "broll_plan",
-    fps: int = 30,
-    width: int = 1920,
-    height: int = 1080,
-) -> Path:
-    """Escreve o plano como projeto FCPXML 1.9 (B-rolls + lane de SFX)."""
-    if not str(project_name).strip():
-        raise ValueError("project_name não pode ser vazio")
-    if int(fps) not in _ALLOWED_FPS:
-        raise ValueError(f"fps inválido: {fps}; esperado um de {_ALLOWED_FPS}")
-    if int(width) <= 0 or int(height) <= 0:
-        raise ValueError("width e height devem ser > 0")
-    if int(plan.total_cues) <= 0:
-        raise ValueError("plan.total_cues deve ser > 0 para exportar")
-
-    fps_value = int(fps)
-    destination = Path(output_path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-
-    root = Element("fcpxml", {"version": "1.9"})
+def _build_resources(
+    root: Element,
+    sorted_matched: list[MatchedSlot],
+    sorted_suggestions: list[SfxSuggestion],
+    fps_value: int,
+    width: int,
+    height: int,
+) -> dict[tuple[bool, str], str]:
+    """Cria ``<resources>`` com format + assets (com `<media-rep>`), deduplicados."""
     resources = SubElement(root, "resources")
     SubElement(
         resources,
@@ -67,12 +65,6 @@ def export_match_plan_fcpxml(
             "height": str(int(height)),
         },
     )
-
-    sorted_matched = sorted(plan.matched, key=lambda slot: float(slot.start_sec))
-    sorted_suggestions = sorted(
-        plan.sfx_suggestions, key=lambda item: float(item.start_sec)
-    )
-
     asset_refs: dict[tuple[bool, str], str] = {}
     next_ref = 2
 
@@ -87,10 +79,9 @@ def export_match_plan_fcpxml(
         asset_refs[key] = ref
         attrs = {
             "id": ref,
-            "src": path_to_file_uri(Path(file_path)),
             "name": Path(file_path).name,
+            "start": "0s",
             "duration": to_fcpxml_time(float(duration_sec), fps_value),
-            "format": "r1",
         }
         if is_sfx:
             attrs.update(
@@ -103,11 +94,15 @@ def export_match_plan_fcpxml(
                 }
             )
         else:
-            attrs.update({"hasVideo": "1", "hasAudio": "0"})
-        SubElement(resources, "asset", attrs)
+            attrs.update({"hasVideo": "1", "hasAudio": "0", "format": "r1"})
+        asset_el = SubElement(resources, "asset", attrs)
+        SubElement(
+            asset_el,
+            "media-rep",
+            {"kind": "original-media", "src": path_to_file_uri(Path(file_path))},
+        )
         return ref
 
-    # Recursos primeiro (ordem cronológica determinística, deduplicados).
     for resource_slot in sorted_matched:
         ref_for(
             resource_slot.file_path,
@@ -120,49 +115,23 @@ def export_match_plan_fcpxml(
             is_sfx=True,
             duration_sec=float(suggestion.duration_sec),
         )
+    return asset_refs
 
-    events: list[tuple[float, int, MatchedSlot | None, GapSlot | None]] = []
-    for build_slot in sorted_matched:
-        events.append((float(build_slot.start_sec), 0, build_slot, None))
-    for build_gap in plan.gaps:
-        events.append((float(build_gap.start_sec), 1, None, build_gap))
-    events.sort(key=lambda item: (item[0], item[1]))
 
-    total_frames = 0
-    for _start, _order, event_slot, event_gap in events:
-        if event_slot is not None:
-            end_value = float(event_slot.end_sec)
-        elif event_gap is not None:
-            end_value = float(event_gap.end_sec)
-        else:
-            end_value = 0.0
-        total_frames = max(total_frames, int(round(end_value * fps_value)))
-    for suggestion in sorted_suggestions:
-        end_frames = int(
-            round((float(suggestion.start_sec) + float(suggestion.duration_sec)) * fps_value)
-        )
-        total_frames = max(total_frames, end_frames)
-    if total_frames <= 0:
-        total_frames = fps_value
-
-    library = SubElement(root, "library")
-    event_el = SubElement(library, "event", {"name": str(project_name).strip()})
-    project_el = SubElement(event_el, "project", {"name": str(project_name).strip()})
-    sequence_el = SubElement(
-        project_el,
-        "sequence",
-        {"format": "r1", "duration": _frames_to_time(total_frames, fps_value)},
-    )
-    spine = SubElement(sequence_el, "spine")
-
+def _build_spine(
+    spine: Element,
+    plan: MatchPlan,
+    sorted_matched: list[MatchedSlot],
+    sorted_suggestions: list[SfxSuggestion],
+    asset_refs: dict[tuple[bool, str], str],
+    fps_value: int,
+) -> list[_SpineEntry]:
+    """Monta a sequência principal do spine e retorna as entradas cronológicas."""
     suggestions_by_cue: dict[int, list[SfxSuggestion]] = {}
     for suggestion in sorted_suggestions:
         suggestions_by_cue.setdefault(int(suggestion.cue_index), []).append(suggestion)
 
-    # Fallback de anexação (SFX sem slot correspondente via cue_index).
-    orphan_suggestions: list[SfxSuggestion] = []
-    matched_clip_elements: dict[int, Element] = {}
-    cursor_frames = 0
+    entries: list[_SpineEntry] = []
 
     def add_gap(
         start_frames: int,
@@ -170,7 +139,7 @@ def export_match_plan_fcpxml(
         *,
         name: str = "Gap",
         marker_value: str | None = None,
-    ) -> None:
+    ) -> _SpineEntry:
         gap_el = SubElement(
             spine,
             "gap",
@@ -191,6 +160,13 @@ def export_match_plan_fcpxml(
                     "value": marker_value,
                 },
             )
+        entry = _SpineEntry(
+            element=gap_el,
+            start_frames=int(start_frames),
+            end_frames=int(start_frames) + int(duration_frames),
+        )
+        entries.append(entry)
+        return entry
 
     def add_sfx_children(clip_el: Element, slot: MatchedSlot) -> None:
         for suggestion in suggestions_by_cue.get(int(slot.cue_index), []):
@@ -212,16 +188,21 @@ def export_match_plan_fcpxml(
                 },
             )
 
+    events: list[tuple[float, int, MatchedSlot | None, GapSlot | None]] = []
+    for build_slot in sorted_matched:
+        events.append((float(build_slot.start_sec), 0, build_slot, None))
+    for build_gap in plan.gaps:
+        events.append((float(build_gap.start_sec), 1, None, build_gap))
+    events.sort(key=lambda item: (item[0], item[1]))
+
+    cursor_frames = 0
     for _start_value, _order, slot, gap in events:
         if slot is not None:
             start_frames = max(
                 cursor_frames, int(round(float(slot.start_sec) * fps_value))
             )
             if start_frames > cursor_frames:
-                add_gap(
-                    cursor_frames,
-                    start_frames - cursor_frames,
-                )
+                add_gap(cursor_frames, start_frames - cursor_frames)
                 cursor_frames = start_frames
             slot_duration_frames = max(
                 1, int(round((float(slot.end_sec) - float(slot.start_sec)) * fps_value))
@@ -245,7 +226,13 @@ def export_match_plan_fcpxml(
                     "start": "0s",
                 },
             )
-            matched_clip_elements[int(slot.cue_index)] = clip_el
+            entries.append(
+                _SpineEntry(
+                    element=clip_el,
+                    start_frames=int(start_frames),
+                    end_frames=int(start_frames) + int(clip_frames),
+                )
+            )
             add_sfx_children(clip_el, slot)
             cursor_frames = start_frames + clip_frames
             remainder = slot_duration_frames - clip_frames
@@ -277,33 +264,118 @@ def export_match_plan_fcpxml(
                 marker_value=f"GAP: {gap_slot.query}",
             )
             cursor_frames += gap_duration
+    return entries
 
-    known_cue_indexes = set(matched_clip_elements)
+
+def _attach_orphan_sfx(
+    entries: list[_SpineEntry],
+    orphan_suggestions: list[SfxSuggestion],
+    asset_refs: dict[tuple[bool, str], str],
+    fps_value: int,
+) -> None:
+    """Anexa SFX órfãos à entrada do spine que contém seu início exato."""
+    if not entries:
+        return
+    for suggestion in orphan_suggestions:
+        sfx_start_frames = int(round(float(suggestion.start_sec) * fps_value))
+        target: _SpineEntry | None = None
+        for entry in entries:
+            if entry.start_frames <= sfx_start_frames < entry.end_frames:
+                target = entry
+                break
+        if target is None:
+            target = entries[-1]
+        duration_frames = max(
+            1, int(round(float(suggestion.duration_sec) * fps_value))
+        )
+        offset_frames = max(0, sfx_start_frames - target.start_frames)
+        SubElement(
+            target.element,
+            "asset-clip",
+            {
+                "ref": asset_refs[(True, suggestion.file_path)],
+                "lane": "-1",
+                "offset": _frames_to_time(offset_frames, fps_value),
+                "name": Path(suggestion.file_path).name,
+                "duration": _frames_to_time(duration_frames, fps_value),
+                "start": "0s",
+                "role": "effects",
+            },
+        )
+
+
+def export_match_plan_fcpxml(
+    plan: MatchPlan,
+    output_path: Path,
+    project_name: str = "broll_plan",
+    fps: int = 30,
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Escreve o plano como projeto FCPXML 1.9 (B-rolls + lane de SFX)."""
+    if not str(project_name).strip():
+        raise ValueError("project_name não pode ser vazio")
+    if int(fps) not in _ALLOWED_FPS:
+        raise ValueError(f"fps inválido: {fps}; esperado um de {_ALLOWED_FPS}")
+    if int(width) <= 0 or int(height) <= 0:
+        raise ValueError("width e height devem ser > 0")
+    if int(plan.total_cues) <= 0:
+        raise ValueError("plan.total_cues deve ser > 0 para exportar")
+
+    fps_value = int(fps)
+    destination = Path(output_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    sorted_matched = sorted(plan.matched, key=lambda slot: float(slot.start_sec))
+    sorted_suggestions = sorted(
+        plan.sfx_suggestions, key=lambda item: float(item.start_sec)
+    )
+
+    root = Element("fcpxml", {"version": "1.9"})
+    asset_refs = _build_resources(
+        root, sorted_matched, sorted_suggestions, fps_value, int(width), int(height)
+    )
+
+    total_frames = 0
+    for slot in sorted_matched:
+        total_frames = max(
+            total_frames, int(round(float(slot.end_sec) * fps_value))
+        )
+    for gap in plan.gaps:
+        total_frames = max(
+            total_frames, int(round(float(gap.end_sec) * fps_value))
+        )
     for suggestion in sorted_suggestions:
-        if int(suggestion.cue_index) not in known_cue_indexes:
-            orphan_suggestions.append(suggestion)
-    if orphan_suggestions and spine:
-        first_clip = spine.find("asset-clip")
-        if first_clip is not None:
-            for suggestion in orphan_suggestions:
-                duration_frames = max(
-                    1, int(round(float(suggestion.duration_sec) * fps_value))
-                )
-                SubElement(
-                    first_clip,
-                    "asset-clip",
-                    {
-                        "ref": asset_refs[(True, suggestion.file_path)],
-                        "lane": "-1",
-                        "offset": to_fcpxml_time(
-                            max(0.0, float(suggestion.start_sec)), fps_value
-                        ),
-                        "name": Path(suggestion.file_path).name,
-                        "duration": _frames_to_time(duration_frames, fps_value),
-                        "start": "0s",
-                        "role": "effects",
-                    },
-                )
+        end_frames = int(
+            round(
+                (float(suggestion.start_sec) + float(suggestion.duration_sec))
+                * fps_value
+            )
+        )
+        total_frames = max(total_frames, end_frames)
+    if total_frames <= 0:
+        total_frames = fps_value
+
+    library = SubElement(root, "library")
+    event_el = SubElement(library, "event", {"name": str(project_name).strip()})
+    project_el = SubElement(event_el, "project", {"name": str(project_name).strip()})
+    sequence_el = SubElement(
+        project_el,
+        "sequence",
+        {"format": "r1", "duration": _frames_to_time(total_frames, fps_value)},
+    )
+    spine = SubElement(sequence_el, "spine")
+    entries = _build_spine(
+        spine, plan, sorted_matched, sorted_suggestions, asset_refs, fps_value
+    )
+
+    known_cue_indexes = {int(slot.cue_index) for slot in sorted_matched}
+    orphan_suggestions = [
+        suggestion
+        for suggestion in sorted_suggestions
+        if int(suggestion.cue_index) not in known_cue_indexes
+    ]
+    _attach_orphan_sfx(entries, orphan_suggestions, asset_refs, fps_value)
 
     body = tostring(root, encoding="utf-8")
     header = b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n'

@@ -53,6 +53,8 @@
     <div style="display:flex;gap:10px;margin-bottom:12px">
       <button type="button" id="mode-video-btn" class="mode-btn" data-media-type="video">Vídeos</button>
       <button type="button" id="mode-sfx-btn" class="mode-btn secondary" data-media-type="sfx">Efeitos Sonoros (SFX)</button>
+      <button type="button" id="batch-approve-btn">Aprovar Selecionados</button>
+      <button type="button" id="batch-reject-btn" class="danger">Rejeitar Selecionados</button>
     </div>
     <div id="queue-label">Fila do inbox</div>
     <div id="queue"></div>
@@ -126,6 +128,10 @@
     <input type="text" id="ingest-tags" placeholder="tags extras: ent:exemplo, tema:tech">
     <label class="check"><input type="checkbox" id="ingest-alpha"> Fundo transparente (alpha)</label>
     <button type="button" id="ingest-btn">Ingerir</button>
+    <div id="job-progress-wrap" style="display:none;height:12px;background:#26334d;border-radius:999px;margin-top:12px;overflow:hidden">
+      <div id="job-progress-bar" style="height:100%;width:0%;background:#1d9bf0"></div>
+    </div>
+    <div id="job-progress-label" style="font-size:13px;color:#8b98a5;margin-top:6px"></div>
     <div id="ingest-report"></div>
   </aside>
 </div>
@@ -249,6 +255,12 @@
 
     var actions = document.createElement("div");
     actions.className = "actions";
+    var selectBox = document.createElement("input");
+    selectBox.type = "checkbox";
+    selectBox.className = "batch-select";
+    selectBox.value = String(asset.id);
+    selectBox.setAttribute("aria-label", "Selecionar para lote");
+    actions.appendChild(selectBox);
     var approveBtn = document.createElement("button");
     approveBtn.type = "button";
     approveBtn.textContent = "Aprovar (A)";
@@ -441,26 +453,86 @@
 
   document.getElementById("ingest-btn").addEventListener("click", async function () {
     var reportEl = document.getElementById("ingest-report");
+    var wrapEl = document.getElementById("job-progress-wrap");
+    var barEl = document.getElementById("job-progress-bar");
+    var labelEl = document.getElementById("job-progress-label");
     var urls = document.getElementById("ingest-urls").value.split(/\s+/).filter(Boolean);
-    var response = await fetch("/api/ingest", {
+    function updateJob(job) {
+      wrapEl.style.display = "block";
+      var pct = Number(job.progress_pct || 0);
+      barEl.style.width = pct + "%";
+      labelEl.textContent =
+        "Job " + job.job_id.slice(0, 8) + " · " + job.status + " · " +
+        job.completed + "/" + job.total + " (" + pct + "%)";
+    }
+    try {
+      var response = await fetch("/api/jobs/ingest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          urls: urls,
+          extra_tags: parseTags(document.getElementById("ingest-tags").value),
+          alpha: document.getElementById("ingest-alpha").checked
+        })
+      });
+      if (!response.ok) {
+        reportEl.textContent = "HTTP " + response.status + ": " + (await response.text());
+        return;
+      }
+      var job = await response.json();
+      updateJob(job);
+      if (job.status === "completed" || job.status === "failed") {
+        reportEl.textContent =
+          "Criados: " + (job.created_ids || []).length +
+          " · Erros: " + (job.errors || []).length;
+        await loadQueue();
+        return;
+      }
+      var timer = setInterval(async function () {
+        try {
+          var pollResponse = await fetch("/api/jobs/" + job.job_id);
+          if (!pollResponse.ok) { throw new Error("HTTP " + pollResponse.status); }
+          var current = await pollResponse.json();
+          updateJob(current);
+          if (current.status === "completed" || current.status === "failed") {
+            clearInterval(timer);
+            reportEl.textContent =
+              "Criados: " + (current.created_ids || []).length +
+              " · Erros: " + (current.errors || []).length +
+              ((current.errors || []).length
+                ? " (" + current.errors.map(function (e) { return e[1] + ": " + e[2]; }).join("; ") + ")"
+                : "");
+            await loadQueue();
+          }
+        } catch (pollError) {
+          clearInterval(timer);
+          reportEl.textContent = "Erro no polling do job: " + pollError.message;
+        }
+      }, 500);
+    } catch (error) {
+      reportEl.textContent = "Erro ao enfileirar ingestão: " + error.message;
+    }
+  });
+
+  async function batchStatus(status, deleteFiles) {
+    var ids = Array.from(document.querySelectorAll(".batch-select:checked")).map(
+      function (input) { return Number(input.value); }
+    );
+    if (!ids.length) { throw new Error("Nenhum item selecionado"); }
+    var response = await fetch("/api/assets/batch-status", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        urls: urls,
-        extra_tags: parseTags(document.getElementById("ingest-tags").value),
-        alpha: document.getElementById("ingest-alpha").checked
-      })
+      body: JSON.stringify({ asset_ids: ids, status: status, delete_files: deleteFiles })
     });
-    if (!response.ok) {
-      reportEl.textContent = "HTTP " + response.status;
-      return;
-    }
-    var report = await response.json();
-    var created = (report.created || []).length;
-    var errors = report.errors || [];
-    reportEl.textContent = "Criados: " + created + " · Erros: " + errors.length +
-      (errors.length ? " (" + errors.map(function (e) { return e[1] + ": " + e[2]; }).join("; ") + ")" : "");
+    if (!response.ok) { throw new Error(await response.text()); }
     await loadQueue();
+  }
+
+  document.getElementById("batch-approve-btn").addEventListener("click", function () {
+    batchStatus("approved", false).catch(reportError);
+  });
+  document.getElementById("batch-reject-btn").addEventListener("click", function () {
+    batchStatus("rejected", false).catch(reportError);
   });
 
   document.querySelectorAll(".mode-btn").forEach(function (button) {

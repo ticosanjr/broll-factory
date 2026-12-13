@@ -32,7 +32,11 @@ from broll_factory.extractors.tweet import (
     resolve_tweet_provider,
 )
 from broll_factory.extractors.video import VideoExtractionError
-from broll_factory.extractors.web import capture_website
+from broll_factory.extractors.web import (
+    _HIDE_CSS,
+    capture_website,
+    extract_large_images,
+)
 from broll_factory.media.ffmpeg import encode_png_stream, probe_media
 
 pytestmark = pytest.mark.skipif(
@@ -276,6 +280,65 @@ def test_download_image_as_data_uri_failure_returns_none(
 def test_capture_website_rejects_non_http(url: str, tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         capture_website(url, tmp_path)
+
+
+def test_hide_css_covers_gdpr_and_scroll_unlock() -> None:
+    assert "onetrust" in _HIDE_CSS
+    assert "didomi" in _HIDE_CSS
+    assert "modal-backdrop" in _HIDE_CSS
+    assert "overflow: auto !important" in _HIDE_CSS
+    assert "height: auto !important" in _HIDE_CSS
+
+
+def test_extract_large_images_pools_single_http_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _png = _png_bytes((900, 400))
+
+    class FakeClient:
+        instances = 0
+        closed = False
+
+        def __init__(self, timeout: float = 15.0, follow_redirects: bool = False) -> None:
+            _ = (timeout, follow_redirects)
+            type(self).instances += 1
+
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            type(self).closed = True
+
+        def get(self, url: str) -> httpx.Response:
+            _ = url
+            return httpx.Response(
+                200, content=_png, headers={"content-type": "image/png"}
+            )
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    data_uri = "data:image/png;base64," + base64.b64encode(_png).decode("ascii")
+    results = extract_large_images(
+        [
+            {"src": "https://example.com/a.png", "naturalWidth": 900},
+            {"src": data_uri, "naturalWidth": 900},
+            {"src": "https://example.com/b.png", "naturalWidth": 900},
+        ],
+        tmp_path / "imgs",
+        min_image_width=800,
+        max_images=5,
+    )
+    assert len(results) == 3
+    assert FakeClient.instances == 1
+    assert FakeClient.closed is True
+
+    FakeClient.instances = 0
+    only_data = extract_large_images(
+        [{"src": data_uri, "naturalWidth": 900}],
+        tmp_path / "imgs2",
+        min_image_width=800,
+    )
+    assert len(only_data) == 1
+    assert FakeClient.instances == 0
 
 
 def _png_bytes(size: tuple[int, int]) -> bytes:

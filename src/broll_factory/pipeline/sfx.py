@@ -13,7 +13,7 @@ from pathlib import Path
 
 from broll_factory.config import Settings
 from broll_factory.db import AssetCreate, AssetRecord, AssetRepository, normalize_tag
-from broll_factory.extractors.video import VideoExtractionError, _build_ytdlp_auth_args
+from broll_factory.extractors.video import VideoExtractionError, build_ytdlp_auth_args
 from broll_factory.media.audio import (
     SUPPORTED_AUDIO_EXTENSIONS,
     generate_waveform_png,
@@ -67,23 +67,6 @@ class SfxIngestPipeline:
         self.embedder = embedder
         self.settings.ensure_dirs()
 
-    def _sfx_dir(self) -> Path:
-        sfx_dir = Path(self.settings.sfx_dir or (self.settings.data_dir / "sfx"))
-        sfx_dir.mkdir(parents=True, exist_ok=True)
-        return sfx_dir
-
-    def _thumb_dir(self) -> Path:
-        thumb_dir = Path(
-            self.settings.thumb_dir or (self.settings.data_dir / "thumbs")
-        )
-        thumb_dir.mkdir(parents=True, exist_ok=True)
-        return thumb_dir
-
-    def _tmp_dir(self) -> Path:
-        tmp_dir = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        return tmp_dir
-
     def ingest_file(
         self,
         audio_path: Path,
@@ -106,7 +89,10 @@ class SfxIngestPipeline:
         mandatory = infer_sfx_tags_from_name(f"{source.stem} {resolved_title}")
         tags = _merged_sfx_tags(mandatory, list(extra_tags))
 
-        work_dir = Path(tempfile.mkdtemp(prefix="sfx-ingest-", dir=str(self._tmp_dir())))
+        tmp_root = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
+        work_dir = Path(
+            tempfile.mkdtemp(prefix="sfx-ingest-", dir=str(tmp_root))
+        )
         try:
             temp_normalized = work_dir / "normalized.wav"
             info = normalize_sfx(
@@ -121,11 +107,15 @@ class SfxIngestPipeline:
                 return existing
             slug = re.sub(r"[^A-Za-z0-9]+", "-", resolved_title).strip("-").lower()
             stem = f"{slug or 'sfx'}_{sha256[:12]}"
-            final_path = self._sfx_dir() / f"{stem}.wav"
+            sfx_root = Path(self.settings.sfx_dir or (self.settings.data_dir / "sfx"))
+            final_path = sfx_root / f"{stem}.wav"
             if final_path.exists():
                 final_path.unlink()
             shutil.move(str(temp_normalized), str(final_path))
-            thumb_path = self._thumb_dir() / f"{stem}.png"
+            thumb_root = Path(
+                self.settings.thumb_dir or (self.settings.data_dir / "thumbs")
+            )
+            thumb_path = thumb_root / f"{stem}.png"
             generate_waveform_png(final_path, thumb_path)
             payload = AssetCreate(
                 file_path=final_path,
@@ -206,9 +196,10 @@ class SfxIngestPipeline:
             start_sec < 0 or not start_sec < end_sec
         ):
             raise ValueError("esperado 0 <= start_sec < end_sec")
-        work_dir = Path(tempfile.mkdtemp(prefix="sfx-url-", dir=str(self._tmp_dir())))
+        tmp_root = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
+        work_dir = Path(tempfile.mkdtemp(prefix="sfx-url-", dir=str(tmp_root)))
         try:
-            auth_args = _build_ytdlp_auth_args(
+            auth_args = build_ytdlp_auth_args(
                 self.settings.ytdlp_cookies_file,
                 self.settings.ytdlp_cookies_from_browser,
                 self.settings.ytdlp_js_runtime,
@@ -275,7 +266,15 @@ class SfxIngestPipeline:
         records: list[AssetRecord] = []
         for spec in SFX_PRESETS:
             work_dir = Path(
-                tempfile.mkdtemp(prefix=f"sfx-seed-{spec.preset}-", dir=str(self._tmp_dir()))
+                tempfile.mkdtemp(
+                    prefix=f"sfx-seed-{spec.preset}-",
+                    dir=str(
+                        Path(
+                            self.settings.tmp_dir
+                            or (self.settings.data_dir / "tmp")
+                        )
+                    ),
+                )
             )
             try:
                 raw_path = work_dir / f"{spec.preset}.wav"

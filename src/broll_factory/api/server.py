@@ -7,9 +7,9 @@ import contextlib
 import mimetypes
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -32,6 +32,7 @@ from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
 from broll_factory.media.ffmpeg import image_to_ken_burns, normalize_video
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
+from broll_factory.pipeline.jobs import JobManager, JobRecord
 from broll_factory.pipeline.matcher import (
     MatchPlan,
     ScriptCue,
@@ -115,6 +116,31 @@ class ExportFcpxmlRequest(BaseModel):
     fps: int = 30
 
 
+class JobsIngestRequest(BaseModel):
+    urls: list[str] = Field(default_factory=list)
+    extra_tags: list[str] = Field(default_factory=list)
+    alpha: bool = False
+    include_ken_burns: bool = False
+
+
+class JobSliceRequest(BaseModel):
+    url_or_path: str
+    entity_slug: str
+    max_clips: int = 30
+    auto_approve: bool = False
+
+
+class BatchStatusRequest(BaseModel):
+    asset_ids: list[int] = Field(default_factory=list)
+    status: Literal["approved", "rejected"]
+    delete_files: bool = False
+
+
+class BatchStatusResult(BaseModel):
+    updated: list[int] = Field(default_factory=list)
+    missing: list[int] = Field(default_factory=list)
+
+
 class ManualTweetRequest(BaseModel):
     payload: TweetCardPayload
     extra_tags: list[str] = Field(default_factory=list)
@@ -149,6 +175,7 @@ def create_app(
     pipeline: IngestPipeline | None = None,
     embedder: Embedder | None = None,
     sfx_pipeline: SfxIngestPipeline | None = None,
+    job_manager: JobManager | None = None,
 ) -> FastAPI:
     """Cria a aplicação FastAPI com dependências injetáveis (testável)."""
     resolved_settings = settings if settings is not None else Settings()
@@ -183,13 +210,27 @@ def create_app(
             resolved_settings, resolved_repo, sfx_embedder
         )
 
-    app = FastAPI(title="broll-factory", version=__version__)
+    resolved_job_manager = (
+        job_manager
+        if job_manager is not None
+        else JobManager(resolved_pipeline, resolved_sfx_pipeline)
+    )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            resolved_job_manager.shutdown(wait=False)
+
+    app = FastAPI(title="broll-factory", version=__version__, lifespan=lifespan)
     app.state.settings = resolved_settings
     app.state.repo = resolved_repo
     app.state.search_engine = resolved_engine
     app.state.pipeline = resolved_pipeline
     app.state.embedder = resolved_embedder
     app.state.sfx_pipeline = resolved_sfx_pipeline
+    app.state.job_manager = resolved_job_manager
 
     def _get_asset_or_404(asset_id: int) -> AssetRecord:
         record = resolved_repo.get_asset(int(asset_id))
@@ -399,6 +440,69 @@ def create_app(
             extra_tags=extra_tags,
             alpha=bool(body.alpha),
         )
+
+    @app.post("/api/jobs/ingest", status_code=202, response_model=JobRecord)
+    async def submit_ingest_job(body: JobsIngestRequest) -> JobRecord:
+        try:
+            return resolved_job_manager.submit_ingest_urls(
+                list(body.urls),
+                extra_tags=list(body.extra_tags),
+                alpha=bool(body.alpha),
+                include_ken_burns=bool(body.include_ken_burns),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/jobs/slice-entity", status_code=202, response_model=JobRecord)
+    async def submit_slice_job(body: JobSliceRequest) -> JobRecord:
+        try:
+            return resolved_job_manager.submit_slice_entity(
+                body.url_or_path,
+                body.entity_slug,
+                max_clips=int(body.max_clips),
+                auto_approve=bool(body.auto_approve),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/jobs", response_model=list[JobRecord])
+    async def list_jobs(limit: int = 20) -> list[JobRecord]:
+        try:
+            return resolved_job_manager.list_jobs(limit=int(limit))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/jobs/{job_id}", response_model=JobRecord)
+    async def get_job(job_id: str) -> JobRecord:
+        record = resolved_job_manager.get_job(job_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"job não encontrado: {job_id}")
+        return record
+
+    @app.post("/api/assets/batch-status", response_model=BatchStatusResult)
+    async def batch_status(body: BatchStatusRequest) -> BatchStatusResult:
+        asset_ids = list(dict.fromkeys(int(item) for item in body.asset_ids))
+        if not asset_ids:
+            raise HTTPException(status_code=400, detail="asset_ids não pode ser vazio")
+        updated: list[int] = []
+        missing: list[int] = []
+        for asset_id in asset_ids:
+            record = resolved_repo.get_asset(asset_id)
+            if record is None:
+                missing.append(asset_id)
+                continue
+            if body.status == "rejected" and body.delete_files:
+                files = [record.file_path]
+                if record.thumb_path is not None:
+                    files.append(record.thumb_path)
+                resolved_repo.delete_asset(asset_id)
+                for path in files:
+                    with contextlib.suppress(OSError):
+                        Path(path).unlink(missing_ok=True)
+            else:
+                resolved_repo.set_status(asset_id, body.status)
+            updated.append(asset_id)
+        return BatchStatusResult(updated=updated, missing=missing)
 
     @app.post("/api/match-script", response_model=MatchPlan)
     async def match_script(body: MatchScriptRequest) -> MatchPlan:
@@ -769,8 +873,12 @@ def create_app(
 
 
 __all__ = [
+    "BatchStatusRequest",
+    "BatchStatusResult",
     "ExportFcpxmlRequest",
     "IngestRequest",
+    "JobSliceRequest",
+    "JobsIngestRequest",
     "ManualHeadlineRequest",
     "ManualTweetRequest",
     "MatchScriptRequest",

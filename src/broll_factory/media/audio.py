@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
 from typing import cast
@@ -11,10 +12,10 @@ from pydantic import BaseModel
 
 from broll_factory.media.ffmpeg import (
     MediaProcessingError,
-    _remove_partial,
-    _run_ffmpeg,
-    _stderr_tail,
+    remove_partial,
     require_binary,
+    run_ffmpeg,
+    stderr_tail,
 )
 
 SUPPORTED_AUDIO_EXTENSIONS = (".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac")
@@ -83,7 +84,7 @@ def probe_audio(input_path: Path) -> AudioInfo:
     )
     if result.returncode != 0:
         raise MediaProcessingError(
-            f"ffprobe falhou para {source}: {_stderr_tail(result.stderr)}"
+            f"ffprobe falhou para {source}: {stderr_tail(result.stderr)}"
         )
     try:
         parsed: object = json.loads(result.stdout)
@@ -118,55 +119,35 @@ def probe_audio(input_path: Path) -> AudioInfo:
     )
 
 
-def _measure_loudness(path: Path) -> tuple[float | None, float | None]:
-    ffmpeg = require_binary("ffmpeg")
-    try:
-        result = subprocess.run(
-            [
-                ffmpeg,
-                "-hide_banner",
-                "-i",
-                str(path),
-                "-vn",
-                "-af",
-                "loudnorm=print_format=json",
-                "-f",
-                "null",
-                "-",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None, None
-    stderr = result.stderr
-    start = stderr.rfind("{")
-    end = stderr.rfind("}")
-    if start < 0 or end <= start:
+def _parse_loudnorm_metrics(stderr: str) -> tuple[float | None, float | None]:
+    """Extrai output_i/output_tp (finitos) do bloco JSON do loudnorm."""
+    start_brace = stderr.rfind("{")
+    end_brace = stderr.rfind("}")
+    if start_brace < 0 or end_brace <= start_brace:
         return None, None
     try:
-        parsed: object = json.loads(stderr[start : end + 1])
+        parsed: object = json.loads(stderr[start_brace : end_brace + 1])
     except json.JSONDecodeError:
         return None, None
     if not isinstance(parsed, dict):
         return None, None
     data = cast("dict[str, object]", parsed)
 
-    def as_float(value: object) -> float | None:
+    def as_finite_float(value: object) -> float | None:
+        if isinstance(value, bool):
+            return None
         if isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, str):
+            number = float(value)
+        elif isinstance(value, str):
             try:
-                return float(value)
+                number = float(value.strip())
             except ValueError:
                 return None
-        return None
+        else:
+            return None
+        return number if math.isfinite(number) else None
 
-    return as_float(data.get("input_i")), as_float(data.get("input_tp"))
+    return as_finite_float(data.get("output_i")), as_finite_float(data.get("output_tp"))
 
 
 def _normalize_pass(
@@ -178,13 +159,14 @@ def _normalize_pass(
     sample_rate: int,
     max_duration_sec: float,
     use_trim: bool,
-) -> None:
+) -> tuple[float | None, float | None]:
     ffmpeg = require_binary("ffmpeg")
     filters: list[str] = []
     if use_trim:
         filters.append(_TRIM_FILTERS)
     filters.append(
-        f"loudnorm=I={float(target_lufs):g}:TP={float(true_peak_db):g}:LRA=11"
+        f"loudnorm=I={float(target_lufs):g}:TP={float(true_peak_db):g}"
+        ":LRA=11:print_format=json"
     )
     cmd = [
         ffmpeg,
@@ -204,7 +186,8 @@ def _normalize_pass(
         "pcm_s16le",
         str(destination),
     ]
-    _run_ffmpeg(cmd, cleanup=destination)
+    result = run_ffmpeg(cmd, cleanup=destination)
+    return _parse_loudnorm_metrics(result.stderr)
 
 
 def normalize_sfx(
@@ -231,8 +214,10 @@ def normalize_sfx(
         raise ValueError("max_duration_sec deve ser > 0")
     destination.parent.mkdir(parents=True, exist_ok=True)
 
-    def normalize_with(use_trim: bool) -> AudioInfo:
-        _normalize_pass(
+    def normalize_with(
+        use_trim: bool,
+    ) -> tuple[AudioInfo, tuple[float | None, float | None]]:
+        metrics = _normalize_pass(
             source,
             destination,
             target_lufs=float(target_lufs),
@@ -241,32 +226,33 @@ def normalize_sfx(
             max_duration_sec=float(max_duration_sec),
             use_trim=use_trim,
         )
-        return probe_audio(destination)
+        return probe_audio(destination), metrics
 
     info: AudioInfo | None = None
+    metrics: tuple[float | None, float | None] = (None, None)
     try:
-        info = normalize_with(bool(trim_silence))
+        info, metrics = normalize_with(bool(trim_silence))
     except (MediaProcessingError, FileNotFoundError):
         info = None
     if info is None or info.duration_sec < 0.05:
         if not trim_silence:
-            _remove_partial(destination)
+            remove_partial(destination)
             raise MediaProcessingError(
                 f"normalização de áudio falhou ou produziu duração inválida: {source}"
             )
         try:
-            info = normalize_with(False)
+            info, metrics = normalize_with(False)
         except (MediaProcessingError, FileNotFoundError) as exc:
-            _remove_partial(destination)
+            remove_partial(destination)
             raise MediaProcessingError(
                 f"normalização de áudio falhou para {source}: {exc}"
             ) from exc
         if info.duration_sec < 0.05:
-            _remove_partial(destination)
+            remove_partial(destination)
             raise MediaProcessingError(
                 f"áudio normalizado com duração menor que 0.05s: {source}"
             )
-    lufs, peak = _measure_loudness(destination)
+    lufs, peak = metrics
     return AudioInfo(
         duration_sec=float(info.duration_sec),
         sample_rate=int(info.sample_rate),
@@ -303,7 +289,7 @@ def generate_waveform_png(
         "1",
         str(destination),
     ]
-    _run_ffmpeg(cmd, cleanup=destination)
+    run_ffmpeg(cmd, cleanup=destination)
     return destination
 
 

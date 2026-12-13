@@ -18,6 +18,7 @@ from broll_factory.extractors.video import search_youtube_urls
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import IngestPipeline
 from broll_factory.pipeline.maintenance import (
+    backfill_dhashes,
     backup_database,
     garbage_collect,
     reindex_embeddings,
@@ -484,11 +485,18 @@ def _cmd_reindex(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
     repo = _build_repo(settings)
     engine = _build_engine(settings, repo)
+    dhash_report = backfill_dhashes(repo)
     report = reindex_embeddings(repo, engine, force=bool(args.force))
     if getattr(args, "json", False):
-        print(report.model_dump_json())
+        payload = report.model_dump(mode="json")
+        payload["dhashes_updated"] = int(dhash_report.updated)
+        print(json.dumps(payload, ensure_ascii=False))
     else:
-        print(f"indexed: {report.indexed} skipped: {report.skipped} errors: {len(report.errors)}")
+        print(
+            f"dhashes_updated: {dhash_report.updated} "
+            f"indexed: {report.indexed} skipped: {report.skipped} "
+            f"errors: {len(report.errors)}"
+        )
         for asset_id, message in report.errors:
             print(f"#{asset_id}: {message}", file=sys.stderr)
     return 0
@@ -701,8 +709,8 @@ def _cmd_mcp_config(args: argparse.Namespace) -> int:
         command = sys.executable
         mcp_args = ["-m", "broll_factory.cli", "mcp"]
     else:
-        command = str(project_dir / "abrir-mcp.bat")
-        mcp_args = []
+        command = str(project_dir / "broll-factory.bat")
+        mcp_args = ["mcp"]
     config = {
         "mcpServers": {
             "broll-factory": {

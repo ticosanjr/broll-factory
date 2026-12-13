@@ -11,7 +11,8 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from broll_factory.config import Settings
-from broll_factory.db import AssetRepository
+from broll_factory.db import AssetRecord, AssetRepository, format_dhash
+from broll_factory.media.quality import compute_dhash
 from broll_factory.search.embedder import SemanticSearchEngine
 
 
@@ -21,6 +22,50 @@ class ReindexReport(BaseModel):
     indexed: int = 0
     skipped: int = 0
     errors: list[tuple[int, str]] = Field(default_factory=list)
+
+
+class DhashBackfillReport(BaseModel):
+    """Resultado do preenchimento retroativo de dHash."""
+
+    updated: int = 0
+    skipped: int = 0
+    errors: list[tuple[int, str]] = Field(default_factory=list)
+
+
+def _video_assets(repo: AssetRepository) -> list[AssetRecord]:
+    try:
+        assets = [
+            *repo.list_assets(status="inbox", media_type="video", limit=100000),
+            *repo.list_assets(status="approved", media_type="video", limit=100000),
+        ]
+    except TypeError:
+        assets = [
+            *repo.list_assets(status="inbox", limit=100000),
+            *repo.list_assets(status="approved", limit=100000),
+        ]
+        assets = [
+            asset for asset in assets if getattr(asset, "media_type", "video") == "video"
+        ]
+    assets.sort(key=lambda asset: int(asset.id))
+    return assets
+
+
+def backfill_dhashes(repo: AssetRepository) -> DhashBackfillReport:
+    """Preenche ``dhash`` ausente de vídeos inbox/approved a partir da thumbnail."""
+    report = DhashBackfillReport()
+    for asset in _video_assets(repo):
+        if getattr(asset, "dhash", None) is not None:
+            report.skipped += 1
+            continue
+        try:
+            if asset.thumb_path is None:
+                raise ValueError("asset sem thumb_path")
+            digest = compute_dhash(Path(asset.thumb_path))
+            repo.update_dhash(int(asset.id), format_dhash(digest))
+            report.updated += 1
+        except Exception as exc:
+            report.errors.append((int(asset.id), str(exc)))
+    return report
 
 
 class GcReport(BaseModel):
@@ -40,6 +85,7 @@ def reindex_embeddings(
     force: bool = False,
 ) -> ReindexReport:
     """Indexa assets inbox/approved sem embedding válido (ou todos se force)."""
+    backfill_dhashes(repo)
     report = ReindexReport()
     try:
         existing_rows = repo.load_embeddings(status=None)
@@ -173,8 +219,10 @@ def backup_database(db_path: Path, dest_path: Path) -> Path:
 
 
 __all__ = [
+    "DhashBackfillReport",
     "GcReport",
     "ReindexReport",
+    "backfill_dhashes",
     "backup_database",
     "garbage_collect",
     "reindex_embeddings",

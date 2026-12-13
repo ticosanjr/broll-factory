@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -17,8 +19,12 @@ _MAX_HEIGHT_PX = 8000
 _VIEWPORT_WIDTH = 1920
 _VIEWPORT_HEIGHT = 1080
 _HIDE_CSS = """
+html, body { overflow: auto !important; overflow-y: auto !important; height: auto !important; }
 [id*="cookie"], [class*="cookie"], [id*="consent"], [class*="consent"],
-[aria-label*="cookie" i] { display: none !important; }
+[aria-label*="cookie" i], [id*="onetrust"], [class*="onetrust"],
+[id*="didomi"], [class*="didomi"], [id*="cmp"], [class*="modal-backdrop"] {
+  display: none !important;
+}
 """
 _SUFFIX_BY_FORMAT = {
     "PNG": ".png",
@@ -88,42 +94,67 @@ def extract_large_images(
     """Baixa/decodifica imagens elegíveis (lista vinda da página) como arquivos."""
     destination_dir = Path(output_dir)
     results: list[Path] = []
-    for item in page_images:
-        if len(results) >= max_images:
-            break
-        src_obj = item.get("src")
-        if not isinstance(src_obj, str) or not src_obj.strip():
-            continue
-        src = src_obj.strip()
-        natural_width = item.get("naturalWidth", item.get("natural_width"))
-        if isinstance(natural_width, (int, float)) and int(natural_width) < min_image_width:
-            continue
-        content: bytes | None = None
-        if src.startswith("data:"):
-            header, comma, payload = src.partition(",")
-            if comma and ";base64" in header:
+    with contextlib.ExitStack() as stack:
+        client: httpx.Client | None = None
+        for item in page_images:
+            if len(results) >= max_images:
+                break
+            src_obj = item.get("src")
+            if not isinstance(src_obj, str) or not src_obj.strip():
+                continue
+            src = src_obj.strip()
+            natural_width = item.get("naturalWidth", item.get("natural_width"))
+            if isinstance(natural_width, (int, float)) and int(natural_width) < min_image_width:
+                continue
+            content: bytes | None = None
+            if src.startswith("data:"):
+                header, comma, payload = src.partition(",")
+                if comma and ";base64" in header:
+                    try:
+                        content = base64.b64decode(payload, validate=False)
+                    except ValueError:
+                        continue
+            elif src.startswith(("http://", "https://")):
+                if client is None:
+                    client = stack.enter_context(
+                        httpx.Client(timeout=15.0, follow_redirects=True)
+                    )
                 try:
-                    content = base64.b64decode(payload, validate=False)
-                except ValueError:
+                    response = client.get(src)
+                except httpx.HTTPError:
                     continue
-        elif src.startswith(("http://", "https://")):
-            try:
-                response = httpx.get(src, timeout=15.0, follow_redirects=True)
-            except httpx.HTTPError:
+                if response.status_code != 200:
+                    continue
+                content = response.content
+            else:
                 continue
-            if response.status_code != 200:
+            if content is None:
                 continue
-            content = response.content
-        else:
-            continue
-        if content is None:
-            continue
-        saved = _save_image_bytes(
-            content, destination_dir, len(results) + 1, min_image_width
-        )
-        if saved is not None:
-            results.append(saved)
+            saved = _save_image_bytes(
+                content, destination_dir, len(results) + 1, min_image_width
+            )
+            if saved is not None:
+                results.append(saved)
     return results
+
+
+def _warmup_lazy_images(page: Any) -> None:
+    """Rola a página para disparar lazy-load e volta ao topo (best-effort)."""
+    try:
+        height_value = page.evaluate("document.documentElement.scrollHeight")
+        scroll_height = int(height_value) if isinstance(height_value, (int, float)) else 0
+        target = min(scroll_height, _MAX_HEIGHT_PX)
+        position = 0
+        for _step in range(4):
+            position += _VIEWPORT_HEIGHT
+            page.evaluate(f"window.scrollTo(0, {int(position)})")
+            page.wait_for_timeout(250)
+            if position >= target:
+                break
+        page.evaluate("window.scrollTo(0, 0)")
+        page.wait_for_timeout(1500)
+    except Exception:
+        return
 
 
 def capture_website(
@@ -169,6 +200,7 @@ def capture_website(
                 ) as context, context.new_page() as page:
                     page.goto(target_url, wait_until="load", timeout=timeout_ms)
                     page.add_style_tag(content=_HIDE_CSS)
+                    _warmup_lazy_images(page)
                     title = str(page.title() or "")
                     page_image_infos: list[Mapping[str, object]] = []
                     if extract_images:

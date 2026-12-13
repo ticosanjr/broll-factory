@@ -151,8 +151,18 @@ def test_export_fcpxml_structure_and_timeline(tmp_path: Path) -> None:
     sfx_assets = [el for el in assets if el.attrib.get("hasAudio") == "1"]
     assert len(video_assets) == 2
     assert len(sfx_assets) == 1
-    assert all(el.attrib["src"].startswith("file:///") for el in assets)
-    assert "%20" in video_assets[0].attrib["src"]
+    # FCPXML 1.9 estrito: src vive no <media-rep>, nunca no <asset>.
+    for asset_el in assets:
+        assert "src" not in asset_el.attrib
+        media_rep = asset_el.find("media-rep")
+        assert media_rep is not None
+        assert media_rep.attrib["kind"] == "original-media"
+        assert media_rep.attrib["src"].startswith("file:///")
+    first_rep = video_assets[0].find("media-rep")
+    assert first_rep is not None
+    assert "%20" in first_rep.attrib["src"]
+    assert video_assets[0].attrib["format"] == "r1"
+    assert "format" not in sfx_assets[0].attrib
     assert sfx_assets[0].attrib["audioChannels"] == "2"
     assert sfx_assets[0].attrib["audioRate"] == "48000"
 
@@ -184,6 +194,45 @@ def test_export_fcpxml_structure_and_timeline(tmp_path: Path) -> None:
     assert len(sfx_clips) == 2
     assert all(clip.attrib["role"] == "effects" for clip in sfx_clips)
     assert all(clip.attrib["ref"] == sfx_assets[0].attrib["id"] for clip in sfx_clips)
+
+
+def test_export_fcpxml_orphan_sfx_attaches_to_initial_gap(tmp_path: Path) -> None:
+    plan = MatchPlan(
+        total_cues=2,
+        matched_count=1,
+        gap_count=0,
+        coverage_ratio=0.5,
+        matched=[_slot(1, 2.0, 5.0, str(tmp_path / "late.mp4"), duration=3.0)],
+        sfx_suggestions=[
+            SfxSuggestion(
+                cue_index=99,
+                start_sec=1.0,
+                trigger_reason="sfx:pop para tipo:tweet",
+                asset_id=900,
+                file_path=str(tmp_path / "pop.wav"),
+                duration_sec=0.5,
+                tags=["sfx:pop", "tipo:sfx"],
+                score=1.0,
+            )
+        ],
+    )
+    output = tmp_path / "orphan.fcpxml"
+    export_match_plan_fcpxml(plan, output, fps=30)
+    root = ET.fromstring(output.read_text(encoding="utf-8"))
+    spine = root.find("./library/event/project/sequence/spine")
+    assert spine is not None
+    children = list(spine)
+    assert children[0].tag == "gap"
+    assert children[0].attrib["offset"] == "0s"
+    assert children[0].attrib["duration"] == "60/30s"
+    orphan_clip = children[0].find("asset-clip")
+    assert orphan_clip is not None
+    assert orphan_clip.attrib["lane"] == "-1"
+    assert orphan_clip.attrib["role"] == "effects"
+    assert orphan_clip.attrib["offset"] == "30/30s"
+    main_clip = children[1]
+    assert main_clip.tag == "asset-clip"
+    assert list(main_clip) == []
 
 
 def test_export_fcpxml_validation_errors(tmp_path: Path) -> None:

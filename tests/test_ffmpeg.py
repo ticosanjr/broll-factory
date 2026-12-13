@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+import broll_factory.media.ffmpeg as ffmpeg_module
 from broll_factory.media.ffmpeg import (
     EncoderUnavailableError,
     FfmpegNotFoundError,
@@ -20,6 +21,7 @@ from broll_factory.media.ffmpeg import (
     encode_png_stream,
     extract_middle_frame,
     image_to_ken_burns,
+    list_ffmpeg_encoders,
     normalize_video,
     probe_media,
     require_binary,
@@ -164,6 +166,34 @@ def test_extract_middle_frame(tmp_path: Path) -> None:
     assert output.exists() and output.stat().st_size > 0
     with Image.open(output) as image:
         assert image.size == (640, 360)
+
+
+def test_extract_middle_frame_with_duration_skips_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _make_video(tmp_path / "in.mp4", duration=2.0)
+
+    def failing_probe(_path: Path) -> object:
+        raise AssertionError("probe_media não deveria ser chamado")
+
+    monkeypatch.setattr(ffmpeg_module, "probe_media", failing_probe)
+    output = tmp_path / "thumb.png"
+    result = extract_middle_frame(source, output, duration_sec=2.0)
+    assert result == output
+    assert output.exists()
+
+
+def test_extract_middle_frame_negative_duration_raises(tmp_path: Path) -> None:
+    source = _make_video(tmp_path / "in.mp4", duration=1.0)
+    with pytest.raises(ValueError):
+        extract_middle_frame(source, tmp_path / "thumb.png", duration_sec=-1.0)
+
+
+def test_list_ffmpeg_encoders_cached() -> None:
+    encoders = list_ffmpeg_encoders()
+    assert isinstance(encoders, frozenset)
+    assert "libx264" in encoders
+    assert list_ffmpeg_encoders() is encoders
 
 
 # -- Ken Burns -------------------------------------------------------------

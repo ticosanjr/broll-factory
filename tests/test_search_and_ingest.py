@@ -458,8 +458,11 @@ def test_ingest_website_with_ken_burns(
     mocked_pipeline: tuple[Settings, AssetRepository, IngestPipeline],
 ) -> None:
     _settings, repo, pipeline = mocked_pipeline
+    # max_dhash_distance=None: os vídeos fake são cores sólidas (dhash 0 igual).
     records = pipeline.ingest_url(
-        "https://example.com/article", include_ken_burns=True
+        "https://example.com/article",
+        include_ken_burns=True,
+        max_dhash_distance=None,
     )
     assert len(records) == 2
     assert "tipo:site3d" in records[0].tags
@@ -501,6 +504,7 @@ def test_ingest_entity_video(
         "sam-altman",
         max_clips=2,
         auto_approve=True,
+        max_dhash_distance=None,
     )
     assert len(records) == 2
     assert all(record.status == "approved" for record in records)
@@ -538,7 +542,8 @@ def test_ingest_batch_partial_errors_and_cleanup(
             "https://x.com/sama/status/123",
             "not-a-url",
             "https://example.com/article",
-        ]
+        ],
+        max_dhash_distance=None,
     )
     assert len(report.created) == 2
     assert len(report.errors) == 1

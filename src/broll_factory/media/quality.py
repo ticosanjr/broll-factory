@@ -20,26 +20,25 @@ class FrameQuality(BaseModel):
     reject_reason: str | None = None
 
 
-def _load_gray(image_path: Path) -> np.ndarray:
-    with Image.open(Path(image_path)) as image:
-        gray = np.array(image.convert("L"), dtype=np.float32)
-    return gray
+def _dhash_from_gray_image(gray_image: Image.Image, hash_size: int = 8) -> int:
+    """Empacota os bits do dHash (MSB-first) a partir de uma imagem em escala de cinza."""
+    if int(hash_size) < 1:
+        raise ValueError("hash_size deve ser >= 1")
+    size = int(hash_size)
+    arr = np.array(gray_image.resize((size + 1, size)), dtype=np.float32)
+    diff = (arr[:, 1:] > arr[:, :-1]).reshape(-1)
+    result = 0
+    for bit in diff:
+        result = (result << 1) | int(bit)
+    return int(result)
 
 
 def compute_dhash(image_path: Path, hash_size: int = 8) -> int:
     """dHash de ``hash_size*hash_size`` bits por comparação horizontal."""
     if int(hash_size) < 1:
         raise ValueError("hash_size deve ser >= 1")
-    size = int(hash_size)
     with Image.open(Path(image_path)) as image:
-        resized = image.convert("L").resize((size + 1, size))
-        arr = np.array(resized, dtype=np.float32)
-    result = 0
-    for row in arr:
-        for x in range(size):
-            bit = 1 if float(row[x + 1]) > float(row[x]) else 0
-            result = (result << 1) | bit
-    return int(result)
+        return _dhash_from_gray_image(image.convert("L"), int(hash_size))
 
 
 def hamming_distance(a: int, b: int) -> int:
@@ -69,22 +68,24 @@ def evaluate_frame_quality(
     path = Path(image_path)
     if min_luma > max_luma:
         raise ValueError("min_luma deve ser <= max_luma")
-    gray = _load_gray(path)
-    if gray.ndim != 2 or gray.shape[0] < 3 or gray.shape[1] < 3:
-        raise ValueError(
-            f"imagem menor que 3x3 px não pode ser avaliada: {path} shape={gray.shape}"
+    with Image.open(path) as image:
+        gray_img = image.convert("L")
+        gray = np.array(gray_img, dtype=np.float32)
+        if gray.ndim != 2 or gray.shape[0] < 3 or gray.shape[1] < 3:
+            raise ValueError(
+                f"imagem menor que 3x3 px não pode ser avaliada: {path} shape={gray.shape}"
+            )
+        mean_luma = float(gray.mean())
+        center = gray[1:-1, 1:-1]
+        laplacian = (
+            center * -4.0
+            + gray[:-2, 1:-1]
+            + gray[2:, 1:-1]
+            + gray[1:-1, :-2]
+            + gray[1:-1, 2:]
         )
-    mean_luma = float(gray.mean())
-    center = gray[1:-1, 1:-1]
-    laplacian = (
-        center * -4.0
-        + gray[:-2, 1:-1]
-        + gray[2:, 1:-1]
-        + gray[1:-1, :-2]
-        + gray[1:-1, 2:]
-    )
-    sharpness = float(np.var(laplacian))
-    dhash = compute_dhash(path)
+        sharpness = float(np.var(laplacian))
+        dhash = _dhash_from_gray_image(gray_img)
 
     reject_reason: str | None = None
     if mean_luma < float(min_luma):

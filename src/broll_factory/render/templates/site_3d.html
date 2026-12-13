@@ -70,6 +70,7 @@
     </div>
   </div>
 </div>
+<script src="_common.js"></script>
 <script>
 (function () {
   "use strict";
@@ -79,34 +80,23 @@
   var shineEl = null;
   var windowEl = null;
   var cameraPreset = "tilt_left";
+  var Common = window.__BrollCommon;
+  var clamp01 = Common.clamp01;
+  var easeInOut = Common.easeInOut;
+  var waitForImages = Common.waitForImages;
 
-  function clamp01(value) {
-    if (!isFinite(value)) { return 0; }
-    return Math.min(1, Math.max(0, value));
-  }
 
   function finiteNumber(value, fallback) {
     var parsed = parseFloat(value);
     return isFinite(parsed) ? parsed : fallback;
   }
 
-  function easeInOut(x) {
-    x = clamp01(x);
-    return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
-  }
 
-  function waitForImage(img) {
-    if (img.complete && img.naturalWidth > 0) { return Promise.resolve(); }
-    return new Promise(function (resolve) {
-      img.addEventListener("load", resolve, { once: true });
-      img.addEventListener("error", resolve, { once: true });
-    });
-  }
 
   window.__initTemplate = async function (payload) {
     state = payload || {};
     var presets = ["tilt_left", "tilt_right", "zoom_in", "zoom_out"];
-    cameraPreset = presets.indexOf(state.camera_preset) >= 0 ? state.camera_preset : "tilt_left";
+    cameraPreset = Common.resolveCameraPreset(state.camera_preset, presets, "tilt_left");
     document.body.className = state.alpha === true ? "alpha" : "";
     windowEl = document.getElementById("window");
     viewportEl = document.getElementById("viewport");
@@ -128,7 +118,7 @@
     var uri = typeof state.screenshot_data_uri === "string" ? state.screenshot_data_uri : "";
     shotEl.src = uri;
     if (document.fonts && document.fonts.ready) { await document.fonts.ready; }
-    await waitForImage(shotEl);
+    await waitForImages(windowEl);
     window.__renderFrame(0, 2);
     return true;
   };
