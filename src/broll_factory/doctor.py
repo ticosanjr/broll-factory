@@ -363,6 +363,25 @@ def _check_sqlite_db(settings: Settings) -> CheckResult:
     )
 
 
+def _check_network_security(settings: Settings) -> CheckResult:
+    token_state = "configurado" if settings.api_token else "não configurado"
+    if settings.api_host.strip() == "0.0.0.0" and not settings.api_token:
+        return CheckResult(
+            name="network_security",
+            status="warn",
+            detail=(
+                "API exposta em todas as interfaces (0.0.0.0) sem token "
+                f"(api_token {token_state})"
+            ),
+            fix_hint="defina API_TOKEN no .env para uso em LAN/Docker",
+        )
+    return CheckResult(
+        name="network_security",
+        status="ok",
+        detail=f"host={settings.api_host}; api_token {token_state}",
+    )
+
+
 _CHECKS: tuple[tuple[str, Callable[[Settings], CheckResult]], ...] = (
     ("python_version", _check_python_version),
     ("ffmpeg_and_ffprobe", _check_ffmpeg_and_ffprobe),
@@ -372,6 +391,7 @@ _CHECKS: tuple[tuple[str, Callable[[Settings], CheckResult]], ...] = (
     ("yt_dlp", _check_yt_dlp),
     ("torch_cuda", _check_torch_cuda),
     ("sqlite_db", _check_sqlite_db),
+    ("network_security", _check_network_security),
 )
 
 

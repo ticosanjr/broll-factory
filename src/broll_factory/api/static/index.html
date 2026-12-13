@@ -3,70 +3,56 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>broll-factory — Aprovação rápida</title>
-<style>
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b1220; color: #e7e9ea; }
-  header { display: flex; align-items: center; gap: 16px; padding: 14px 20px; background: #111a2b; border-bottom: 1px solid #26334d; }
-  header h1 { font-size: 20px; margin: 0; }
-  header .hint { color: #8b98a5; font-size: 14px; }
-  kbd { background: #26334d; border-radius: 6px; padding: 1px 7px; font-family: inherit; }
-  #layout { display: grid; grid-template-columns: 1fr 340px; gap: 0; min-height: calc(100vh - 57px); }
-  main { padding: 20px; }
-  aside { padding: 20px; background: #0d1626; border-left: 1px solid #26334d; }
-  aside h2 { font-size: 16px; margin: 18px 0 10px; }
-  aside h2:first-child { margin-top: 0; }
-  #queue-label { color: #8b98a5; font-size: 14px; margin-bottom: 12px; }
-  .card { width: min(880px, 100%); margin: 0 auto 18px; background: #15202b; border: 2px solid #26334d; border-radius: 18px; overflow: hidden; }
-  .card.active { border-color: #1d9bf0; box-shadow: 0 0 0 3px rgba(29,155,240,0.25); }
-  .card video { width: 100%; display: block; background: #000; aspect-ratio: 16 / 9; }
-  .card audio { width: 100%; display: block; background: #0d1626; }
-  .card .waveform { width: 100%; display: block; background: #0d1626; }
-  .meta { padding: 14px 18px; }
-  .title { font-weight: 600; margin-bottom: 8px; overflow-wrap: anywhere; }
-  .chips span { display: inline-block; background: #1d2c44; border-radius: 999px; padding: 2px 10px; margin: 0 6px 6px 0; font-size: 13px; color: #b9d7f5; }
-  .actions { display: flex; gap: 10px; padding: 0 18px 16px; flex-wrap: wrap; }
-  button { background: #1d9bf0; color: #fff; border: 0; border-radius: 10px; padding: 9px 16px; font-size: 15px; cursor: pointer; }
-  button.secondary { background: #26334d; }
-  button.danger { background: #c2273f; }
-  input[type="text"], textarea { width: 100%; background: #111a2b; color: #e7e9ea; border: 1px solid #26334d; border-radius: 10px; padding: 10px 12px; font-size: 15px; }
-  textarea { min-height: 110px; resize: vertical; }
-  label.check { display: flex; gap: 8px; align-items: center; margin: 10px 0; font-size: 14px; }
-  .prefixes { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
-  .prefixes button { padding: 5px 10px; font-size: 13px; }
-  #tag-editor { margin-top: 12px; }
-  #results, #ingest-report { font-size: 14px; color: #b9c6d8; overflow-wrap: anywhere; }
-  .result { padding: 10px 0; border-bottom: 1px solid #26334d; }
-  .result img { width: 96px; border-radius: 8px; display: block; margin-bottom: 6px; }
-  .empty { color: #8b98a5; padding: 30px 0; text-align: center; }
-</style>
+<title>broll-factory — Biblioteca de B-rolls & SFX</title>
+<link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-<header>
-  <h1>broll-factory</h1>
-  <span class="hint">
-    <kbd>A</kbd> aprovar · <kbd>D</kbd> rejeitar · <kbd>Shift+D</kbd> rejeitar e apagar · <kbd>T</kbd> editar tags
-  </span>
-</header>
-<div id="layout">
-  <main>
-    <div style="display:flex;gap:10px;margin-bottom:12px">
-      <button type="button" id="mode-video-btn" class="mode-btn" data-media-type="video">Vídeos</button>
-      <button type="button" id="mode-sfx-btn" class="mode-btn secondary" data-media-type="sfx">Efeitos Sonoros (SFX)</button>
-      <button type="button" id="batch-approve-btn">Aprovar Selecionados</button>
-      <button type="button" id="batch-reject-btn" class="danger">Rejeitar Selecionados</button>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">broll-factory <span>v0.5</span></div>
+    <nav id="tabs">
+      <button type="button" class="tab-btn active" data-tab="inbox">Inbox</button>
+      <button type="button" class="tab-btn" data-tab="gallery">Acervo</button>
+      <button type="button" class="tab-btn" data-tab="ingest">Ingestão &amp; Criação</button>
+      <button type="button" class="tab-btn" data-tab="entities">Entidades &amp; YouTube</button>
+      <button type="button" class="tab-btn" data-tab="script">Roteiro &amp; FCPXML</button>
+      <button type="button" class="tab-btn" data-tab="system">Diagnóstico &amp; Sistema</button>
+    </nav>
+    <div class="hint">
+      <kbd>A</kbd> Aprovar<br>
+      <kbd>D</kbd> Rejeitar<br>
+      <kbd>Shift+D</kbd> Rejeitar e apagar<br>
+      <kbd>T</kbd> Editar tags<br>
+      <kbd>Space</kbd> Tocar/pausar áudio<br>
+      <kbd>?</kbd> Ajuda
     </div>
-    <div id="queue-label">Fila do inbox</div>
-    <div id="queue"></div>
-  </main>
-  <aside>
-    <h2>Editar tags do item ativo</h2>
-    <div id="tag-editor">
+  </aside>
+
+  <main>
+    <section id="tab-inbox" class="tab-panel active">
+      <h2>Inbox (Curadoria)</h2>
+      <div class="row">
+        <button type="button" class="mode-btn" data-media-type="video">Vídeos</button>
+        <button type="button" class="mode-btn secondary" data-media-type="sfx">Efeitos Sonoros (SFX)</button>
+        <button type="button" class="mode-btn secondary" data-media-type="music">Músicas (BGM)</button>
+      </div>
+      <div class="row" data-endpoint="/api/assets/batch-status">
+        <label class="check"><input type="checkbox" id="select-all-assets" class="batch-select-all"> Selecionar todos</label>
+        <button type="button" id="batch-approve-btn" data-endpoint="/api/assets/batch-status">Aprovar Selecionados</button>
+        <button type="button" id="batch-reject-btn" class="danger" data-endpoint="/api/assets/batch-status">Rejeitar Selecionados</button>
+      </div>
+      <div id="queue-label" class="muted">Fila do inbox</div>
+      <div class="spacer"></div>
+      <div id="queue"></div>
+      <h3>Preview de áudio selecionado</h3>
+      <audio id="sfx-preview-audio" controls preload="metadata"></audio>
+      <h3>Editar tags do item ativo</h3>
       <div class="prefixes">
         <button type="button" class="secondary prefix-btn" data-prefix="ent:">ent:</button>
         <button type="button" class="secondary prefix-btn" data-prefix="tipo:">tipo:</button>
         <button type="button" class="secondary prefix-btn" data-prefix="tema:">tema:</button>
         <button type="button" class="secondary prefix-btn" data-prefix="uso:">uso:</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="sfx:">sfx:</button>
         <button type="button" class="secondary prefix-btn" data-prefix="sfx:whoosh">sfx:whoosh</button>
         <button type="button" class="secondary prefix-btn" data-prefix="sfx:pop">sfx:pop</button>
         <button type="button" class="secondary prefix-btn" data-prefix="sfx:click">sfx:click</button>
@@ -75,554 +61,188 @@
         <button type="button" class="secondary prefix-btn" data-prefix="sfx:glitch">sfx:glitch</button>
         <button type="button" class="secondary prefix-btn" data-prefix="sfx:typing">sfx:typing</button>
         <button type="button" class="secondary prefix-btn" data-prefix="sfx:notification">sfx:notification</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="music:">music:</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="mood:">mood:</button>
       </div>
       <input type="text" id="tags-input" placeholder="ent:exemplo, tipo:footage">
-      <div style="height:10px"></div>
+      <div class="spacer"></div>
       <button type="button" id="tags-save">Salvar tags</button>
-    </div>
+    </section>
 
-    <h2>Criar Manual (Tweet / Headline)</h2>
-    <input type="text" id="manual-author" placeholder="Autor do tweet">
-    <div style="height:8px"></div>
-    <input type="text" id="manual-handle" placeholder="@handle">
-    <div style="height:8px"></div>
-    <textarea id="manual-text" placeholder="Texto do tweet"></textarea>
-    <div style="height:8px"></div>
-    <input type="text" id="manual-highlight" placeholder="Trecho em destaque (highlight)">
-    <div style="height:8px"></div>
-    <input type="text" id="manual-tags" placeholder="tags: ent:exemplo, tema:tech">
-    <label class="check"><input type="checkbox" id="manual-verified" checked> Verificado</label>
-    <label class="check"><input type="checkbox" id="manual-alpha"> Alpha (fundo transparente)</label>
-    <button type="button" id="manual-preview-btn">Preview PNG</button>
-    <button type="button" id="manual-generate-btn">Gerar B-roll (tweet)</button>
-    <div style="height:10px"></div>
-    <img id="manual-preview-img" alt="Preview do tweet" style="display:none;width:100%;border-radius:12px">
-    <div style="height:14px"></div>
-    <input type="text" id="headline-source" placeholder="Fonte da manchete">
-    <div style="height:8px"></div>
-    <input type="text" id="headline-title" placeholder="Manchete">
-    <div style="height:8px"></div>
-    <input type="text" id="headline-subtitle" placeholder="Subtítulo">
-    <div style="height:8px"></div>
-    <button type="button" id="headline-generate-btn">Gerar B-roll (headline)</button>
-    <div id="manual-report"></div>
+    <section id="tab-gallery" class="tab-panel">
+      <h2>Acervo (Galeria)</h2>
+      <div class="row">
+        <select id="gallery-media-type">
+          <option value="">Todos os tipos</option>
+          <option value="video">Vídeos</option>
+          <option value="sfx">SFX</option>
+          <option value="music">Músicas (BGM)</option>
+        </select>
+        <select id="gallery-status">
+          <option value="">Todos os status</option>
+          <option value="approved">approved</option>
+          <option value="inbox">inbox</option>
+          <option value="rejected">rejected</option>
+        </select>
+        <input type="text" id="gallery-tag" placeholder="tag (ex.: ent:sam-altman)">
+        <input type="text" id="gallery-q" placeholder="busca textual">
+        <select id="gallery-sort">
+          <option value="newest">newest</option>
+          <option value="oldest">oldest</option>
+          <option value="least_used">least_used</option>
+          <option value="most_used">most_used</option>
+          <option value="duration_desc">duration_desc</option>
+          <option value="duration_asc">duration_asc</option>
+          <option value="bpm_asc">bpm_asc</option>
+          <option value="bpm_desc">bpm_desc</option>
+        </select>
+      </div>
+      <div class="row">
+        <button type="button" id="gallery-filter-btn">Buscar textual</button>
+        <button type="button" id="gallery-semantic-btn" class="secondary">Buscar semântica</button>
+        <input type="text" id="gallery-batch-tags" placeholder="tags em lote (separadas por vírgula)">
+        <button type="button" id="gallery-apply-tags-btn" class="secondary">Aplicar tags aos selecionados</button>
+      </div>
+      <div id="gallery-results"></div>
+      <div id="gallery-grid"></div>
+      <div class="spacer"></div>
+      <div class="row">
+        <button type="button" id="gallery-prev" class="secondary">Anterior</button>
+        <span id="gallery-page-info" class="muted"></span>
+        <button type="button" id="gallery-next" class="secondary">Próxima</button>
+      </div>
+    </section>
 
-    <h2>Upload Local</h2>
-    <input type="file" id="upload-file">
-    <div style="height:8px"></div>
-    <input type="text" id="upload-tags" placeholder="tags separadas por vírgula">
-    <div style="height:10px"></div>
-    <button type="button" id="upload-btn">Enviar upload</button>
-    <button type="button" id="seed-sfx-btn" class="secondary">Gerar Pack SFX Inicial (8 efeitos)</button>
-    <div id="upload-report"></div>
+    <section id="tab-ingest" class="tab-panel">
+      <h2>Ingestão &amp; Criação</h2>
+      <h3>Ingestão em lote (jobs)</h3>
+      <textarea id="ingest-urls" placeholder="Cole URLs (uma por linha): x.com/..., youtube.com/..., sites"></textarea>
+      <div class="spacer"></div>
+      <input type="text" id="ingest-tags" placeholder="tags extras: ent:exemplo, tema:tech">
+      <label class="check"><input type="checkbox" id="ingest-alpha"> Fundo transparente (alpha)</label>
+      <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest">Ingerir em lote</button>
+      <div id="job-progress-wrap" style="display:none">
+        <div id="job-progress-bar"></div>
+      </div>
+      <div id="job-progress-label"></div>
+      <div id="ingest-report" class="muted"></div>
 
-    <h2>Busca semântica</h2>
-    <input type="text" id="search-input" placeholder="Descreva o B-roll...">
-    <div style="height:10px"></div>
-    <button type="button" id="search-btn">Buscar</button>
-    <div id="results"></div>
+      <h3>Upload Local</h3>
+      <input type="file" id="upload-file">
+      <div class="spacer"></div>
+      <div class="row">
+        <input type="text" id="upload-tags" placeholder="tags do upload (vírgula)">
+        <input type="number" id="upload-music-bpm" placeholder="BPM (música, opcional)" step="0.1">
+      </div>
+      <div class="row">
+        <button type="button" id="upload-media-btn" data-endpoint="/api/upload/media">Enviar vídeo/imagem</button>
+        <button type="button" id="upload-sfx-btn" class="secondary" data-endpoint="/api/upload/sfx">Enviar SFX</button>
+        <button type="button" id="upload-music-btn" class="secondary" data-endpoint="/api/upload/music">Enviar música</button>
+      </div>
+      <div class="row">
+        <button type="button" id="seed-sfx-btn" class="secondary">Gerar Pack SFX Inicial (8 efeitos)</button>
+        <button type="button" id="seed-music-btn" class="secondary">Gerar Pack Músicas Inicial (4 beds)</button>
+      </div>
+      <div id="upload-report" class="muted"></div>
 
-    <h2>Ingerir URLs</h2>
-    <textarea id="ingest-urls" placeholder="Cole uma URL por linha: x.com/..., youtube.com/..., sites"></textarea>
-    <div style="height:10px"></div>
-    <input type="text" id="ingest-tags" placeholder="tags extras: ent:exemplo, tema:tech">
-    <label class="check"><input type="checkbox" id="ingest-alpha"> Fundo transparente (alpha)</label>
-    <button type="button" id="ingest-btn">Ingerir</button>
-    <div id="job-progress-wrap" style="display:none;height:12px;background:#26334d;border-radius:999px;margin-top:12px;overflow:hidden">
-      <div id="job-progress-bar" style="height:100%;width:0%;background:#1d9bf0"></div>
-    </div>
-    <div id="job-progress-label" style="font-size:13px;color:#8b98a5;margin-top:6px"></div>
-    <div id="ingest-report"></div>
-  </aside>
+      <h3>Criar Manual (Tweet / Headline)</h3>
+      <input type="text" id="manual-author" placeholder="Autor do tweet">
+      <div class="spacer"></div>
+      <input type="text" id="manual-handle" placeholder="@handle">
+      <div class="spacer"></div>
+      <textarea id="manual-text" placeholder="Texto do tweet"></textarea>
+      <div class="spacer"></div>
+      <input type="text" id="manual-highlight" placeholder="Trecho em destaque (highlight)">
+      <div class="spacer"></div>
+      <input type="text" id="manual-tags" placeholder="tags: ent:exemplo, tema:tech">
+      <label class="check"><input type="checkbox" id="manual-verified" checked> Verificado</label>
+      <label class="check"><input type="checkbox" id="manual-alpha"> Alpha (fundo transparente)</label>
+      <div class="row">
+        <button type="button" id="manual-preview-btn" data-endpoint="/api/preview/tweet">Preview PNG</button>
+        <button type="button" id="manual-generate-btn" data-endpoint="/api/ingest/manual-tweet">Gerar B-roll (tweet)</button>
+      </div>
+      <img id="manual-preview-img" alt="Preview do tweet" style="display:none;width:100%;border-radius:12px">
+      <div class="spacer"></div>
+      <input type="text" id="headline-source" placeholder="Fonte da manchete">
+      <div class="spacer"></div>
+      <input type="text" id="headline-title" placeholder="Manchete">
+      <div class="spacer"></div>
+      <input type="text" id="headline-subtitle" placeholder="Subtítulo">
+      <div class="spacer"></div>
+      <button type="button" id="headline-generate-btn" data-endpoint="/api/ingest/headline">Gerar B-roll (headline)</button>
+      <div id="manual-report" class="muted"></div>
+    </section>
+
+    <section id="tab-entities" class="tab-panel">
+      <h2>Entidades &amp; YouTube</h2>
+      <div class="row">
+        <input type="text" id="discover-query" placeholder="Buscar vídeos no YouTube">
+        <button type="button" id="discover-btn">Descobrir vídeos</button>
+      </div>
+      <div id="discover-results"></div>
+      <h3>Fatiar para Entidade</h3>
+      <input type="text" id="slice-url" placeholder="url_or_path (URL ou caminho local)">
+      <div class="spacer"></div>
+      <div class="row">
+        <input type="text" id="slice-entity" placeholder="entity_slug">
+        <input type="number" id="slice-max-clips" value="30" min="1">
+        <label class="check"><input type="checkbox" id="slice-approve"> Aprovar clipes</label>
+      </div>
+      <button type="button" id="slice-submit-btn" data-endpoint="/api/jobs/slice-entity">Fatiar Entidade</button>
+      <div id="slice-progress-wrap" class="progress-wrap" style="display:none">
+        <div id="slice-progress-bar" class="progress-bar"></div>
+      </div>
+      <div id="slice-progress-label"></div>
+    </section>
+
+    <section id="tab-script" class="tab-panel">
+      <h2>Roteiro &amp; FCPXML</h2>
+      <textarea id="script-srt" placeholder="Cole o roteiro .srt aqui"></textarea>
+      <div class="spacer"></div>
+      <input type="file" id="script-file" accept=".srt">
+      <div class="spacer"></div>
+      <div class="row">
+        <input type="number" id="script-min-score" value="0.22" step="0.01" placeholder="min_score">
+        <label class="check"><input type="checkbox" id="script-include-sfx" checked> Incluir SFX</label>
+        <label class="check"><input type="checkbox" id="script-include-music"> Incluir Música</label>
+        <input type="text" id="script-music-query" placeholder="music_query (ex.: tech)">
+      </div>
+      <div class="row">
+        <button type="button" id="script-match-btn">Planejar B-rolls</button>
+        <button type="button" id="script-export-btn" class="secondary">Exportar FCPXML 1.9</button>
+      </div>
+      <div id="script-summary" class="muted"></div>
+      <h3>Matched</h3>
+      <div id="script-matched-list"></div>
+      <h3>Gaps</h3>
+      <div id="script-gaps-list"></div>
+      <h3>SFX</h3>
+      <div id="script-sfx-list"></div>
+      <h3>Música</h3>
+      <div id="script-music-list"></div>
+    </section>
+
+    <section id="tab-system" class="tab-panel">
+      <h2>Diagnóstico &amp; Sistema</h2>
+      <div id="stats-cards" class="stat-grid"></div>
+      <h3>Doctor</h3>
+      <div id="doctor-list"></div>
+      <h3>API Token (LAN/Docker)</h3>
+      <div class="row">
+        <input type="text" id="api-token-input" placeholder="API_TOKEN (opcional)">
+        <button type="button" id="api-token-save">Salvar token</button>
+        <button type="button" id="system-refresh" class="secondary">Atualizar diagnóstico</button>
+      </div>
+      <div class="muted">O token é salvo no navegador (localStorage) e enviado como X-API-Key nas chamadas e como ?token= nas URLs de mídia.</div>
+    </section>
+  </main>
 </div>
-<script>
-(function () {
-  "use strict";
-  var queueEl = document.getElementById("queue");
-  var tagsInput = document.getElementById("tags-input");
-  var state = { assets: [], activeIndex: 0, mediaType: "video" };
 
-  function activeAsset() {
-    return state.assets[state.activeIndex] || null;
-  }
-
-  function setActive(index) {
-    state.activeIndex = Math.max(0, Math.min(index, Math.max(0, state.assets.length - 1)));
-    render();
-    var asset = activeAsset();
-    if (asset) {
-      tagsInput.value = (asset.tags || []).join(", ");
-      var node = queueEl.querySelector('[data-asset-id="' + asset.id + '"]');
-      if (node) { node.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
-    }
-  }
-
-  function parseTags(text) {
-    return String(text || "")
-      .split(/[\s,]+/)
-      .map(function (part) { return part.trim(); })
-      .filter(function (part) { return part.length > 0; });
-  }
-
-  async function act(assetId, action, query) {
-    var url = "/api/assets/" + assetId + "/" + action + (query || "");
-    var response = await fetch(url, { method: "POST" });
-    if (!response.ok) { throw new Error("HTTP " + response.status); }
-    return response.json();
-  }
-
-  async function approve(asset) {
-    await act(asset.id, "approve");
-    removeActive();
-  }
-
-  async function reject(asset, deleteFile) {
-    await act(asset.id, "reject", deleteFile ? "?delete_file=true" : "");
-    removeActive();
-  }
-
-  function removeActive() {
-    state.assets.splice(state.activeIndex, 1);
-    if (state.activeIndex >= state.assets.length) {
-      state.activeIndex = Math.max(0, state.assets.length - 1);
-    }
-    render();
-    var asset = activeAsset();
-    if (asset) { tagsInput.value = (asset.tags || []).join(", "); }
-  }
-
-  function cardFor(asset, index) {
-    var card = document.createElement("article");
-    card.className = "card" + (index === state.activeIndex ? " active" : "");
-    card.dataset.assetId = String(asset.id);
-
-    if (asset.media_type === "sfx") {
-      var sfxWrap = document.createElement("div");
-      var waveform = document.createElement("img");
-      waveform.className = "waveform";
-      waveform.src = "/thumbs/" + asset.id;
-      waveform.alt = "Waveform";
-      sfxWrap.appendChild(waveform);
-      var audio = document.createElement("audio");
-      audio.controls = true;
-      audio.preload = "metadata";
-      audio.setAttribute("preload", "metadata");
-      audio.src = "/media/" + asset.id;
-      sfxWrap.appendChild(audio);
-      card.addEventListener("mouseenter", function () { setActive(index); });
-      card.addEventListener("click", function () { setActive(index); });
-      card.appendChild(sfxWrap);
-    } else {
-      var video = document.createElement("video");
-      video.src = "/media/" + asset.id;
-      if (asset.thumb_path) { video.poster = "/thumbs/" + asset.id; }
-      video.muted = true;
-      video.loop = true;
-      video.playsInline = true;
-      video.setAttribute("muted", "");
-      video.setAttribute("playsinline", "");
-      card.addEventListener("mouseenter", function () {
-        setActive(index);
-        var p = video.play();
-        if (p && p.catch) { p.catch(function () {}); }
-      });
-      card.addEventListener("mouseleave", function () { video.pause(); });
-      card.addEventListener("focusin", function () {
-        setActive(index);
-        var p = video.play();
-        if (p && p.catch) { p.catch(function () {}); }
-      });
-      card.addEventListener("click", function () { setActive(index); });
-      card.appendChild(video);
-    }
-
-    var meta = document.createElement("div");
-    meta.className = "meta";
-    var title = document.createElement("div");
-    title.className = "title";
-    title.textContent = [asset.id, asset.title || asset.source_type || "", asset.duration_sec ? (Number(asset.duration_sec).toFixed(1) + "s") : ""]
-      .filter(Boolean).join(" · ");
-    meta.appendChild(title);
-    var chips = document.createElement("div");
-    chips.className = "chips";
-    (asset.tags || []).forEach(function (tag) {
-      var chip = document.createElement("span");
-      chip.textContent = tag;
-      chips.appendChild(chip);
-    });
-    meta.appendChild(chips);
-    card.appendChild(meta);
-
-    var actions = document.createElement("div");
-    actions.className = "actions";
-    var selectBox = document.createElement("input");
-    selectBox.type = "checkbox";
-    selectBox.className = "batch-select";
-    selectBox.value = String(asset.id);
-    selectBox.setAttribute("aria-label", "Selecionar para lote");
-    actions.appendChild(selectBox);
-    var approveBtn = document.createElement("button");
-    approveBtn.type = "button";
-    approveBtn.textContent = "Aprovar (A)";
-    approveBtn.addEventListener("click", function () { approve(asset).catch(reportError); });
-    var rejectBtn = document.createElement("button");
-    rejectBtn.type = "button";
-    rejectBtn.className = "danger";
-    rejectBtn.textContent = "Rejeitar (D)";
-    rejectBtn.addEventListener("click", function () { reject(asset, false).catch(reportError); });
-    var deleteBtn = document.createElement("button");
-    deleteBtn.type = "button";
-    deleteBtn.className = "secondary";
-    deleteBtn.textContent = "Rejeitar e apagar";
-    deleteBtn.addEventListener("click", function () { reject(asset, true).catch(reportError); });
-    actions.appendChild(approveBtn);
-    actions.appendChild(rejectBtn);
-    actions.appendChild(deleteBtn);
-    card.appendChild(actions);
-    return card;
-  }
-
-  function render() {
-    queueEl.replaceChildren();
-    if (!state.assets.length) {
-      var empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = "Inbox vazio. Ingira URLs no painel ao lado.";
-      queueEl.appendChild(empty);
-      return;
-    }
-    state.assets.forEach(function (asset, index) {
-      queueEl.appendChild(cardFor(asset, index));
-    });
-  }
-
-  function reportError(error) {
-    var box = document.getElementById("ingest-report");
-    box.textContent = "Erro: " + error.message;
-  }
-
-  async function loadQueue() {
-    var response = await fetch(
-      "/api/assets?status=inbox&media_type=" + state.mediaType + "&limit=100"
-    );
-    if (!response.ok) { throw new Error("HTTP " + response.status); }
-    state.assets = await response.json();
-    state.activeIndex = 0;
-    render();
-    var asset = activeAsset();
-    if (asset) { tagsInput.value = (asset.tags || []).join(", "); }
-  }
-
-  document.querySelectorAll(".prefix-btn").forEach(function (button) {
-    button.addEventListener("click", function () {
-      var prefix = button.getAttribute("data-prefix") || "";
-      var current = tagsInput.value.trim();
-      tagsInput.value = current ? (current.replace(/[, ]+$/, "") + ", " + prefix) : prefix;
-      tagsInput.focus();
-    });
-  });
-
-  document.getElementById("tags-save").addEventListener("click", async function () {
-    var asset = activeAsset();
-    if (!asset) { return; }
-    try {
-      var response = await fetch("/api/assets/" + asset.id + "/tags", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tags: parseTags(tagsInput.value) })
-      });
-      if (!response.ok) { throw new Error(await response.text()); }
-      var updated = await response.json();
-      asset.tags = updated.tags;
-      render();
-    } catch (error) {
-      reportError(error);
-    }
-  });
-
-  function manualTweetPayload() {
-    return {
-      author_name: document.getElementById("manual-author").value,
-      author_handle: document.getElementById("manual-handle").value.replace(/^@/, ""),
-      text: document.getElementById("manual-text").value,
-      highlight_phrase: document.getElementById("manual-highlight").value || null,
-      verified: document.getElementById("manual-verified").checked,
-      alpha: document.getElementById("manual-alpha").checked
-    };
-  }
-
-  document.getElementById("manual-preview-btn").addEventListener("click", async function () {
-    var reportEl = document.getElementById("manual-report");
-    try {
-      var response = await fetch("/api/preview/tweet", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(manualTweetPayload())
-      });
-      if (!response.ok) { throw new Error(await response.text()); }
-      var blob = await response.blob();
-      var img = document.getElementById("manual-preview-img");
-      img.src = URL.createObjectURL(blob);
-      img.style.display = "block";
-      reportEl.textContent = "Preview gerado.";
-    } catch (error) {
-      reportEl.textContent = "Erro no preview: " + error.message;
-    }
-  });
-
-  document.getElementById("manual-generate-btn").addEventListener("click", async function () {
-    var reportEl = document.getElementById("manual-report");
-    try {
-      var response = await fetch("/api/ingest/manual-tweet", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          payload: manualTweetPayload(),
-          extra_tags: parseTags(document.getElementById("manual-tags").value),
-          duration_sec: 5.0
-        })
-      });
-      if (!response.ok) { throw new Error(await response.text()); }
-      reportEl.textContent = "Tweet criado no inbox.";
-      await loadQueue();
-    } catch (error) {
-      reportEl.textContent = "Erro ao gerar tweet: " + error.message;
-    }
-  });
-
-  document.getElementById("headline-generate-btn").addEventListener("click", async function () {
-    var reportEl = document.getElementById("manual-report");
-    try {
-      var response = await fetch("/api/ingest/headline", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          payload: {
-            source_name: document.getElementById("headline-source").value,
-            headline: document.getElementById("headline-title").value,
-            subtitle: document.getElementById("headline-subtitle").value,
-            highlight_phrase: document.getElementById("manual-highlight").value || null,
-            alpha: document.getElementById("manual-alpha").checked
-          },
-          extra_tags: parseTags(document.getElementById("manual-tags").value),
-          duration_sec: 5.0
-        })
-      });
-      if (!response.ok) { throw new Error(await response.text()); }
-      reportEl.textContent = "Headline criada no inbox.";
-      await loadQueue();
-    } catch (error) {
-      reportEl.textContent = "Erro ao gerar headline: " + error.message;
-    }
-  });
-
-  document.getElementById("search-btn").addEventListener("click", async function () {
-    var resultsEl = document.getElementById("results");
-    resultsEl.replaceChildren();
-    var query = document.getElementById("search-input").value;
-    var searchUrl = state.mediaType === "sfx" ? "/api/sfx/search" : "/api/search";
-    var response = await fetch(searchUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: query, limit: 10 })
-    });
-    if (!response.ok) {
-      resultsEl.textContent = "HTTP " + response.status;
-      return;
-    }
-    var hits = await response.json();
-    if (!hits.length) {
-      resultsEl.textContent = "Nenhum resultado.";
-      return;
-    }
-    hits.forEach(function (hit) {
-      var box = document.createElement("div");
-      box.className = "result";
-      var assetId = hit.asset_id || hit.id;
-      var img = document.createElement("img");
-      img.src = "/thumbs/" + assetId;
-      img.alt = "";
-      box.appendChild(img);
-      var label = document.createElement("div");
-      var score = typeof hit.score === "number" ? hit.score : (typeof hit.final_score === "number" ? hit.final_score : 0);
-      label.textContent = "#" + assetId + " · score " + score.toFixed(3);
-      box.appendChild(label);
-      resultsEl.appendChild(box);
-    });
-  });
-
-  document.getElementById("ingest-btn").addEventListener("click", async function () {
-    var reportEl = document.getElementById("ingest-report");
-    var wrapEl = document.getElementById("job-progress-wrap");
-    var barEl = document.getElementById("job-progress-bar");
-    var labelEl = document.getElementById("job-progress-label");
-    var urls = document.getElementById("ingest-urls").value.split(/\s+/).filter(Boolean);
-    function updateJob(job) {
-      wrapEl.style.display = "block";
-      var pct = Number(job.progress_pct || 0);
-      barEl.style.width = pct + "%";
-      labelEl.textContent =
-        "Job " + job.job_id.slice(0, 8) + " · " + job.status + " · " +
-        job.completed + "/" + job.total + " (" + pct + "%)";
-    }
-    try {
-      var response = await fetch("/api/jobs/ingest", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          urls: urls,
-          extra_tags: parseTags(document.getElementById("ingest-tags").value),
-          alpha: document.getElementById("ingest-alpha").checked
-        })
-      });
-      if (!response.ok) {
-        reportEl.textContent = "HTTP " + response.status + ": " + (await response.text());
-        return;
-      }
-      var job = await response.json();
-      updateJob(job);
-      if (job.status === "completed" || job.status === "failed") {
-        reportEl.textContent =
-          "Criados: " + (job.created_ids || []).length +
-          " · Erros: " + (job.errors || []).length;
-        await loadQueue();
-        return;
-      }
-      var timer = setInterval(async function () {
-        try {
-          var pollResponse = await fetch("/api/jobs/" + job.job_id);
-          if (!pollResponse.ok) { throw new Error("HTTP " + pollResponse.status); }
-          var current = await pollResponse.json();
-          updateJob(current);
-          if (current.status === "completed" || current.status === "failed") {
-            clearInterval(timer);
-            reportEl.textContent =
-              "Criados: " + (current.created_ids || []).length +
-              " · Erros: " + (current.errors || []).length +
-              ((current.errors || []).length
-                ? " (" + current.errors.map(function (e) { return e[1] + ": " + e[2]; }).join("; ") + ")"
-                : "");
-            await loadQueue();
-          }
-        } catch (pollError) {
-          clearInterval(timer);
-          reportEl.textContent = "Erro no polling do job: " + pollError.message;
-        }
-      }, 500);
-    } catch (error) {
-      reportEl.textContent = "Erro ao enfileirar ingestão: " + error.message;
-    }
-  });
-
-  async function batchStatus(status, deleteFiles) {
-    var ids = Array.from(document.querySelectorAll(".batch-select:checked")).map(
-      function (input) { return Number(input.value); }
-    );
-    if (!ids.length) { throw new Error("Nenhum item selecionado"); }
-    var response = await fetch("/api/assets/batch-status", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ asset_ids: ids, status: status, delete_files: deleteFiles })
-    });
-    if (!response.ok) { throw new Error(await response.text()); }
-    await loadQueue();
-  }
-
-  document.getElementById("batch-approve-btn").addEventListener("click", function () {
-    batchStatus("approved", false).catch(reportError);
-  });
-  document.getElementById("batch-reject-btn").addEventListener("click", function () {
-    batchStatus("rejected", false).catch(reportError);
-  });
-
-  document.querySelectorAll(".mode-btn").forEach(function (button) {
-    button.addEventListener("click", async function () {
-      state.mediaType = button.getAttribute("data-media-type") || "video";
-      document.getElementById("queue-label").textContent =
-        state.mediaType === "sfx" ? "Fila de SFX (inbox)" : "Fila do inbox";
-      try {
-        await loadQueue();
-      } catch (error) {
-        reportError(error);
-      }
-    });
-  });
-
-  document.getElementById("upload-btn").addEventListener("click", async function () {
-    var reportEl = document.getElementById("upload-report");
-    var fileInput = document.getElementById("upload-file");
-    var file = fileInput.files && fileInput.files[0];
-    if (!file) {
-      reportEl.textContent = "Selecione um arquivo.";
-      return;
-    }
-    var ext = (file.name.split(".").pop() || "").toLowerCase();
-    var audioExts = ["wav", "mp3", "ogg", "flac", "m4a", "aac"];
-    var isAudio = audioExts.indexOf(ext) >= 0;
-    var endpoint = isAudio ? "/api/upload/sfx" : "/api/upload/media";
-    var form = new FormData();
-    form.append("file", file);
-    form.append("tags", document.getElementById("upload-tags").value);
-    if (!isAudio) { form.append("ken_burns", "true"); }
-    try {
-      var response = await fetch(endpoint, { method: "POST", body: form });
-      if (!response.ok) { throw new Error(await response.text()); }
-      reportEl.textContent = "Upload criado no inbox.";
-      await loadQueue();
-    } catch (error) {
-      reportEl.textContent = "Erro no upload: " + error.message;
-    }
-  });
-
-  document.getElementById("seed-sfx-btn").addEventListener("click", async function () {
-    var reportEl = document.getElementById("upload-report");
-    try {
-      var response = await fetch("/api/sfx/seed?auto_approve=true", { method: "POST" });
-      if (!response.ok) { throw new Error(await response.text()); }
-      reportEl.textContent = "Pack SFX inicial gerado (8 efeitos).";
-      await loadQueue();
-    } catch (error) {
-      reportEl.textContent = "Erro no seed SFX: " + error.message;
-    }
-  });
-
-  document.addEventListener("keydown", async function (event) {
-    var target = event.target;
-    var tagName = target && target.tagName ? target.tagName : "";
-    if (tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" || (target && target.isContentEditable)) {
-      return;
-    }
-    var asset = activeAsset();
-    if (!asset) { return; }
-    if (event.code === "Space" && asset.media_type === "sfx") {
-      event.preventDefault();
-      var cardNode = queueEl.querySelector('[data-asset-id="' + asset.id + '"]');
-      var audioEl = cardNode ? cardNode.querySelector("audio") : null;
-      if (audioEl) {
-        if (audioEl.paused) {
-          var playPromise = audioEl.play();
-          if (playPromise && playPromise.catch) { playPromise.catch(function () {}); }
-        } else {
-          audioEl.pause();
-        }
-      }
-      return;
-    }
-    if (event.key === "a" || event.key === "A") {
-      event.preventDefault();
-      approve(asset).catch(reportError);
-    } else if (event.key === "d" || event.key === "D") {
-      event.preventDefault();
-      reject(asset, event.shiftKey).catch(reportError);
-    } else if (event.key === "t" || event.key === "T") {
-      event.preventDefault();
-      tagsInput.focus();
-      tagsInput.select();
-    }
-  });
-
-  loadQueue().catch(reportError);
-})();
-</script>
+<div id="help-box" hidden>
+  <strong>Atalhos:</strong> <kbd>A</kbd> aprovar · <kbd>D</kbd> rejeitar · <kbd>Shift+D</kbd> rejeitar e apagar ·
+  <kbd>T</kbd> editar tags · <kbd>Space</kbd> tocar/pausar áudio · <kbd>?</kbd> ajuda
+</div>
+<div id="toast" role="status"></div>
+<script src="/static/app.js"></script>
 </body>
 </html>

@@ -15,11 +15,13 @@ from broll_factory.db import AssetNotFoundError, AssetRecord, AssetRepository
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
 from broll_factory.pipeline.matcher import (
+    attach_music_tracks,
     attach_sfx_suggestions,
     group_cues_into_windows,
     match_cues,
     parse_srt,
 )
+from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.search.embedder import (
     Embedder,
@@ -34,6 +36,7 @@ search_engine: SemanticSearchEngine | None = None
 pipeline: IngestPipeline | None = None
 embedder: Embedder | None = None
 sfx_pipeline: SfxIngestPipeline | None = None
+music_pipeline: MusicIngestPipeline | None = None
 
 
 class _Context:
@@ -44,12 +47,14 @@ class _Context:
         resolved_engine: SemanticSearchEngine,
         resolved_pipeline: IngestPipeline,
         resolved_sfx_pipeline: SfxIngestPipeline | None = None,
+        resolved_music_pipeline: MusicIngestPipeline | None = None,
     ) -> None:
         self.settings = resolved_settings
         self.repo = resolved_repo
         self.search_engine = resolved_engine
         self.pipeline = resolved_pipeline
         self.sfx_pipeline = resolved_sfx_pipeline
+        self.music_pipeline = resolved_music_pipeline
 
 
 def configure_mcp(
@@ -59,6 +64,7 @@ def configure_mcp(
     pipeline: IngestPipeline | None = None,
     embedder: Embedder | None = None,
     sfx_pipeline: SfxIngestPipeline | None = None,
+    music_pipeline: MusicIngestPipeline | None = None,
 ) -> _Context:
     """Configura as dependências globais usadas pelas tools (injeção de teste)."""
     globals()["settings"] = settings
@@ -67,11 +73,12 @@ def configure_mcp(
     globals()["pipeline"] = pipeline
     globals()["embedder"] = embedder
     globals()["sfx_pipeline"] = sfx_pipeline
+    globals()["music_pipeline"] = music_pipeline
     return _resolve_context()
 
 
 def _resolve_context() -> _Context:
-    global settings, repo, search_engine, pipeline, embedder, sfx_pipeline
+    global settings, repo, search_engine, pipeline, embedder, sfx_pipeline, music_pipeline
     resolved_settings = settings if settings is not None else Settings()
     resolved_settings.ensure_dirs()
     resolved_repo = repo if repo is not None else AssetRepository(resolved_settings)
@@ -97,18 +104,25 @@ def _resolve_context() -> _Context:
         if sfx_pipeline is not None
         else SfxIngestPipeline(resolved_settings, resolved_repo, resolved_embedder)
     )
+    resolved_music_pipeline = (
+        music_pipeline
+        if music_pipeline is not None
+        else MusicIngestPipeline(resolved_settings, resolved_repo, resolved_embedder)
+    )
     settings = resolved_settings
     repo = resolved_repo
     search_engine = resolved_engine
     pipeline = resolved_pipeline
     embedder = resolved_embedder
     sfx_pipeline = resolved_sfx_pipeline
+    music_pipeline = resolved_music_pipeline
     return _Context(
         resolved_settings,
         resolved_repo,
         resolved_engine,
         resolved_pipeline,
         resolved_sfx_pipeline,
+        resolved_music_pipeline,
     )
 
 
@@ -285,6 +299,8 @@ def match_script_brolls(
     max_window_sec: float = 8.0,
     allow_intra_video_reuse: bool = False,
     include_sfx: bool = True,
+    include_music: bool = False,
+    music_query: str = "",
 ) -> dict[str, object]:
     """Casa um roteiro SRT com B-rolls locais e retorna o plano (com gaps)."""
     context = _resolve_context()
@@ -306,6 +322,13 @@ def match_script_brolls(
     )
     if include_sfx:
         attach_sfx_suggestions(plan, context.repo, context.search_engine)
+    if include_music:
+        attach_music_tracks(
+            plan,
+            context.repo,
+            context.search_engine,
+            music_query=music_query,
+        )
     return plan.model_dump(mode="json")
 
 
@@ -378,6 +401,8 @@ def export_timeline_fcpxml(
     fps: int = 30,
     include_sfx: bool = True,
     min_score: float | None = None,
+    include_music: bool = False,
+    music_query: str = "",
 ) -> dict[str, object]:
     """Gera o MatchPlan do SRT e exporta FCPXML com B-rolls + SFX."""
     context = _resolve_context()
@@ -394,6 +419,13 @@ def export_timeline_fcpxml(
     )
     if include_sfx:
         attach_sfx_suggestions(plan, context.repo, context.search_engine)
+    if include_music:
+        attach_music_tracks(
+            plan,
+            context.repo,
+            context.search_engine,
+            music_query=music_query,
+        )
     destination = export_match_plan_fcpxml(
         plan,
         Path(output_path),
@@ -410,7 +442,85 @@ def export_timeline_fcpxml(
         "coverage_ratio": float(plan.coverage_ratio),
         "sfx_count": len(plan.sfx_suggestions),
         "sfx_suggestions": len(plan.sfx_suggestions),
+        "music_count": len(plan.music_tracks),
     }
+
+
+@mcp.tool()  # type: ignore[untyped-decorator]
+def search_music(
+    query: str,
+    tags: list[str] | None = None,
+    prefer_tags: list[str] | None = None,
+    min_bpm: float | None = None,
+    max_bpm: float | None = None,
+    limit: int = 5,
+) -> list[dict[str, object]]:
+    """Busca músicas de fundo aprovadas (com filtro opcional de BPM)."""
+    context = _resolve_context()
+    hits = context.search_engine.search_music(
+        query,
+        tags=tags,
+        prefer_tags=prefer_tags,
+        min_bpm=min_bpm,
+        max_bpm=max_bpm,
+        limit=limit,
+    )
+    results: list[dict[str, object]] = []
+    for hit in list(hits):
+        mapped = _hit_to_dict(hit)
+        if mapped is not None:
+            results.append(mapped)
+    return results
+
+
+@mcp.tool()  # type: ignore[untyped-decorator]
+def mark_music_used(asset_id: int) -> dict[str, object]:
+    """Marca uma música como usada (valida ``media_type == "music"``)."""
+    context = _resolve_context()
+    record = context.repo.get_asset(int(asset_id))
+    if record is None:
+        raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
+    if record.media_type != "music":
+        raise ValueError(
+            f"asset {asset_id} não é música (media_type={record.media_type})"
+        )
+    return _asset_to_dict(context.repo.mark_used(int(asset_id)))
+
+
+@mcp.tool()  # type: ignore[untyped-decorator]
+def ingest_music(
+    source: str,
+    extra_tags: list[str] | None = None,
+    auto_approve: bool = False,
+) -> dict[str, object]:
+    """Ingere música de URL, arquivo ou pasta local."""
+    context = _resolve_context()
+    assert context.music_pipeline is not None
+    tags = list(extra_tags or [])
+    if str(source).startswith(("http://", "https://")):
+        record = context.music_pipeline.ingest_url(
+            str(source), extra_tags=tags, auto_approve=bool(auto_approve)
+        )
+        return _asset_to_dict(record)
+    source_path = Path(str(source))
+    if source_path.is_dir():
+        report = context.music_pipeline.ingest_folder(
+            source_path, extra_tags=tags, auto_approve=bool(auto_approve)
+        )
+        return _report_to_dict(report)
+    if source_path.is_file():
+        record = context.music_pipeline.ingest_file(
+            source_path, extra_tags=tags, auto_approve=bool(auto_approve)
+        )
+        return _asset_to_dict(record)
+    raise FileNotFoundError(f"fonte de música não encontrada: {source}")
+
+
+@mcp.tool()  # type: ignore[untyped-decorator]
+def get_library_stats() -> dict[str, object]:
+    """Retorna estatísticas da biblioteca (totais, tipos, status e tops)."""
+    context = _resolve_context()
+    return context.repo.get_stats().model_dump(mode="json")
 
 
 @mcp.tool()  # type: ignore[untyped-decorator]
@@ -466,17 +576,22 @@ run_server = run_mcp_server
 __all__ = [
     "configure_mcp",
     "export_timeline_fcpxml",
+    "get_library_stats",
+    "ingest_music",
     "ingest_sfx",
     "ingest_urls",
     "list_entities",
     "mark_broll_used",
+    "mark_music_used",
     "mark_sfx_used",
+    "music_pipeline",
     "match_script_brolls",
     "mcp",
     "repo",
     "run_mcp_server",
     "search_broll",
     "search_engine",
+    "search_music",
     "search_sfx",
     "settings",
     "sfx_pipeline",

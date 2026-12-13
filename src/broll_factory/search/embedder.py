@@ -245,10 +245,13 @@ class SemanticSearchEngine:
         record = self.repo.get_asset(int(asset_id))
         if record is None:
             raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
-        if record.media_type == "sfx":
-            text = f"{record.title} {record.description} {' '.join(record.tags)}".strip()
+        if record.media_type in ("sfx", "music"):
+            text = (
+                f"{record.title} {record.description} {record.musical_key} "
+                f"{' '.join(record.tags)}"
+            ).strip()
             if not text:
-                raise ValueError(f"asset SFX {asset_id} sem texto para indexação")
+                raise ValueError(f"asset {record.media_type} {asset_id} sem texto para indexação")
             sfx_vector = _normalize_vector(
                 np.asarray(self.embedder.embed_text(text), dtype=np.float32)
             )
@@ -312,7 +315,7 @@ class SemanticSearchEngine:
             return []
         moment = now or datetime.now(UTC)
         tag_list = list(tags) if tags is not None else None
-        if media_type not in ("video", "sfx"):
+        if media_type not in ("video", "sfx", "music"):
             raise ValueError(f"media_type inválido: {media_type!r}")
         rows = self.repo.load_embeddings(
             status=status, tags=tag_list, media_type=media_type
@@ -447,25 +450,95 @@ class SemanticSearchEngine:
         )
 
 
+    def search_music(
+        self,
+        query: str,
+        tags: Sequence[str] | None = None,
+        prefer_tags: Sequence[str] | None = None,
+        min_bpm: float | None = None,
+        max_bpm: float | None = None,
+        limit: int = 5,
+        status: AssetStatus = "approved",
+        min_score: float = 0.0,
+        recency_weight: float = 0.25,
+        cooldown_hours: float = 168.0,
+        virtual_used_at: Mapping[int, datetime] | None = None,
+        now: datetime | None = None,
+    ) -> list[SearchHit]:
+        """Busca música aprovada: semântica com filtro de BPM ou fallback lexical."""
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query de busca de música não pode ser vazia")
+        if min_bpm is not None and max_bpm is not None and float(min_bpm) > float(max_bpm):
+            raise ValueError("min_bpm deve ser <= max_bpm")
+        music_rows = self.repo.load_embeddings(status=status, media_type="music")
+        has_compatible = any(
+            row.model_id == self.embedder.model_id for row in music_rows
+        )
+        if not has_compatible:
+            return search_music_lexical(
+                self.repo,
+                query,
+                tags=tags,
+                prefer_tags=prefer_tags,
+                min_bpm=min_bpm,
+                max_bpm=max_bpm,
+                limit=limit,
+                status=status,
+                virtual_used_at=virtual_used_at,
+                now=now,
+            )
+        internal_limit = int(limit) if int(limit) < 0 else max(int(limit) * 5, int(limit) + 10)
+        hits = self.search(
+            query,
+            tags=tags,
+            prefer_tags=prefer_tags,
+            min_score=float(min_score),
+            limit=internal_limit,
+            status=status,
+            recency_weight=float(recency_weight),
+            cooldown_hours=float(cooldown_hours),
+            virtual_used_at=virtual_used_at,
+            now=now,
+            media_type="music",
+        )
+        if min_bpm is None and max_bpm is None:
+            return hits[: int(limit)] if int(limit) >= 0 else hits
+        filtered: list[SearchHit] = []
+        for hit in hits:
+            asset_bpm = hit.asset.bpm if hit.asset is not None else None
+            if asset_bpm is None:
+                continue
+            if min_bpm is not None and float(asset_bpm) < float(min_bpm):
+                continue
+            if max_bpm is not None and float(asset_bpm) > float(max_bpm):
+                continue
+            filtered.append(hit)
+        return filtered[: int(limit)]
+
+
 def _tokenize_text(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9]+", str(text).lower()))
 
 
-def search_sfx_lexical(
+def _lexical_search(
     repo: AssetRepository,
     query: str,
+    media_type: MediaType,
     tags: Sequence[str] | None = None,
     prefer_tags: Sequence[str] | None = None,
     limit: int = 5,
     status: AssetStatus = "approved",
     virtual_used_at: Mapping[int, datetime] | None = None,
     now: datetime | None = None,
+    min_bpm: float | None = None,
+    max_bpm: float | None = None,
 ) -> list[SearchHit]:
-    """Fallback lexical determinístico de SFX (sem embedder/GPU)."""
     if not isinstance(query, str) or not query.strip():
-        raise ValueError("query de busca SFX não pode ser vazia")
+        raise ValueError("query de busca não pode ser vazia")
     if int(limit) < 0:
         raise ValueError("limit deve ser >= 0")
+    if min_bpm is not None and max_bpm is not None and float(min_bpm) > float(max_bpm):
+        raise ValueError("min_bpm deve ser <= max_bpm")
     if int(limit) == 0:
         return []
     preferred_set = (
@@ -474,13 +547,18 @@ def search_sfx_lexical(
     moment = now or datetime.now(UTC)
     query_tokens = _tokenize_text(query)
     candidates = repo.search_assets_by_text(
-        query, media_type="sfx", status=status, tags=tags, limit=100000
+        query, media_type=media_type, status=status, tags=tags, limit=100000
     )
     scored: list[tuple[float, bool, str, int, float, float, AssetRecord]] = []
     for asset in candidates:
-        field_tokens = _tokenize_text(asset.title) | _tokenize_text(
-            asset.description
-        )
+        if min_bpm is not None or max_bpm is not None:
+            if asset.bpm is None:
+                continue
+            if min_bpm is not None and float(asset.bpm) < float(min_bpm):
+                continue
+            if max_bpm is not None and float(asset.bpm) > float(max_bpm):
+                continue
+        field_tokens = _tokenize_text(asset.title) | _tokenize_text(asset.description)
         for tag in asset.tags:
             field_tokens |= _tokenize_text(tag)
         overlap = len(query_tokens & field_tokens)
@@ -528,10 +606,63 @@ def search_sfx_lexical(
     ]
 
 
+def search_sfx_lexical(
+    repo: AssetRepository,
+    query: str,
+    tags: Sequence[str] | None = None,
+    prefer_tags: Sequence[str] | None = None,
+    limit: int = 5,
+    status: AssetStatus = "approved",
+    virtual_used_at: Mapping[int, datetime] | None = None,
+    now: datetime | None = None,
+) -> list[SearchHit]:
+    """Fallback lexical determinístico de SFX (sem embedder/GPU)."""
+    return _lexical_search(
+        repo,
+        query,
+        "sfx",
+        tags=tags,
+        prefer_tags=prefer_tags,
+        limit=limit,
+        status=status,
+        virtual_used_at=virtual_used_at,
+        now=now,
+    )
+
+
+def search_music_lexical(
+    repo: AssetRepository,
+    query: str,
+    tags: Sequence[str] | None = None,
+    prefer_tags: Sequence[str] | None = None,
+    min_bpm: float | None = None,
+    max_bpm: float | None = None,
+    limit: int = 5,
+    status: AssetStatus = "approved",
+    virtual_used_at: Mapping[int, datetime] | None = None,
+    now: datetime | None = None,
+) -> list[SearchHit]:
+    """Fallback lexical determinístico de música com filtro opcional de BPM."""
+    return _lexical_search(
+        repo,
+        query,
+        "music",
+        tags=tags,
+        prefer_tags=prefer_tags,
+        limit=limit,
+        status=status,
+        virtual_used_at=virtual_used_at,
+        now=now,
+        min_bpm=min_bpm,
+        max_bpm=max_bpm,
+    )
+
+
 __all__ = [
     "Embedder",
     "SiglipEmbedder",
     "SearchHit",
     "SemanticSearchEngine",
+    "search_music_lexical",
     "search_sfx_lexical",
 ]

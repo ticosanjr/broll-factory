@@ -12,14 +12,17 @@ from broll_factory.pipeline.matcher import (
     GapSlot,
     MatchedSlot,
     MatchPlan,
+    MusicTrackPlan,
     ScriptCue,
     SfxSuggestion,
+    attach_music_tracks,
     attach_sfx_suggestions,
     build_cues_from_srt,
     group_cues_into_windows,
     match_cues,
     parse_srt,
 )
+from broll_factory.pipeline.music import MusicIngestPipeline, infer_music_tags_from_name
 from broll_factory.pipeline.sfx import SfxIngestPipeline, infer_sfx_tags_from_name
 
 __all__ = [
@@ -32,15 +35,19 @@ __all__ = [
     "JobStatus",
     "MatchPlan",
     "MatchedSlot",
+    "MusicIngestPipeline",
+    "MusicTrackPlan",
     "ScriptCue",
     "SfxIngestPipeline",
     "SfxSuggestion",
+    "attach_music_tracks",
     "attach_sfx_suggestions",
     "backfill_dhashes",
     "build_cues_from_srt",
     "classify_url",
     "export_match_plan_fcpxml",
     "group_cues_into_windows",
+    "infer_music_tags_from_name",
     "infer_sfx_tags_from_name",
     "match_cues",
     "parse_srt",

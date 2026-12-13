@@ -15,9 +15,38 @@ from pydantic import BaseModel, Field, field_validator
 from broll_factory.config import Settings
 
 AssetStatus = Literal["inbox", "approved", "rejected"]
-MediaType = Literal["video", "sfx"]
+MediaType = Literal["video", "sfx", "music"]
+AssetSortBy = Literal[
+    "newest",
+    "oldest",
+    "least_used",
+    "most_used",
+    "duration_asc",
+    "duration_desc",
+    "bpm_asc",
+    "bpm_desc",
+]
 
-ALLOWED_TAG_PREFIXES: tuple[str, ...] = ("ent", "tipo", "tema", "uso", "sfx")
+ALLOWED_TAG_PREFIXES: tuple[str, ...] = (
+    "ent",
+    "tipo",
+    "tema",
+    "uso",
+    "sfx",
+    "music",
+    "mood",
+)
+_MEDIA_TYPES: tuple[str, ...] = ("video", "sfx", "music")
+_ASSET_SORT_ORDERS: dict[AssetSortBy, str] = {
+    "newest": "a.created_at DESC, a.id DESC",
+    "oldest": "a.created_at ASC, a.id ASC",
+    "least_used": "a.use_count ASC, a.last_used_at ASC, a.id ASC",
+    "most_used": "a.use_count DESC, a.last_used_at DESC, a.id DESC",
+    "duration_asc": "a.duration_sec ASC, a.id ASC",
+    "duration_desc": "a.duration_sec DESC, a.id DESC",
+    "bpm_asc": "a.bpm ASC, a.id ASC",
+    "bpm_desc": "a.bpm DESC, a.id DESC",
+}
 
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _DHASH_RE = re.compile(r"^[0-9a-fA-F]{16}$")
@@ -122,6 +151,15 @@ def _now_utc() -> datetime:
     return datetime.now(UTC)
 
 
+def _canonical_bpm(value: float | None) -> float | None:
+    if value is None:
+        return None
+    bpm = float(value)
+    if not (30.0 <= bpm <= 300.0):
+        raise ValueError(f"bpm fora do intervalo [30.0, 300.0]: {value!r}")
+    return bpm
+
+
 class AssetCreate(BaseModel):
     """Dados de entrada para criação de um asset."""
 
@@ -141,6 +179,8 @@ class AssetCreate(BaseModel):
     lufs: float | None = None
     peak_db: float | None = None
     dhash: str | None = None
+    bpm: float | None = None
+    musical_key: str = ""
     created_at: datetime | None = None
     tags: list[str] = Field(default_factory=list)
 
@@ -150,6 +190,11 @@ class AssetCreate(BaseModel):
         if value is None:
             return None
         return format_dhash(parse_dhash(value))
+
+    @field_validator("bpm", mode="after")
+    @classmethod
+    def _validate_bpm(cls, value: float | None) -> float | None:
+        return _canonical_bpm(value)
 
 
 class AssetRecord(BaseModel):
@@ -172,6 +217,8 @@ class AssetRecord(BaseModel):
     lufs: float | None = None
     peak_db: float | None = None
     dhash: str | None = None
+    bpm: float | None = None
+    musical_key: str = ""
     created_at: datetime
     last_used_at: datetime | None = None
     use_count: int = 0
@@ -184,6 +231,11 @@ class AssetRecord(BaseModel):
             return None
         return format_dhash(parse_dhash(value))
 
+    @field_validator("bpm", mode="after")
+    @classmethod
+    def _validate_bpm(cls, value: float | None) -> float | None:
+        return _canonical_bpm(value)
+
 
 class EmbeddingRow(BaseModel):
     """Embedding persistido de um asset."""
@@ -193,6 +245,17 @@ class EmbeddingRow(BaseModel):
     dim: int
     vector: bytes
     last_used_at: datetime | None = None
+
+
+class LibraryStats(BaseModel):
+    """Estatísticas da biblioteca para a galeria/stats da UI."""
+
+    total_assets: int
+    by_media_type: dict[str, int] = Field(default_factory=dict)
+    by_status: dict[str, int] = Field(default_factory=dict)
+    top_entities: list[tuple[str, int]] = Field(default_factory=list)
+    top_moods: list[tuple[str, int]] = Field(default_factory=list)
+    top_sfx_tags: list[tuple[str, int]] = Field(default_factory=list)
 
 
 class AssetRepository:
@@ -246,6 +309,8 @@ class AssetRepository:
                 "lufs": "REAL",
                 "peak_db": "REAL",
                 "dhash": "TEXT",
+                "bpm": "REAL",
+                "musical_key": "TEXT NOT NULL DEFAULT ''",
             }
             for column, ddl in migrations.items():
                 if column not in columns:
@@ -296,10 +361,11 @@ class AssetRepository:
 
         media_type_value = col("media_type", "video")
         media_type = str(media_type_value or "video")
-        if media_type not in ("video", "sfx"):
+        if media_type not in _MEDIA_TYPES:
             raise ValueError(f"media_type inválido no banco: {media_type!r}")
         lufs_value = col("lufs")
         peak_value = col("peak_db")
+        bpm_value = col("bpm")
         thumb = row["thumb_path"]
         return AssetRecord(
             id=int(row["id"]),
@@ -319,6 +385,8 @@ class AssetRepository:
             lufs=float(lufs_value) if isinstance(lufs_value, (int, float)) else None,
             peak_db=float(peak_value) if isinstance(peak_value, (int, float)) else None,
             dhash=str(col("dhash")) if col("dhash") is not None else None,
+            bpm=float(bpm_value) if isinstance(bpm_value, (int, float)) else None,
+            musical_key=str(col("musical_key", "") or ""),
             created_at=_parse_dt(str(row["created_at"])) or _now_utc(),
             last_used_at=_parse_dt(
                 str(row["last_used_at"]) if row["last_used_at"] is not None else None
@@ -361,8 +429,8 @@ class AssetRepository:
                     "INSERT INTO assets (file_path, sha256, thumb_path, source_url, "
                     "source_type, duration_sec, width, height, has_alpha, status, "
                     "title, created_at, last_used_at, use_count, media_type, "
-                    "description, lufs, peak_db, dhash) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?)",
+                    "description, lufs, peak_db, dhash, bpm, musical_key) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         str(payload.file_path),
                         sha256,
@@ -381,6 +449,8 @@ class AssetRepository:
                         float(payload.lufs) if payload.lufs is not None else None,
                         float(payload.peak_db) if payload.peak_db is not None else None,
                         payload.dhash,
+                        float(payload.bpm) if payload.bpm is not None else None,
+                        payload.musical_key,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -414,19 +484,15 @@ class AssetRepository:
                 return None
             return self._record_from_row(conn, row)
 
-    def list_assets(
-        self,
-        status: AssetStatus | None = None,
-        tags: Sequence[str] | None = None,
-        limit: int = 100,
-        offset: int = 0,
-        media_type: MediaType | None = None,
-    ) -> list[AssetRecord]:
-        normalized_tags = _normalize_tags(list(tags)) if tags else []
-        if limit < 0 or offset < 0:
-            raise ValueError("limit e offset devem ser >= 0")
-        if media_type is not None and media_type not in ("video", "sfx"):
-            raise ValueError(f"media_type inválido: {media_type!r}")
+    @staticmethod
+    def _asset_where(
+        status: AssetStatus | None,
+        normalized_tags: list[str],
+        media_type: MediaType | None,
+        search_text: str | None,
+        min_bpm: float | None,
+        max_bpm: float | None,
+    ) -> tuple[str, list[object]]:
         clauses: list[str] = []
         params: list[object] = []
         if status is not None:
@@ -441,10 +507,56 @@ class AssetRepository:
                 "WHERE at.asset_id = a.id AND t.name = ?)"
             )
             params.append(tag)
+        if search_text:
+            terms = [term for term in re.findall(r"[a-z0-9]+", search_text.lower()) if term]
+            if terms:
+                term_clauses: list[str] = []
+                for term in terms:
+                    like = f"%{term}%"
+                    term_clauses.append(
+                        "(LOWER(a.title) LIKE ? OR LOWER(a.description) LIKE ? "
+                        "OR EXISTS (SELECT 1 FROM asset_tags at2 "
+                        "JOIN tags t2 ON t2.id = at2.tag_id "
+                        "WHERE at2.asset_id = a.id AND LOWER(t2.name) LIKE ?))"
+                    )
+                    params.extend([like, like, like])
+                clauses.append("(" + " OR ".join(term_clauses) + ")")
+        if min_bpm is not None:
+            clauses.append("a.bpm >= ?")
+            params.append(float(min_bpm))
+        if max_bpm is not None:
+            clauses.append("a.bpm <= ?")
+            params.append(float(max_bpm))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where, params
+
+    def list_assets(
+        self,
+        status: AssetStatus | None = None,
+        tags: Sequence[str] | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        media_type: MediaType | None = None,
+        search_text: str | None = None,
+        sort_by: AssetSortBy = "newest",
+        min_bpm: float | None = None,
+        max_bpm: float | None = None,
+    ) -> list[AssetRecord]:
+        normalized_tags = _normalize_tags(list(tags)) if tags else []
+        if limit < 0 or offset < 0:
+            raise ValueError("limit e offset devem ser >= 0")
+        if media_type is not None and media_type not in _MEDIA_TYPES:
+            raise ValueError(f"media_type inválido: {media_type!r}")
+        if sort_by not in _ASSET_SORT_ORDERS:
+            raise ValueError(f"sort_by inválido: {sort_by!r}")
+        if min_bpm is not None and max_bpm is not None and float(min_bpm) > float(max_bpm):
+            raise ValueError("min_bpm deve ser <= max_bpm")
+        where, params = self._asset_where(
+            status, normalized_tags, media_type, search_text, min_bpm, max_bpm
+        )
         query = (
             "SELECT a.* FROM assets a "
-            f"{where} ORDER BY a.id LIMIT ? OFFSET ?"
+            f"{where} ORDER BY {_ASSET_SORT_ORDERS[sort_by]} LIMIT ? OFFSET ?"
         )
         params.extend([int(limit), int(offset)])
         with closing(self._connect()) as conn:
@@ -455,6 +567,126 @@ class AssetRepository:
             return [
                 self._row_to_record(row, tags_by_asset[int(row["id"])]) for row in rows
             ]
+
+    def count_assets(
+        self,
+        status: AssetStatus | None = None,
+        media_type: MediaType | None = None,
+        tags: Sequence[str] | None = None,
+        search_text: str | None = None,
+    ) -> int:
+        if media_type is not None and media_type not in _MEDIA_TYPES:
+            raise ValueError(f"media_type inválido: {media_type!r}")
+        normalized_tags = _normalize_tags(list(tags)) if tags else []
+        where, params = self._asset_where(
+            status, normalized_tags, media_type, search_text, None, None
+        )
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS total FROM assets a {where}", params
+            ).fetchone()
+        return int(row["total"]) if row is not None else 0
+
+    def update_metadata(
+        self,
+        asset_id: int,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        bpm: float | None = None,
+        musical_key: str | None = None,
+    ) -> AssetRecord:
+        canonical_bpm = _canonical_bpm(bpm) if bpm is not None else None
+        updates: dict[str, object] = {}
+        if title is not None:
+            updates["title"] = title
+        if description is not None:
+            updates["description"] = description
+        if canonical_bpm is not None:
+            updates["bpm"] = canonical_bpm
+        if musical_key is not None:
+            updates["musical_key"] = musical_key
+        with closing(self._connect()) as conn, conn:
+            self._require(conn, int(asset_id))
+            if updates:
+                assignments = ", ".join(f"{column} = ?" for column in updates)
+                conn.execute(
+                    f"UPDATE assets SET {assignments} WHERE id = ?",
+                    [*updates.values(), int(asset_id)],
+                )
+        record = self.get_asset(int(asset_id))
+        if record is None:
+            raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
+        return record
+
+    def batch_update_tags(
+        self,
+        asset_ids: Sequence[int],
+        add_tags: Sequence[str] = (),
+        remove_tags: Sequence[str] = (),
+    ) -> dict[str, list[int]]:
+        add_normalized = _normalize_tags(list(add_tags))
+        remove_normalized = _normalize_tags(list(remove_tags))
+        ordered_ids = list(dict.fromkeys(int(item) for item in asset_ids))
+        updated: list[int] = []
+        missing: list[int] = []
+        with closing(self._connect()) as conn, conn:
+            for asset_id in ordered_ids:
+                row = conn.execute(
+                    "SELECT id FROM assets WHERE id = ?", (asset_id,)
+                ).fetchone()
+                if row is None:
+                    missing.append(asset_id)
+                    continue
+                if add_normalized:
+                    self._insert_tags(conn, asset_id, add_normalized)
+                if remove_normalized:
+                    placeholders = ",".join("?" for _ in remove_normalized)
+                    conn.execute(
+                        "DELETE FROM asset_tags WHERE asset_id = ? AND tag_id IN "
+                        f"(SELECT id FROM tags WHERE name IN ({placeholders}))",
+                        [asset_id, *remove_normalized],
+                    )
+                updated.append(asset_id)
+        return {"updated": updated, "missing": missing}
+
+    def get_stats(self, top_n: int = 15) -> LibraryStats:
+        if int(top_n) < 0:
+            raise ValueError("top_n deve ser >= 0")
+        by_media_type: dict[str, int] = {name: 0 for name in _MEDIA_TYPES}
+        by_status: dict[str, int] = {"inbox": 0, "approved": 0, "rejected": 0}
+        with closing(self._connect()) as conn:
+            total_row = conn.execute("SELECT COUNT(*) AS total FROM assets").fetchone()
+            total_assets = int(total_row["total"]) if total_row is not None else 0
+            for row in conn.execute(
+                "SELECT media_type, COUNT(*) AS total FROM assets GROUP BY media_type"
+            ).fetchall():
+                by_media_type[str(row["media_type"])] = int(row["total"])
+            for row in conn.execute(
+                "SELECT status, COUNT(*) AS total FROM assets GROUP BY status"
+            ).fetchall():
+                by_status[str(row["status"])] = int(row["total"])
+
+            def top_by_prefix(prefix: str) -> list[tuple[str, int]]:
+                if int(top_n) == 0:
+                    return []
+                rows = conn.execute(
+                    "SELECT t.name AS name, COUNT(*) AS total "
+                    "FROM tags t JOIN asset_tags at ON at.tag_id = t.id "
+                    "WHERE t.name LIKE ? GROUP BY t.name "
+                    "ORDER BY total DESC, t.name ASC LIMIT ?",
+                    (f"{prefix}:%", int(top_n)),
+                ).fetchall()
+                return [(str(row["name"]), int(row["total"])) for row in rows]
+
+            return LibraryStats(
+                total_assets=total_assets,
+                by_media_type=by_media_type,
+                by_status=by_status,
+                top_entities=top_by_prefix("ent"),
+                top_moods=top_by_prefix("mood"),
+                top_sfx_tags=top_by_prefix("sfx"),
+            )
 
     def set_status(self, asset_id: int, status: AssetStatus) -> AssetRecord:
         if status not in ("inbox", "approved", "rejected"):
@@ -522,7 +754,7 @@ class AssetRepository:
         media_type: MediaType | None = None,
     ) -> list[EmbeddingRow]:
         normalized_tags = _normalize_tags(list(tags)) if tags else []
-        if media_type is not None and media_type not in ("video", "sfx"):
+        if media_type is not None and media_type not in _MEDIA_TYPES:
             raise ValueError(f"media_type inválido: {media_type!r}")
         clauses: list[str] = []
         params: list[object] = []
@@ -565,7 +797,7 @@ class AssetRepository:
         statuses: Sequence[AssetStatus] = ("inbox", "approved"),
     ) -> list[tuple[int, int]]:
         """Pares ``(asset_id, dhash_int)`` com hash persistido nos status dados."""
-        if media_type not in ("video", "sfx"):
+        if media_type not in _MEDIA_TYPES:
             raise ValueError(f"media_type inválido: {media_type!r}")
         status_list = list(statuses)
         for status in status_list:
@@ -606,7 +838,7 @@ class AssetRepository:
         """Busca textual case-insensitive em título, descrição e tags."""
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query de busca textual não pode ser vazia")
-        if media_type not in ("video", "sfx"):
+        if media_type not in _MEDIA_TYPES:
             raise ValueError(f"media_type inválido: {media_type!r}")
         if limit < 0:
             raise ValueError("limit deve ser >= 0")
@@ -656,6 +888,8 @@ __all__ = [
     "AssetStatus",
     "DuplicateAssetError",
     "EmbeddingRow",
+    "AssetSortBy",
+    "LibraryStats",
     "MediaType",
     "format_dhash",
     "normalize_tag",

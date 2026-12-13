@@ -8,6 +8,7 @@ if /I "%~1"=="open" goto :mode_open
 if /I "%~1"=="update" goto :mode_update
 if /I "%~1"=="doctor" goto :mode_doctor
 if /I "%~1"=="mcp-config" goto :mode_mcp_config
+if /I "%~1"=="stats" goto :mode_stats
 if not "%~1"=="" goto :usage_error
 :menu
 echo ==== broll-factory ====
@@ -17,6 +18,7 @@ echo [3] Abrir Interface Web (UI)
 echo [4] Atualizar (yt-dlp + dependencias + pacote)
 echo [5] Diagnostico do Ambiente (doctor)
 echo [6] Gerar Configuracao MCP (JSON)
+echo [7] Estatisticas da Biblioteca (stats)
 echo [0] Sair
 set "CHOICE="
 set /p "CHOICE=Escolha: "
@@ -26,6 +28,7 @@ if "%CHOICE%"=="3" goto :mode_open
 if "%CHOICE%"=="4" goto :mode_update
 if "%CHOICE%"=="5" goto :mode_doctor
 if "%CHOICE%"=="6" goto :mode_mcp_config
+if "%CHOICE%"=="7" goto :mode_stats
 if "%CHOICE%"=="0" exit /b 0
 echo Opcao invalida.
 goto :menu
@@ -90,8 +93,10 @@ if not exist ".env" copy ".env.example" ".env" >nul
 if errorlevel 1 goto :fail
 if defined NO_AI (
   "%VENV_EXE%" seed-sfx --no-embed
+  "%VENV_EXE%" seed-music --no-embed
 ) else (
   "%VENV_EXE%" seed-sfx
+  "%VENV_EXE%" seed-music
 )
 if errorlevel 1 goto :fail
 "%VENV_EXE%" doctor
@@ -148,6 +153,12 @@ goto :menu
 set "VENV_EXE=.venv\Scripts\broll-factory.exe"
 if not exist "%VENV_EXE%" goto :missing_exe
 "%VENV_EXE%" mcp-config
+pause
+goto :menu
+:mode_stats
+set "VENV_EXE=.venv\Scripts\broll-factory.exe"
+if not exist "%VENV_EXE%" goto :missing_exe
+"%VENV_EXE%" stats
 pause
 goto :menu
 :missing_exe

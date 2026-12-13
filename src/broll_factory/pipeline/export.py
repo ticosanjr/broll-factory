@@ -10,6 +10,7 @@ from broll_factory.pipeline.matcher import (
     GapSlot,
     MatchedSlot,
     MatchPlan,
+    MusicTrackPlan,
     SfxSuggestion,
 )
 
@@ -49,6 +50,7 @@ def _build_resources(
     root: Element,
     sorted_matched: list[MatchedSlot],
     sorted_suggestions: list[SfxSuggestion],
+    sorted_music_tracks: list[MusicTrackPlan],
     fps_value: int,
     width: int,
     height: int,
@@ -114,6 +116,12 @@ def _build_resources(
             suggestion.file_path,
             is_sfx=True,
             duration_sec=float(suggestion.duration_sec),
+        )
+    for track in sorted_music_tracks:
+        ref_for(
+            track.file_path,
+            is_sfx=True,
+            duration_sec=float(track.duration_sec),
         )
     return asset_refs
 
@@ -267,6 +275,15 @@ def _build_spine(
     return entries
 
 
+def _find_spine_entry(
+    entries: list[_SpineEntry], start_frames: int
+) -> _SpineEntry | None:
+    for entry in entries:
+        if entry.start_frames <= start_frames < entry.end_frames:
+            return entry
+    return entries[-1] if entries else None
+
+
 def _attach_orphan_sfx(
     entries: list[_SpineEntry],
     orphan_suggestions: list[SfxSuggestion],
@@ -278,13 +295,8 @@ def _attach_orphan_sfx(
         return
     for suggestion in orphan_suggestions:
         sfx_start_frames = int(round(float(suggestion.start_sec) * fps_value))
-        target: _SpineEntry | None = None
-        for entry in entries:
-            if entry.start_frames <= sfx_start_frames < entry.end_frames:
-                target = entry
-                break
-        if target is None:
-            target = entries[-1]
+        target = _find_spine_entry(entries, sfx_start_frames)
+        assert target is not None
         duration_frames = max(
             1, int(round(float(suggestion.duration_sec) * fps_value))
         )
@@ -300,6 +312,38 @@ def _attach_orphan_sfx(
                 "duration": _frames_to_time(duration_frames, fps_value),
                 "start": "0s",
                 "role": "effects",
+            },
+        )
+
+
+def _attach_music_tracks(
+    entries: list[_SpineEntry],
+    music_tracks: list[MusicTrackPlan],
+    asset_refs: dict[tuple[bool, str], str],
+    fps_value: int,
+) -> None:
+    """Anexa segmentos de música (lane -2) à entrada do spine que os contém."""
+    if not entries:
+        return
+    for track in music_tracks:
+        start_frames = int(round(float(track.start_sec) * fps_value))
+        target = _find_spine_entry(entries, start_frames)
+        assert target is not None
+        duration_frames = max(
+            1, int(round(float(track.duration_sec) * fps_value))
+        )
+        offset_frames = max(0, start_frames - target.start_frames)
+        SubElement(
+            target.element,
+            "asset-clip",
+            {
+                "ref": asset_refs[(True, track.file_path)],
+                "lane": "-2",
+                "offset": _frames_to_time(offset_frames, fps_value),
+                "name": Path(track.file_path).name,
+                "duration": _frames_to_time(duration_frames, fps_value),
+                "start": "0s",
+                "role": "music",
             },
         )
 
@@ -330,10 +374,19 @@ def export_match_plan_fcpxml(
     sorted_suggestions = sorted(
         plan.sfx_suggestions, key=lambda item: float(item.start_sec)
     )
+    sorted_music_tracks = sorted(
+        plan.music_tracks, key=lambda item: float(item.start_sec)
+    )
 
     root = Element("fcpxml", {"version": "1.9"})
     asset_refs = _build_resources(
-        root, sorted_matched, sorted_suggestions, fps_value, int(width), int(height)
+        root,
+        sorted_matched,
+        sorted_suggestions,
+        sorted_music_tracks,
+        fps_value,
+        int(width),
+        int(height),
     )
 
     total_frames = 0
@@ -376,6 +429,7 @@ def export_match_plan_fcpxml(
         if int(suggestion.cue_index) not in known_cue_indexes
     ]
     _attach_orphan_sfx(entries, orphan_suggestions, asset_refs, fps_value)
+    _attach_music_tracks(entries, sorted_music_tracks, asset_refs, fps_value)
 
     body = tostring(root, encoding="utf-8")
     header = b'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n'

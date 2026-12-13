@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     sfx_dir: Path | None = None
     sfx_target_lufs: float = Field(default=-16.0, ge=-36.0, le=-6.0)
     sfx_true_peak_db: float = Field(default=-1.5, ge=-6.0, le=0.0)
+    music_dir: Path | None = None
+    music_target_lufs: float = Field(default=-24.0, ge=-36.0, le=-12.0)
+    music_true_peak_db: float = Field(default=-2.0, ge=-6.0, le=0.0)
+    music_max_duration_sec: float = Field(default=600.0, gt=0.0)
+    api_token: str | None = None
+    cors_origins: str = ""
 
     @field_validator("ytdlp_cookies_file", mode="before")
     @classmethod
@@ -54,7 +60,9 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("ytdlp_cookies_from_browser", "ytdlp_js_runtime", mode="before")
+    @field_validator(
+        "ytdlp_cookies_from_browser", "ytdlp_js_runtime", "api_token", mode="before"
+    )
     @classmethod
     def _empty_optional_str_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
@@ -73,6 +81,8 @@ class Settings(BaseSettings):
             self.tmp_dir = self.data_dir / "tmp"
         if self.sfx_dir is None:
             self.sfx_dir = self.data_dir / "sfx"
+        if self.music_dir is None:
+            self.music_dir = self.data_dir / "music"
         if self.twitterapi_io_key is not None and not self.twitterapi_io_key.strip():
             self.twitterapi_io_key = None
         if self.ytdlp_cookies_from_browser is not None and (
@@ -96,6 +106,15 @@ class Settings(BaseSettings):
             )
         return self
 
+    def parsed_cors_origins(self) -> list[str]:
+        """Origens CORS limpas (sem vazios) a partir de ``cors_origins``."""
+        origins: list[str] = []
+        for part in str(self.cors_origins).split(","):
+            cleaned = part.strip().strip('"').strip("'").strip()
+            if cleaned:
+                origins.append(cleaned)
+        return origins
+
     def ensure_dirs(self) -> None:
         """Cria os diretórios de dados (idempotente)."""
         for path in self.all_dirs():
@@ -105,7 +124,13 @@ class Settings(BaseSettings):
 
     def all_dirs(self) -> list[Path]:
         dirs = [self.data_dir]
-        for derived in (self.media_dir, self.thumb_dir, self.tmp_dir, self.sfx_dir):
+        for derived in (
+            self.media_dir,
+            self.thumb_dir,
+            self.tmp_dir,
+            self.sfx_dir,
+            self.music_dir,
+        ):
             if derived is not None:
                 dirs.append(derived)
         return dirs

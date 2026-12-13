@@ -16,6 +16,7 @@ from broll_factory.search.embedder import (
     SemanticSearchEngine,
     _latest_datetime,
     _normalized_iso,
+    search_music_lexical,
     search_sfx_lexical,
 )
 
@@ -85,6 +86,20 @@ class SfxSuggestion(BaseModel):
     score: float
 
 
+class MusicTrackPlan(BaseModel):
+    """Segmento de música de fundo posicionado na timeline do plano."""
+
+    asset_id: int
+    file_path: str
+    title: str
+    start_sec: float
+    end_sec: float
+    duration_sec: float
+    bpm: float | None = None
+    tags: list[str] = Field(default_factory=list)
+    score: float = 0.0
+
+
 class MatchPlan(BaseModel):
     """Plano completo de casamento roteiro→B-rolls."""
 
@@ -94,6 +109,7 @@ class MatchPlan(BaseModel):
     coverage_ratio: float
     matched: list[MatchedSlot] = Field(default_factory=list)
     sfx_suggestions: list[SfxSuggestion] = Field(default_factory=list)
+    music_tracks: list[MusicTrackPlan] = Field(default_factory=list)
     gaps: list[GapSlot] = Field(default_factory=list)
 
 
@@ -488,12 +504,137 @@ def attach_sfx_suggestions(
     return plan
 
 
+def attach_music_tracks(
+    plan: MatchPlan,
+    repo: AssetRepository,
+    search_engine: SemanticSearchEngine | None = None,
+    music_query: str = "ambient tech background",
+    prefer_tags: Sequence[str] | None = None,
+    min_bpm: float | None = None,
+    max_bpm: float | None = None,
+    loop_to_fit: bool = True,
+    now: datetime | None = None,
+) -> MatchPlan:
+    """Anexa uma trilha BGM contínua (com loop) cobrindo todo o plano."""
+    if min_bpm is not None and max_bpm is not None and float(min_bpm) > float(max_bpm):
+        raise ValueError("min_bpm deve ser <= max_bpm")
+    end_values = [float(slot.end_sec) for slot in plan.matched] + [
+        float(gap.end_sec) for gap in plan.gaps
+    ]
+    total_end_sec = max(end_values, default=0.0)
+    if total_end_sec <= 0:
+        plan.music_tracks = []
+        return plan
+    _ = now
+    effective_query = str(music_query or "").strip() or "ambient tech background"
+
+    def bpm_ok(asset: AssetRecord) -> bool:
+        if float(asset.duration_sec) <= 0:
+            return False
+        if min_bpm is None and max_bpm is None:
+            return True
+        if asset.bpm is None:
+            return False
+        if min_bpm is not None and float(asset.bpm) < float(min_bpm):
+            return False
+        return not (max_bpm is not None and float(asset.bpm) > float(max_bpm))
+
+    chosen: AssetRecord | None = None
+    chosen_score = 0.0
+    if search_engine is not None:
+        try:
+            semantic_hits = search_engine.search_music(
+                effective_query,
+                prefer_tags=list(prefer_tags) if prefer_tags else None,
+                min_bpm=min_bpm,
+                max_bpm=max_bpm,
+                limit=10,
+                status="approved",
+                now=now,
+            )
+        except AttributeError:
+            semantic_hits = []
+        for hit in semantic_hits:
+            candidate = hit.asset or repo.get_asset(int(hit.asset_id))
+            if candidate is not None and candidate.media_type == "music" and bpm_ok(candidate):
+                chosen = candidate
+                chosen_score = float(hit.score)
+                break
+    if chosen is None:
+        lexical_hits = search_music_lexical(
+            repo,
+            effective_query,
+            prefer_tags=list(prefer_tags) if prefer_tags else None,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
+            limit=10,
+            status="approved",
+            now=now,
+        )
+        for hit in lexical_hits:
+            candidate = hit.asset or repo.get_asset(int(hit.asset_id))
+            if candidate is not None and candidate.media_type == "music" and bpm_ok(candidate):
+                chosen = candidate
+                chosen_score = float(hit.score)
+                break
+    if chosen is None:
+        for candidate in repo.list_assets(
+            status="approved", media_type="music", sort_by="least_used", limit=100
+        ):
+            if bpm_ok(candidate):
+                chosen = candidate
+                break
+    if chosen is None:
+        plan.music_tracks = []
+        return plan
+
+    track_duration = float(chosen.duration_sec)
+    segments: list[MusicTrackPlan] = []
+    if loop_to_fit and track_duration < total_end_sec:
+        start = 0.0
+        while start < total_end_sec - 1e-9:
+            end = min(start + track_duration, total_end_sec)
+            segments.append(
+                MusicTrackPlan(
+                    asset_id=int(chosen.id),
+                    file_path=str(chosen.file_path),
+                    title=str(chosen.title),
+                    start_sec=float(start),
+                    end_sec=float(end),
+                    duration_sec=float(end - start),
+                    bpm=float(chosen.bpm) if chosen.bpm is not None else None,
+                    tags=list(chosen.tags),
+                    score=float(chosen_score),
+                )
+            )
+            start = end
+    else:
+        end = min(track_duration, total_end_sec)
+        segments.append(
+            MusicTrackPlan(
+                asset_id=int(chosen.id),
+                file_path=str(chosen.file_path),
+                title=str(chosen.title),
+                start_sec=0.0,
+                end_sec=float(end),
+                duration_sec=float(end),
+                bpm=float(chosen.bpm) if chosen.bpm is not None else None,
+                tags=list(chosen.tags),
+                score=float(chosen_score),
+            )
+        )
+    plan.music_tracks = segments
+    return plan
+
+
 __all__ = [
     "GapSlot",
     "MatchPlan",
     "MatchedSlot",
+    "MusicTrackPlan",
     "ScriptCue",
     "SfxSuggestion",
+    "attach_music_tracks",
     "attach_sfx_suggestions",
     "build_cues_from_srt",
     "group_cues_into_windows",

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import mimetypes
 import shutil
 import tempfile
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
+from urllib.parse import parse_qs
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from broll_factory import __version__
@@ -21,13 +25,19 @@ from broll_factory.db import (
     AssetNotFoundError,
     AssetRecord,
     AssetRepository,
+    AssetSortBy,
     AssetStatus,
     DuplicateAssetError,
+    LibraryStats,
     MediaType,
     normalize_tag,
 )
 from broll_factory.doctor import DoctorReport, run_doctor
-from broll_factory.extractors.video import VideoExtractionError
+from broll_factory.extractors.video import (
+    DiscoveredVideo,
+    VideoExtractionError,
+    search_youtube_urls,
+)
 from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
 from broll_factory.media.ffmpeg import image_to_ken_burns, normalize_video
 from broll_factory.pipeline.export import export_match_plan_fcpxml
@@ -36,11 +46,13 @@ from broll_factory.pipeline.jobs import JobManager, JobRecord
 from broll_factory.pipeline.matcher import (
     MatchPlan,
     ScriptCue,
+    attach_music_tracks,
     attach_sfx_suggestions,
     group_cues_into_windows,
     match_cues,
     parse_srt,
 )
+from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.renderer import (
     HeadlineCardPayload,
@@ -55,10 +67,12 @@ from broll_factory.search.embedder import (
     SearchHit,
     SemanticSearchEngine,
     SiglipEmbedder,
+    search_music_lexical,
     search_sfx_lexical,
 )
 
 _STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
+_STATIC_DIR = Path(__file__).parent / "static"
 _TWEET_TEMPLATE = (
     Path(__file__).resolve().parent.parent / "render" / "templates" / "tweet_card.html"
 )
@@ -84,6 +98,9 @@ class MatchScriptRequest(BaseModel):
     min_score: float | None = None
     allow_intra_video_reuse: bool = False
     include_sfx: bool = True
+    include_music: bool = False
+    music_query: str = ""
+    music_prefer_tags: list[str] | None = None
 
 
 class SfxSearchRequest(BaseModel):
@@ -141,6 +158,57 @@ class BatchStatusResult(BaseModel):
     missing: list[int] = Field(default_factory=list)
 
 
+class AssetMetadataUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    bpm: float | None = None
+    musical_key: str | None = None
+
+
+class BatchTagsRequest(BaseModel):
+    asset_ids: list[int] = Field(default_factory=list)
+    add_tags: list[str] = Field(default_factory=list)
+    remove_tags: list[str] = Field(default_factory=list)
+
+
+class BatchTagsResult(BaseModel):
+    updated: list[int] = Field(default_factory=list)
+    missing: list[int] = Field(default_factory=list)
+
+
+class StatsResponse(LibraryStats):
+    disk_usage_mb: dict[str, float] = Field(default_factory=dict)
+
+
+class MusicSearchRequest(BaseModel):
+    query: str
+    tags: list[str] | None = None
+    prefer_tags: list[str] | None = None
+    min_bpm: float | None = None
+    max_bpm: float | None = None
+    limit: int = 10
+    min_score: float = 0.0
+
+
+class MusicFolderRequest(BaseModel):
+    folder_path: str
+    extra_tags: list[str] = Field(default_factory=list)
+    auto_approve: bool = False
+    recursive: bool = True
+
+
+class MusicUrlRequest(BaseModel):
+    url: str
+    start_sec: float | None = None
+    end_sec: float | None = None
+    title: str | None = None
+    description: str = ""
+    bpm: float | None = None
+    musical_key: str = ""
+    extra_tags: list[str] = Field(default_factory=list)
+    auto_approve: bool = False
+
+
 class ManualTweetRequest(BaseModel):
     payload: TweetCardPayload
     extra_tags: list[str] = Field(default_factory=list)
@@ -168,6 +236,60 @@ def _media_type(path: Path) -> str:
     return mime or "application/octet-stream"
 
 
+class _TokenAuthMiddleware:
+    """ASGI middleware: token opcional via Bearer, X-API-Key ou ?token=."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        self.app = app
+        self.token = token
+        self.public_paths = {"/", "/api/health", "/docs", "/openapi.json"}
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path", ""))
+        method = str(scope.get("method", "GET")).upper()
+        if path in self.public_paths or path.startswith("/static/") or method == "OPTIONS":
+            await self.app(scope, receive, send)
+            return
+        headers: dict[str, str] = {}
+        for key, value in scope.get("headers", []):
+            headers[bytes(key).decode("latin-1").lower()] = bytes(value).decode(
+                "latin-1"
+            )
+        provided: str | None = None
+        authorization = headers.get("authorization", "")
+        if authorization.lower().startswith("bearer "):
+            provided = authorization[7:].strip()
+        if provided is None:
+            provided = headers.get("x-api-key")
+        if provided is None:
+            query_params = parse_qs(
+                bytes(scope.get("query_string", b"")).decode("latin-1")
+            )
+            token_values = query_params.get("token")
+            provided = token_values[0] if token_values else None
+        if provided is None or not hmac.compare_digest(provided, self.token):
+            response = JSONResponse(
+                {"detail": "token inválido ou ausente"}, status_code=401
+            )
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def _directory_size_mb(directory: Path) -> float:
+    if not directory.exists() or not directory.is_dir():
+        return 0.0
+    total = sum(
+        entry.stat().st_size
+        for entry in directory.rglob("*")
+        if entry.is_file()
+    )
+    return round(total / 1_000_000.0, 3)
+
+
 def create_app(
     settings: Settings | None = None,
     repo: AssetRepository | None = None,
@@ -176,6 +298,7 @@ def create_app(
     embedder: Embedder | None = None,
     sfx_pipeline: SfxIngestPipeline | None = None,
     job_manager: JobManager | None = None,
+    music_pipeline: MusicIngestPipeline | None = None,
 ) -> FastAPI:
     """Cria a aplicação FastAPI com dependências injetáveis (testável)."""
     resolved_settings = settings if settings is not None else Settings()
@@ -231,6 +354,29 @@ def create_app(
     app.state.embedder = resolved_embedder
     app.state.sfx_pipeline = resolved_sfx_pipeline
     app.state.job_manager = resolved_job_manager
+    if music_pipeline is not None:
+        resolved_music_pipeline = music_pipeline
+    else:
+        music_embedder: Embedder | None = (
+            search_engine.embedder if search_engine is not None else None
+        )
+        resolved_music_pipeline = MusicIngestPipeline(
+            resolved_settings, resolved_repo, music_embedder
+        )
+    app.state.music_pipeline = resolved_music_pipeline
+
+    cors_origins = resolved_settings.parsed_cors_origins()
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+    if resolved_settings.api_token:
+        app.add_middleware(_TokenAuthMiddleware, token=resolved_settings.api_token)
+    app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
     def _get_asset_or_404(asset_id: int) -> AssetRecord:
         record = resolved_repo.get_asset(int(asset_id))
@@ -350,22 +496,36 @@ def create_app(
 
     @app.get("/api/assets", response_model=list[AssetRecord])
     async def list_assets(
+        response: Response,
         status: AssetStatus | None = None,
         tags: Annotated[list[str] | None, Query()] = None,
         limit: Annotated[int, Query(ge=0)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
         media_type: MediaType | None = None,
+        q: str | None = None,
+        sort_by: AssetSortBy = "newest",
+        min_bpm: float | None = None,
+        max_bpm: float | None = None,
     ) -> list[AssetRecord]:
         try:
-            return resolved_repo.list_assets(
+            total = resolved_repo.count_assets(
+                status=status, media_type=media_type, tags=tags, search_text=q
+            )
+            assets = resolved_repo.list_assets(
                 status=status,
                 tags=tags,
                 limit=limit,
                 offset=offset,
                 media_type=media_type,
+                search_text=q,
+                sort_by=sort_by,
+                min_bpm=min_bpm,
+                max_bpm=max_bpm,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        response.headers["X-Total-Count"] = str(total)
+        return assets
 
     @app.post("/api/assets/{asset_id}/approve", response_model=AssetRecord)
     async def approve_asset(asset_id: int) -> AssetRecord:
@@ -504,6 +664,230 @@ def create_app(
             updated.append(asset_id)
         return BatchStatusResult(updated=updated, missing=missing)
 
+    @app.patch("/api/assets/{asset_id}", response_model=AssetRecord)
+    async def patch_asset(asset_id: int, body: AssetMetadataUpdate) -> AssetRecord:
+        try:
+            return resolved_repo.update_metadata(
+                asset_id,
+                title=body.title,
+                description=body.description,
+                bpm=body.bpm,
+                musical_key=body.musical_key,
+            )
+        except AssetNotFoundError as exc:
+            raise _not_found(asset_id) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/assets/batch-tags", response_model=BatchTagsResult)
+    async def batch_tags(body: BatchTagsRequest) -> BatchTagsResult:
+        if not body.asset_ids:
+            raise HTTPException(status_code=400, detail="asset_ids não pode ser vazio")
+        if not body.add_tags and not body.remove_tags:
+            raise HTTPException(
+                status_code=400, detail="informe add_tags e/ou remove_tags"
+            )
+        try:
+            result = resolved_repo.batch_update_tags(
+                list(body.asset_ids),
+                add_tags=list(body.add_tags),
+                remove_tags=list(body.remove_tags),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return BatchTagsResult(
+            updated=list(result["updated"]), missing=list(result["missing"])
+        )
+
+    @app.get("/api/stats", response_model=StatsResponse)
+    async def stats() -> StatsResponse:
+        def _build_stats() -> StatsResponse:
+            base = resolved_repo.get_stats()
+            media_dir = Path(
+                resolved_settings.media_dir or (resolved_settings.data_dir / "media")
+            )
+            sfx_dir = Path(
+                resolved_settings.sfx_dir or (resolved_settings.data_dir / "sfx")
+            )
+            music_dir = Path(
+                resolved_settings.music_dir or (resolved_settings.data_dir / "music")
+            )
+            thumb_dir = Path(
+                resolved_settings.thumb_dir or (resolved_settings.data_dir / "thumbs")
+            )
+            db_size = 0.0
+            if resolved_settings.db_path is not None and resolved_settings.db_path.exists():
+                db_size = round(resolved_settings.db_path.stat().st_size / 1_000_000.0, 3)
+            usage = {
+                "media": _directory_size_mb(media_dir),
+                "sfx": _directory_size_mb(sfx_dir),
+                "music": _directory_size_mb(music_dir),
+                "thumbs": _directory_size_mb(thumb_dir),
+                "db": db_size,
+            }
+            usage["total"] = round(sum(usage.values()), 3)
+            return StatsResponse(**base.model_dump(), disk_usage_mb=usage)
+
+        return await asyncio.to_thread(_build_stats)
+
+    @app.get("/api/discover", response_model=list[DiscoveredVideo])
+    async def discover(
+        query: str = "",
+        max_results: int = 5,
+        min_sec: float = 120.0,
+        max_sec: float = 7200.0,
+    ) -> list[DiscoveredVideo]:
+        if not query.strip() or not (1 <= int(max_results) <= 25):
+            raise HTTPException(
+                status_code=400,
+                detail="query vazia ou max_results fora do intervalo 1..25",
+            )
+        try:
+            return await asyncio.to_thread(
+                search_youtube_urls,
+                query,
+                max_results=int(max_results),
+                min_duration_sec=float(min_sec),
+                max_duration_sec=float(max_sec),
+                cookies_file=resolved_settings.ytdlp_cookies_file,
+                js_runtime=resolved_settings.ytdlp_js_runtime,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError, VideoExtractionError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/music/search", response_model=list[SearchHit])
+    async def search_music(body: MusicSearchRequest) -> list[SearchHit]:
+        try:
+            search_music_fn = getattr(resolved_engine, "search_music", None)
+            hits: list[SearchHit]
+            if callable(search_music_fn):
+                hits = search_music_fn(
+                    body.query,
+                    tags=body.tags,
+                    prefer_tags=body.prefer_tags,
+                    min_bpm=body.min_bpm,
+                    max_bpm=body.max_bpm,
+                    limit=body.limit,
+                    min_score=float(body.min_score),
+                )
+            else:
+                hits = search_music_lexical(
+                    resolved_repo,
+                    body.query,
+                    tags=body.tags,
+                    prefer_tags=body.prefer_tags,
+                    min_bpm=body.min_bpm,
+                    max_bpm=body.max_bpm,
+                    limit=body.limit,
+                    status="approved",
+                )
+            return hits
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/music/seed", response_model=list[AssetRecord])
+    async def seed_music(auto_approve: bool = True) -> list[AssetRecord]:
+        try:
+            return await asyncio.to_thread(
+                resolved_music_pipeline.seed_starter_pack, bool(auto_approve)
+            )
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/music/ingest-folder", response_model=BatchIngestReport)
+    async def ingest_music_folder(body: MusicFolderRequest) -> BatchIngestReport:
+        try:
+            return await asyncio.to_thread(
+                resolved_music_pipeline.ingest_folder,
+                Path(body.folder_path),
+                extra_tags=list(body.extra_tags),
+                auto_approve=bool(body.auto_approve),
+                recursive=bool(body.recursive),
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (NotADirectoryError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/music/ingest-url", status_code=201, response_model=AssetRecord)
+    async def ingest_music_url(body: MusicUrlRequest) -> AssetRecord:
+        try:
+            return await asyncio.to_thread(
+                resolved_music_pipeline.ingest_url,
+                body.url,
+                start_sec=body.start_sec,
+                end_sec=body.end_sec,
+                title=body.title,
+                description=body.description,
+                bpm=body.bpm,
+                musical_key=body.musical_key,
+                extra_tags=list(body.extra_tags),
+                auto_approve=bool(body.auto_approve),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError, VideoExtractionError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/upload/music", status_code=201, response_model=AssetRecord)
+    async def upload_music(
+        file: Annotated[UploadFile, File()],
+        title: str = Form(default=""),
+        description: str = Form(default=""),
+        tags: str = Form(default=""),
+        bpm: float | None = Form(default=None),
+        musical_key: str = Form(default=""),
+        auto_approve: bool = Form(default=False),
+    ) -> AssetRecord:
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in SUPPORTED_AUDIO_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"extensão de áudio não suportada: {suffix or '<sem extensão>'}",
+            )
+        if bpm is not None and not (30.0 <= float(bpm) <= 300.0):
+            raise HTTPException(status_code=400, detail="bpm fora do intervalo [30, 300]")
+        parsed_tags = [part.strip() for part in tags.replace(",", " ").split() if part.strip()]
+        validated_tags = _validate_extra_tags(parsed_tags)
+        content = await file.read()
+        if len(content) > 150 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="arquivo excede 150 MB")
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="upload-music-",
+                suffix=suffix,
+                dir=str(_tmp_dir()),
+                delete=False,
+            ) as handle:
+                handle.write(content)
+                temp_path = Path(handle.name)
+            return await asyncio.to_thread(
+                resolved_music_pipeline.ingest_file,
+                temp_path,
+                title=title or None,
+                description=description,
+                bpm=bpm,
+                musical_key=musical_key,
+                extra_tags=validated_tags,
+                auto_approve=bool(auto_approve),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
+            await file.close()
+
     @app.post("/api/match-script", response_model=MatchPlan)
     async def match_script(body: MatchScriptRequest) -> MatchPlan:
         has_srt = body.srt_content is not None
@@ -538,6 +922,14 @@ def create_app(
             )
             if body.include_sfx:
                 attach_sfx_suggestions(plan, resolved_repo, resolved_engine)
+            if body.include_music:
+                attach_music_tracks(
+                    plan,
+                    resolved_repo,
+                    resolved_engine,
+                    music_query=body.music_query or "ambient tech background",
+                    prefer_tags=body.music_prefer_tags,
+                )
             return plan
 
         try:
@@ -873,12 +1265,19 @@ def create_app(
 
 
 __all__ = [
+    "AssetMetadataUpdate",
     "BatchStatusRequest",
     "BatchStatusResult",
+    "BatchTagsRequest",
+    "BatchTagsResult",
     "ExportFcpxmlRequest",
     "IngestRequest",
     "JobSliceRequest",
     "JobsIngestRequest",
+    "MusicFolderRequest",
+    "MusicSearchRequest",
+    "MusicUrlRequest",
+    "StatsResponse",
     "ManualHeadlineRequest",
     "ManualTweetRequest",
     "MatchScriptRequest",

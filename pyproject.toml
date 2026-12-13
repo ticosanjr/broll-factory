@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "broll-factory"
-version = "0.4.0"
+version = "0.5.0"
 description = "Plataforma local custo 0 para biblioteca de B-rolls: SQLite + busca semântica SigLIP, motor HTML determinístico para vídeo, extratores yt-dlp/PySceneDetect, UI de aprovação, API FastAPI e servidor MCP"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -51,6 +51,8 @@ artifacts = [
     "src/broll_factory/render/templates/*.html",
     "src/broll_factory/render/templates/*.js",
     "src/broll_factory/api/static/*.html",
+    "src/broll_factory/api/static/*.css",
+    "src/broll_factory/api/static/*.js",
 ]
 
 [tool.ruff]

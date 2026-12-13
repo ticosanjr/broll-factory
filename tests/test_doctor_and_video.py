@@ -78,6 +78,7 @@ def test_run_doctor_structure_and_sqlite_warn(tmp_path: Path) -> None:
         "yt_dlp",
         "torch_cuda",
         "sqlite_db",
+        "network_security",
     ]
     assert all(check.status in ("ok", "warn", "fail") for check in report.checks)
     sqlite_check = _check_by_name(report.checks, "sqlite_db")

@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 from pydantic import BaseModel
 
 from broll_factory.media.ffmpeg import (
@@ -262,6 +263,139 @@ def normalize_sfx(
     )
 
 
+def normalize_music(
+    input_path: Path,
+    output_path: Path,
+    target_lufs: float = -24.0,
+    true_peak_db: float = -2.0,
+    sample_rate: int = 48000,
+    max_duration_sec: float = 600.0,
+) -> AudioInfo:
+    """Normaliza música para FLAC estéreo 48kHz em passada única de loudnorm."""
+    source = Path(input_path)
+    destination = Path(output_path)
+    if not source.exists():
+        raise FileNotFoundError(f"áudio de entrada não encontrado: {source}")
+    if not (-36.0 <= float(target_lufs) <= -12.0):
+        raise ValueError("target_lufs de música deve estar entre -36.0 e -12.0")
+    if not (-6.0 <= float(true_peak_db) <= 0.0):
+        raise ValueError("true_peak_db de música deve estar entre -6.0 e 0.0")
+    if int(sample_rate) <= 0:
+        raise ValueError("sample_rate deve ser > 0")
+    if float(max_duration_sec) <= 0:
+        raise ValueError("max_duration_sec deve ser > 0")
+    ffmpeg = require_binary("ffmpeg")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    loudnorm = (
+        f"loudnorm=I={float(target_lufs):g}:TP={float(true_peak_db):g}"
+        ":LRA=11:print_format=json"
+    )
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-y",
+        "-i",
+        str(source),
+        "-t",
+        f"{float(max_duration_sec):g}",
+        "-af",
+        loudnorm,
+        "-ac",
+        "2",
+        "-ar",
+        str(int(sample_rate)),
+        "-c:a",
+        "flac",
+        str(destination),
+    ]
+    result = run_ffmpeg(cmd, cleanup=destination)
+    lufs, peak = _parse_loudnorm_metrics(result.stderr)
+    info = probe_audio(destination)
+    return AudioInfo(
+        duration_sec=float(info.duration_sec),
+        sample_rate=int(info.sample_rate),
+        channels=int(info.channels),
+        lufs=lufs,
+        peak_db=peak,
+    )
+
+
+def estimate_bpm(
+    audio_path: Path, min_bpm: float = 60.0, max_bpm: float = 180.0
+) -> float | None:
+    """Estima BPM por autocorrelação do envelope de energia (janelas de 20ms)."""
+    source = Path(audio_path)
+    if not source.exists():
+        raise FileNotFoundError(f"arquivo de áudio não encontrado: {source}")
+    if float(min_bpm) <= 0 or float(max_bpm) <= 0 or float(min_bpm) > float(max_bpm):
+        raise ValueError("intervalo de BPM inválido: esperado 0 < min_bpm <= max_bpm")
+    ffmpeg = require_binary("ffmpeg")
+    sample_rate = 8000
+    try:
+        proc = subprocess.Popen(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-i",
+                str(source),
+                "-t",
+                "45",
+                "-ac",
+                "1",
+                "-ar",
+                str(sample_rate),
+                "-f",
+                "f32le",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        stdout, stderr = proc.communicate(timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MediaProcessingError(f"falha ao decodificar áudio para BPM: {exc}") from exc
+    if proc.returncode != 0:
+        detail = stderr.decode("utf-8", errors="replace").strip()[-2000:]
+        raise MediaProcessingError(
+            f"ffmpeg falhou ao decodificar {source} para BPM: {detail}"
+        )
+    samples = np.frombuffer(stdout, dtype=np.float32)
+    if samples.size < sample_rate * 2:
+        return None
+    window = 160  # 20ms a 8000Hz
+    usable = (samples.size // window) * window
+    if usable <= 0:
+        return None
+    frames = samples[:usable].reshape(-1, window)
+    envelope = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    if envelope.size < 4:
+        return None
+    onset = np.maximum(0.0, np.diff(envelope))
+    if onset.size == 0 or float(np.max(onset)) <= 0.0:
+        return None
+    centered = onset - float(np.mean(onset))
+    corr = np.correlate(centered, centered, mode="full")[onset.size - 1 :]
+    if corr.size == 0 or float(corr[0]) <= 0.0:
+        return None
+    corr = corr / float(corr[0])
+    envelope_fps = sample_rate / float(window)
+    min_lag = max(1, int(round(envelope_fps * 60.0 / float(max_bpm))))
+    max_lag = int(round(envelope_fps * 60.0 / float(min_bpm)))
+    upper = min(max_lag, corr.size - 1)
+    if upper < min_lag:
+        return None
+    segment = corr[min_lag : upper + 1]
+    peak = float(np.max(segment))
+    if peak < 0.15:
+        return None
+    # Correção de oitava: prefere o menor lag (BPM mais rápido) quase tão forte
+    # quanto o pico global, evitando estimar metade do tempo real (120 -> 60).
+    threshold = max(0.15, 0.9 * peak)
+    best_lag = min_lag + int(np.argmax(segment >= threshold))
+    return round(float(envelope_fps * 60.0 / best_lag), 1)
+
+
 def generate_waveform_png(
     audio_path: Path,
     output_png: Path,
@@ -296,7 +430,9 @@ def generate_waveform_png(
 __all__ = [
     "SUPPORTED_AUDIO_EXTENSIONS",
     "AudioInfo",
+    "estimate_bpm",
     "generate_waveform_png",
+    "normalize_music",
     "normalize_sfx",
     "probe_audio",
 ]

@@ -41,7 +41,16 @@ def test_bat_header_ascii_and_crlf() -> None:
 
 def test_bat_dispatch_modes_present() -> None:
     _raw, text = _read()
-    for mode in ["mcp", "install", "install-lite", "open", "update", "doctor", "mcp-config"]:
+    for mode in [
+        "mcp",
+        "install",
+        "install-lite",
+        "open",
+        "update",
+        "doctor",
+        "mcp-config",
+        "stats",
+    ]:
         assert f'if /I "%~1"=="{mode}" goto :mode_' in text
     assert "goto :usage_error" in text
 
@@ -55,6 +64,7 @@ def test_bat_menu_items_present() -> None:
         "[4] Atualizar (yt-dlp + dependencias + pacote)",
         "[5] Diagnostico do Ambiente (doctor)",
         "[6] Gerar Configuracao MCP (JSON)",
+        "[7] Estatisticas da Biblioteca (stats)",
         "[0] Sair",
     ]:
         assert item in text
@@ -92,6 +102,8 @@ def test_install_common_contents() -> None:
     assert "playwright install chromium" in segment
     assert "Gyan.FFmpeg" in segment
     assert "seed-sfx" in segment
+    assert "seed-music" in segment
+    assert "seed-music --no-embed" in segment
     assert "doctor" in segment
 
 
@@ -114,7 +126,17 @@ def test_open_mode_waits_on_health() -> None:
     assert "urllib.request" in segment
 
 
-@pytest.mark.parametrize("mode_label", [":mode_doctor", ":mode_mcp_config", ":menu"])
+def test_stats_mode_present() -> None:
+    _raw, text = _read()
+    assert 'if /I "%~1"=="stats" goto :mode_stats' in text
+    segment = _segment(text, "\n:mode_stats\n", "\n:missing_exe\n")
+    assert "stats" in segment
+    assert "broll-factory.exe" in segment
+
+
+@pytest.mark.parametrize(
+    "mode_label", [":mode_doctor", ":mode_mcp_config", ":mode_stats", ":menu"]
+)
 def test_mode_labels_present(mode_label: str) -> None:
     _raw, text = _read()
     assert mode_label in text

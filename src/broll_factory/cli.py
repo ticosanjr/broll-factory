@@ -24,11 +24,13 @@ from broll_factory.pipeline.maintenance import (
     reindex_embeddings,
 )
 from broll_factory.pipeline.matcher import (
+    attach_music_tracks,
     attach_sfx_suggestions,
     group_cues_into_windows,
     match_cues,
     parse_srt,
 )
+from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.renderer import (
     HeadlineCardPayload,
@@ -44,6 +46,7 @@ from broll_factory.render.renderer import (
 from broll_factory.search.embedder import (
     SemanticSearchEngine,
     SiglipEmbedder,
+    search_music_lexical,
     search_sfx_lexical,
 )
 
@@ -394,6 +397,13 @@ def _cmd_match_script(args: argparse.Namespace) -> int:
         )
         if not getattr(args, "no_sfx", False):
             attach_sfx_suggestions(plan, repo, engine)
+        if getattr(args, "include_music", False):
+            attach_music_tracks(
+                plan,
+                repo,
+                engine,
+                music_query=str(getattr(args, "music_query", "") or ""),
+            )
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"erro ao montar plano: {exc}", file=sys.stderr)
         return 1
@@ -687,6 +697,13 @@ def _cmd_export_fcpxml(args: argparse.Namespace) -> int:
         plan = match_cues(cues, engine, min_score=resolved_min_score)
         if not getattr(args, "no_sfx", False):
             attach_sfx_suggestions(plan, repo, engine)
+        if getattr(args, "include_music", False):
+            attach_music_tracks(
+                plan,
+                repo,
+                engine,
+                music_query=str(getattr(args, "music_query", "") or ""),
+            )
         dest = export_match_plan_fcpxml(
             plan,
             Path(args.out),
@@ -721,6 +738,167 @@ def _cmd_mcp_config(args: argparse.Namespace) -> int:
         }
     }
     print(json.dumps(config, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _build_music_pipeline(
+    settings: Settings, repo: AssetRepository, no_embed: bool = False
+) -> MusicIngestPipeline:
+    embedder = None if no_embed else SiglipEmbedder(settings)
+    return MusicIngestPipeline(settings, repo, embedder)
+
+
+def _cmd_seed_music(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    pipeline = _build_music_pipeline(settings, repo, no_embed=bool(args.no_embed))
+    try:
+        records = pipeline.seed_starter_pack(auto_approve=not bool(args.inbox))
+    except (OSError, RuntimeError) as exc:
+        print(f"erro ao gerar pack de músicas: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                [record.model_dump(mode="json") for record in records],
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"criados: {len(records)}")
+        for record in records:
+            print(f"#{record.id} {record.title}")
+    return 0
+
+
+def _cmd_ingest_music(args: argparse.Namespace) -> int:
+    try:
+        tags = _validate_tags(list(args.tag or []))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    source = str(args.source)
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    pipeline = _build_music_pipeline(settings, repo, no_embed=bool(args.no_embed))
+    try:
+        if source.startswith(("http://", "https://")):
+            record = pipeline.ingest_url(
+                source,
+                title=args.title or None,
+                bpm=args.bpm,
+                musical_key=str(args.key or ""),
+                extra_tags=tags,
+                auto_approve=bool(args.approve),
+            )
+            print(f"#{record.id} {record.file_path}")
+            return 0
+        source_path = Path(source)
+        if source_path.is_dir():
+            report = pipeline.ingest_folder(
+                source_path,
+                extra_tags=tags,
+                auto_approve=bool(args.approve),
+            )
+            if getattr(args, "json", False):
+                print(report.model_dump_json())
+            else:
+                print(f"criados: {len(report.created)}")
+                for path, error_type, message in report.errors:
+                    print(f"{path}: {error_type}: {message}", file=sys.stderr)
+            return 0 if not report.errors else 2
+        if source_path.is_file():
+            record = pipeline.ingest_file(
+                source_path,
+                title=args.title or None,
+                bpm=args.bpm,
+                musical_key=str(args.key or ""),
+                extra_tags=tags,
+                auto_approve=bool(args.approve),
+            )
+            print(f"#{record.id} {record.file_path}")
+            return 0
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"erro ao ingerir música: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"fonte não encontrada (informe URL http(s):// ou caminho existente): {source}",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _cmd_search_music(args: argparse.Namespace) -> int:
+    query = str(args.query)
+    if not query.strip():
+        print("query de busca vazia", file=sys.stderr)
+        return 2
+    try:
+        tags = _validate_tags(list(args.tag or []))
+        prefer_tags = _validate_tags(list(getattr(args, "prefer_tag", []) or []))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    try:
+        if getattr(args, "no_embed", False):
+            hits = search_music_lexical(
+                repo,
+                query,
+                tags=tags or None,
+                prefer_tags=prefer_tags or None,
+                min_bpm=args.min_bpm,
+                max_bpm=args.max_bpm,
+                limit=int(args.limit),
+            )
+        else:
+            engine = _build_engine(settings, repo)
+            hits = engine.search_music(
+                query,
+                tags=tags or None,
+                prefer_tags=prefer_tags or None,
+                min_bpm=args.min_bpm,
+                max_bpm=args.max_bpm,
+                limit=int(args.limit),
+            )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        print(f"erro na busca de música: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                [hit.model_dump(mode="json") for hit in hits], ensure_ascii=False
+            )
+        )
+    else:
+        for hit in hits:
+            file_path = hit.asset.file_path if hit.asset is not None else ""
+            print(f"#{hit.asset_id} score={hit.score:.4f} {file_path}")
+        if not hits:
+            print("nenhum resultado")
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    stats = repo.get_stats()
+    if getattr(args, "json", False):
+        print(stats.model_dump_json())
+    else:
+        print(f"total_assets: {stats.total_assets}")
+        print(f"by_media_type: {stats.by_media_type}")
+        print(f"by_status: {stats.by_status}")
+        print(f"top_entities: {stats.top_entities}")
+        print(f"top_moods: {stats.top_moods}")
+        print(f"top_sfx_tags: {stats.top_sfx_tags}")
     return 0
 
 
@@ -841,6 +1019,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_match.add_argument("--max-window", type=float, default=8.0)
     p_match.add_argument("--allow-reuse", action="store_true")
     p_match.add_argument("--no-sfx", action="store_true")
+    p_match.add_argument("--include-music", action="store_true")
+    p_match.add_argument("--music-query", default="")
     p_match.add_argument("--out", default=None)
     p_match.add_argument("--json", action="store_true")
     p_match.set_defaults(handler=_cmd_match_script)
@@ -922,6 +1102,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--fps", type=int, default=30)
     p_export.add_argument("--min-score", type=float, default=None)
     p_export.add_argument("--no-sfx", action="store_true")
+    p_export.add_argument("--include-music", action="store_true")
+    p_export.add_argument("--music-query", default="")
     p_export.set_defaults(handler=_cmd_export_fcpxml)
 
     p_mcp_config = subparsers.add_parser(
@@ -930,6 +1112,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp_config.add_argument("--project-dir", type=Path, default=None)
     p_mcp_config.add_argument("--use-python", action="store_true")
     p_mcp_config.set_defaults(handler=_cmd_mcp_config)
+
+    p_seed_music = subparsers.add_parser(
+        "seed-music", parents=[common], help="gerar pack inicial de 4 beds de música"
+    )
+    p_seed_music.add_argument("--inbox", action="store_true")
+    p_seed_music.add_argument("--no-embed", action="store_true")
+    p_seed_music.add_argument("--json", action="store_true")
+    p_seed_music.set_defaults(handler=_cmd_seed_music)
+
+    p_ingest_music = subparsers.add_parser(
+        "ingest-music", parents=[common], help="ingerir música de arquivo, pasta ou URL"
+    )
+    p_ingest_music.add_argument("source")
+    p_ingest_music.add_argument("--tag", action="append", default=[])
+    p_ingest_music.add_argument("--bpm", type=float, default=None)
+    p_ingest_music.add_argument("--key", default=None)
+    p_ingest_music.add_argument("--title", default=None)
+    p_ingest_music.add_argument("--approve", action="store_true")
+    p_ingest_music.add_argument("--no-embed", action="store_true")
+    p_ingest_music.add_argument("--json", action="store_true")
+    p_ingest_music.set_defaults(handler=_cmd_ingest_music)
+
+    p_search_music = subparsers.add_parser(
+        "search-music", parents=[common], help="buscar músicas de fundo"
+    )
+    p_search_music.add_argument("query")
+    p_search_music.add_argument("--tag", action="append", default=[])
+    p_search_music.add_argument("--prefer-tag", action="append", default=[], dest="prefer_tag")
+    p_search_music.add_argument("--min-bpm", type=float, default=None)
+    p_search_music.add_argument("--max-bpm", type=float, default=None)
+    p_search_music.add_argument("--limit", type=int, default=5)
+    p_search_music.add_argument("--no-embed", action="store_true")
+    p_search_music.add_argument("--json", action="store_true")
+    p_search_music.set_defaults(handler=_cmd_search_music)
+
+    p_stats = subparsers.add_parser(
+        "stats", parents=[common], help="estatísticas da biblioteca"
+    )
+    p_stats.add_argument("--json", action="store_true")
+    p_stats.set_defaults(handler=_cmd_stats)
 
     p_serve = subparsers.add_parser("serve", parents=[common], help="API + UI local")
     p_serve.add_argument("--host", default=None)

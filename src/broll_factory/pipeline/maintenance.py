@@ -76,6 +76,7 @@ class GcReport(BaseModel):
     orphan_media_files: list[str] = Field(default_factory=list)
     orphan_thumb_files: list[str] = Field(default_factory=list)
     orphan_sfx_files: list[str] = Field(default_factory=list)
+    orphan_music_files: list[str] = Field(default_factory=list)
     tmp_files_removed: int = 0
 
 
@@ -140,6 +141,7 @@ def garbage_collect(
     thumb_dir = _settings_dir(settings, "thumb_dir", "thumbs")
     tmp_dir = _settings_dir(settings, "tmp_dir", "tmp")
     sfx_dir = _settings_dir(settings, "sfx_dir", "sfx")
+    music_dir = _settings_dir(settings, "music_dir", "music")
 
     all_assets = repo.list_assets(status=None, limit=100000)
     orphan_db_rows = [
@@ -168,6 +170,11 @@ def garbage_collect(
         for path in _files_under(sfx_dir)
         if _resolved(path) not in referenced_media
     ]
+    orphan_music = [
+        path
+        for path in _files_under(music_dir)
+        if _resolved(path) not in referenced_media
+    ]
     tmp_files = _files_under(tmp_dir)
 
     tmp_removed = 0
@@ -179,6 +186,9 @@ def garbage_collect(
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
         for path in orphan_sfx:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        for path in orphan_music:
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
         for asset_id in orphan_db_rows:
@@ -198,6 +208,7 @@ def garbage_collect(
         orphan_media_files=[str(path) for path in orphan_media],
         orphan_thumb_files=[str(path) for path in orphan_thumbs],
         orphan_sfx_files=[str(path) for path in orphan_sfx],
+        orphan_music_files=[str(path) for path in orphan_music],
         tmp_files_removed=tmp_removed,
     )
 
