@@ -1,0 +1,442 @@
+"""Orquestrador de ingestão: URL → B-roll normalizado no inbox (+indexação)."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, Field
+
+from broll_factory.config import Settings
+from broll_factory.db import (
+    AssetCreate,
+    AssetRecord,
+    AssetRepository,
+    normalize_tag,
+)
+from broll_factory.extractors.tweet import (
+    TweetData,
+    download_image_as_data_uri,
+    resolve_tweet_provider,
+)
+from broll_factory.extractors.video import (
+    download_video_section,
+    slice_video_into_brolls,
+)
+from broll_factory.extractors.web import capture_website
+from broll_factory.media.ffmpeg import (
+    compute_sha256,
+    extract_middle_frame,
+    image_to_ken_burns,
+    normalize_video,
+    probe_media,
+)
+from broll_factory.render.renderer import (
+    RenderOptions,
+    Site3DPayload,
+    TweetCardPayload,
+    render_site_3d,
+    render_tweet_card,
+)
+from broll_factory.search.embedder import Embedder, SemanticSearchEngine
+
+UrlKind = Literal["tweet", "video", "website"]
+
+
+class BatchIngestReport(BaseModel):
+    """Relatório de ingestão em lote: criados e erros por URL (nunca silenciados)."""
+
+    created: list[AssetRecord] = Field(default_factory=list)
+    errors: list[tuple[str, str, str]] = Field(default_factory=list)
+
+
+def classify_url(url: str) -> UrlKind:
+    """Classifica uma URL em tweet, video ou website."""
+    candidate = str(url).strip()
+    if not candidate:
+        raise ValueError("url vazia")
+    parsed = urlparse(candidate)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"URL inválida (esperado http/https): {url!r}")
+    host = parsed.hostname.lower()
+    for prefix in ("www.", "m.", "mobile."):
+        if host.startswith(prefix):
+            host = host[len(prefix) :]
+            break
+    path = parsed.path or ""
+    if host in ("x.com", "twitter.com") and "/status/" in path:
+        return "tweet"
+    if host in ("youtube.com", "youtu.be", "facebook.com", "fb.watch"):
+        return "video"
+    return "website"
+
+
+def _slugify(value: str, fallback: str = "asset") -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", str(value)).strip("-").lower()
+    return slug[:80] or fallback
+
+
+def _merged_tags(mandatory: Sequence[str], extra_tags: Sequence[str]) -> list[str]:
+    merged = [normalize_tag(tag) for tag in mandatory]
+    merged.extend(normalize_tag(tag) for tag in extra_tags)
+    return list(dict.fromkeys(merged))
+
+
+class IngestPipeline:
+    """Converte URLs (X, YouTube/Facebook, sites) em assets no inbox."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        repo: AssetRepository,
+        embedder: Embedder | None = None,
+    ) -> None:
+        self.settings = settings
+        self.repo = repo
+        self.embedder = embedder
+        self.settings.ensure_dirs()
+
+    # -- registro ----------------------------------------------------------
+
+    def _register_file(
+        self,
+        *,
+        temp_file: Path,
+        stem_hint: str,
+        source_url: str | None,
+        source_type: str,
+        title: str,
+        tags: Sequence[str],
+    ) -> AssetRecord:
+        source_temp = Path(temp_file)
+        if not source_temp.exists():
+            raise FileNotFoundError(f"arquivo temporário não encontrado: {source_temp}")
+        sha256 = compute_sha256(source_temp)
+        existing = self.repo.get_by_sha256(sha256)
+        if existing is not None:
+            source_temp.unlink(missing_ok=True)
+            return existing
+
+        self.settings.ensure_dirs()
+        media_dir = Path(self.settings.media_dir or (self.settings.data_dir / "media"))
+        thumb_dir = Path(self.settings.thumb_dir or (self.settings.data_dir / "thumbs"))
+        suffix = source_temp.suffix.lower() or ".mp4"
+        stem = f"{_slugify(stem_hint)}_{sha256[:12]}"
+        final_path = media_dir / f"{stem}{suffix}"
+        if final_path.exists():
+            final_path.unlink()
+        shutil.move(str(source_temp), str(final_path))
+
+        info = probe_media(final_path)
+        thumb_path = thumb_dir / f"{stem}.png"
+        extract_middle_frame(final_path, thumb_path)
+        payload = AssetCreate(
+            file_path=final_path,
+            sha256=sha256,
+            thumb_path=thumb_path,
+            source_url=source_url,
+            source_type=source_type,
+            duration_sec=float(info.duration_sec),
+            width=int(info.width),
+            height=int(info.height),
+            has_alpha=bool(info.has_alpha),
+            status="inbox",
+            title=title or "",
+        )
+        record = self.repo.create_asset(payload, tags=list(tags))
+        if self.embedder is not None:
+            SemanticSearchEngine(self.repo, self.embedder).index_asset(record.id)
+        return record
+
+    def _work_dir(self) -> Path:
+        tmp_dir = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix="ingest-", dir=str(tmp_dir)))
+
+    @staticmethod
+    def _cleanup_dir(path: Path) -> None:
+        shutil.rmtree(path, ignore_errors=True)
+
+    # -- branches ----------------------------------------------------------
+
+    def _ingest_tweet(
+        self,
+        url: str,
+        work_dir: Path,
+        extra_tags: Sequence[str],
+        alpha: bool,
+    ) -> list[AssetRecord]:
+        provider = resolve_tweet_provider(self.settings)
+        tweet: TweetData = provider.fetch(url)
+        avatar_uri = (
+            download_image_as_data_uri(tweet.avatar_url)
+            if tweet.avatar_url
+            else None
+        )
+        media_uri: str | None = None
+        if tweet.media_urls:
+            media_uri = download_image_as_data_uri(tweet.media_urls[0])
+        payload = TweetCardPayload(
+            author_name=tweet.author_name,
+            author_handle=tweet.author_handle,
+            text=tweet.text,
+            created_at=tweet.created_at,
+            verified=bool(tweet.verified),
+            avatar_data_uri=avatar_uri,
+            media_data_uri=media_uri,
+            likes=tweet.likes,
+            retweets=tweet.retweets,
+            alpha=bool(alpha),
+        )
+        suffix = "webm" if alpha else "mp4"
+        temp_output = work_dir / f"tweet.{suffix}"
+        render_tweet_card(
+            payload,
+            temp_output,
+            RenderOptions(alpha=bool(alpha), encoder=self.settings.video_encoder),
+        )
+        uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
+        tags = _merged_tags(["tipo:tweet", uso_tag], extra_tags)
+        record = self._register_file(
+            temp_file=temp_output,
+            stem_hint=f"tweet_{tweet.tweet_id}",
+            source_url=url,
+            source_type="tweet",
+            title=(tweet.text or "")[:80],
+            tags=tags,
+        )
+        return [record]
+
+    def _ingest_website(
+        self,
+        url: str,
+        work_dir: Path,
+        extra_tags: Sequence[str],
+        alpha: bool,
+        include_ken_burns: bool,
+    ) -> list[AssetRecord]:
+        capture_dir = work_dir / "capture"
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        if include_ken_burns:
+            result = capture_website(url, capture_dir, extract_images=True)
+        else:
+            result = capture_website(url, capture_dir)
+        screenshot_path = Path(result.screenshot_path)
+        title = str(getattr(result, "title", "") or "")
+        suffix = "webm" if alpha else "mp4"
+        temp_output = work_dir / f"site3d.{suffix}"
+        site_payload = Site3DPayload(
+            screenshot_path=screenshot_path,
+            title=title,
+            url_label=url,
+            alpha=bool(alpha),
+        )
+        render_site_3d(
+            site_payload,
+            temp_output,
+            RenderOptions(alpha=bool(alpha), encoder=self.settings.video_encoder),
+        )
+        uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
+        site_tags = _merged_tags(["tipo:site3d", uso_tag], extra_tags)
+        records = [
+            self._register_file(
+                temp_file=temp_output,
+                stem_hint=f"site_{_slugify(url)}",
+                source_url=url,
+                source_type="website",
+                title=title or url,
+                tags=site_tags,
+            )
+        ]
+        if include_ken_burns:
+            extracted = list(getattr(result, "extracted_images", []) or [])
+            ken_tags = _merged_tags(
+                ["tipo:kenburns", "uso:fullscreen"], extra_tags
+            )
+            for index, image_obj in enumerate(extracted, start=1):
+                image_path = Path(str(image_obj))
+                if not image_path.exists():
+                    continue
+                temp_ken = work_dir / f"kenburns_{index}.mp4"
+                image_to_ken_burns(
+                    image_path,
+                    temp_ken,
+                    encoder=self.settings.video_encoder,
+                )
+                records.append(
+                    self._register_file(
+                        temp_file=temp_ken,
+                        stem_hint=f"kenburns_{image_path.stem}",
+                        source_url=url,
+                        source_type="image",
+                        title=image_path.stem,
+                        tags=ken_tags,
+                    )
+                )
+        return records
+
+    def _ingest_video(
+        self,
+        url: str,
+        work_dir: Path,
+        extra_tags: Sequence[str],
+        alpha: bool,
+        start_sec: float | None,
+        end_sec: float | None,
+    ) -> list[AssetRecord]:
+        download_dir = work_dir / "download"
+        downloaded = download_video_section(
+            url,
+            download_dir,
+            start_sec=start_sec,
+            end_sec=end_sec,
+        )
+        normalized_temp = work_dir / "video_normalized.mp4"
+        normalize_video(
+            Path(downloaded),
+            normalized_temp,
+            encoder=self.settings.video_encoder,
+        )
+        uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
+        tags = _merged_tags(["tipo:footage", uso_tag], extra_tags)
+        record = self._register_file(
+            temp_file=normalized_temp,
+            stem_hint=f"video_{Path(downloaded).stem}",
+            source_url=url,
+            source_type="video",
+            title=Path(downloaded).stem,
+            tags=tags,
+        )
+        return [record]
+
+    # -- API pública ---------------------------------------------------------
+
+    def ingest_url(
+        self,
+        url: str,
+        extra_tags: Sequence[str] = (),
+        alpha: bool = False,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        include_ken_burns: bool = False,
+    ) -> list[AssetRecord]:
+        kind = classify_url(url)
+        # Valida tags extras antes de qualquer trabalho custoso (fail-fast).
+        _merged_tags([], list(extra_tags))
+        work_dir = self._work_dir()
+        try:
+            if kind == "tweet":
+                return self._ingest_tweet(
+                    url, work_dir, list(extra_tags), bool(alpha)
+                )
+            if kind == "website":
+                return self._ingest_website(
+                    url,
+                    work_dir,
+                    list(extra_tags),
+                    bool(alpha),
+                    bool(include_ken_burns),
+                )
+            return self._ingest_video(
+                url,
+                work_dir,
+                list(extra_tags),
+                bool(alpha),
+                start_sec,
+                end_sec,
+            )
+        finally:
+            self._cleanup_dir(work_dir)
+
+    def ingest_entity_video(
+        self,
+        url_or_path: str,
+        entity_slug: str,
+        max_clips: int = 30,
+        auto_approve: bool = False,
+        extra_tags: Sequence[str] = (),
+    ) -> list[AssetRecord]:
+        entity_tag = normalize_tag(f"ent:{entity_slug}")
+        mandatory = [entity_tag, "tipo:footage", "uso:fullscreen"]
+        tags = _merged_tags(mandatory, list(extra_tags))
+        work_dir = self._work_dir()
+        try:
+            local_candidate = Path(str(url_or_path))
+            if local_candidate.exists():
+                source_path = local_candidate
+                source_url: str | None = str(local_candidate)
+            else:
+                download_dir = work_dir / "download"
+                source_path = Path(
+                    download_video_section(
+                        str(url_or_path),
+                        download_dir,
+                        start_sec=None,
+                        end_sec=None,
+                    )
+                )
+                source_url = str(url_or_path)
+            clips_dir = work_dir / "clips"
+            clips = slice_video_into_brolls(
+                source_path,
+                clips_dir,
+                max_clips=int(max_clips),
+                encoder=self.settings.video_encoder,
+            )
+            records: list[AssetRecord] = []
+            for index, clip_obj in enumerate(list(clips), start=1):
+                clip_path = Path(str(clip_obj))
+                record = self._register_file(
+                    temp_file=clip_path,
+                    stem_hint=f"entity_{entity_slug}_{index}",
+                    source_url=source_url,
+                    source_type="video",
+                    title=f"{entity_slug} clip {index}",
+                    tags=tags,
+                )
+                if auto_approve and record.status != "approved":
+                    record = self.repo.set_status(record.id, "approved")
+                records.append(record)
+            return records
+        finally:
+            self._cleanup_dir(work_dir)
+
+    def ingest_urls_batch(
+        self,
+        urls: Sequence[str],
+        extra_tags: Sequence[str] = (),
+        alpha: bool = False,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        include_ken_burns: bool = False,
+    ) -> BatchIngestReport:
+        report = BatchIngestReport()
+        for url in list(urls):
+            try:
+                records = self.ingest_url(
+                    str(url),
+                    extra_tags=list(extra_tags),
+                    alpha=bool(alpha),
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    include_ken_burns=bool(include_ken_burns),
+                )
+                report.created.extend(records)
+            except Exception as exc:
+                report.errors.append(
+                    (str(url), type(exc).__name__, str(exc))
+                )
+        return report
+
+
+__all__ = [
+    "BatchIngestReport",
+    "IngestPipeline",
+    "UrlKind",
+    "classify_url",
+]

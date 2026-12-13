@@ -1,0 +1,337 @@
+"""Embeddings locais (SigLIP) e busca semântica anti-repetição."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, Protocol, runtime_checkable
+
+import numpy as np
+from pydantic import BaseModel, model_validator
+
+from broll_factory.config import Settings
+from broll_factory.db import AssetNotFoundError, AssetRecord, AssetRepository, AssetStatus
+
+_DEFAULT_MODEL_ID = "google/siglip-base-patch16-256-multilingual"
+EmbedDeviceChoice = Literal["auto", "cuda", "cpu"]
+
+
+@runtime_checkable
+class Embedder(Protocol):
+    """Contrato de um embedder multimodal (vetores 1D float32 normalizados)."""
+
+    model_id: str
+
+    def embed_image(self, image_path: Path) -> np.ndarray:
+        """Gera o vetor L2-normalizado de uma imagem."""
+        ...
+
+    def embed_text(self, text: str) -> np.ndarray:
+        """Gera o vetor L2-normalizado de um texto."""
+        ...
+
+
+def _normalize_vector(vector: np.ndarray) -> np.ndarray:
+    arr = np.asarray(vector, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(arr))
+    if norm > 0:
+        arr = (arr / norm).astype(np.float32)
+    return arr
+
+
+class SiglipEmbedder:
+    """Embedder SigLIP local com carregamento preguiçoso (lazy) do modelo."""
+
+    def __init__(
+        self,
+        model_id_or_settings: str | Settings = _DEFAULT_MODEL_ID,
+        device: EmbedDeviceChoice = "auto",
+        *,
+        settings: Settings | None = None,
+        model_id: str | None = None,
+        embed_device: EmbedDeviceChoice | None = None,
+    ) -> None:
+        resolved_settings = settings
+        positional_model: str | None = None
+        if isinstance(model_id_or_settings, Settings):
+            resolved_settings = model_id_or_settings
+        elif isinstance(model_id_or_settings, str):
+            positional_model = model_id_or_settings
+
+        final_model = model_id
+        if final_model is None and positional_model is not None:
+            if (
+                resolved_settings is not None
+                and positional_model == _DEFAULT_MODEL_ID
+                and model_id_or_settings is not positional_model
+            ):
+                final_model = resolved_settings.embed_model_id
+            else:
+                final_model = positional_model
+        if final_model is None and resolved_settings is not None:
+            final_model = resolved_settings.embed_model_id
+        self.model_id: str = final_model or _DEFAULT_MODEL_ID
+
+        requested: EmbedDeviceChoice = device
+        if embed_device is not None:
+            requested = embed_device
+        elif requested == "auto" and resolved_settings is not None:
+            requested = resolved_settings.embed_device
+        self._requested_device: EmbedDeviceChoice = requested
+        self._processor: Any = None
+        self._model: Any = None
+        self._torch: Any = None
+        self._device: str | None = None
+
+    @property
+    def device(self) -> str:
+        """Dispositivo resolvido (sem carregar o modelo)."""
+        if self._device is not None:
+            return self._device
+        if self._requested_device == "cpu":
+            return "cpu"
+        if self._requested_device == "cuda":
+            return "cuda"
+        try:
+            import torch
+        except ImportError:
+            return "cpu"
+        return "cuda" if bool(torch.cuda.is_available()) else "cpu"
+
+    def _ensure_loaded(self) -> tuple[Any, Any, Any, str]:
+        if (
+            self._processor is not None
+            and self._model is not None
+            and self._torch is not None
+            and self._device is not None
+        ):
+            return self._processor, self._model, self._torch, self._device
+        try:
+            import torch
+            from transformers import AutoModel, AutoProcessor
+        except ImportError as exc:
+            raise RuntimeError(
+                "transformers/torch não instalados para embeddings SigLIP; "
+                "instale o extra de IA com: pip install \"broll-factory[ai]\""
+            ) from exc
+        if self._requested_device == "cuda":
+            if not bool(torch.cuda.is_available()):
+                raise RuntimeError(
+                    "embed_device='cuda' solicitado, mas CUDA/GPU indisponível"
+                )
+            resolved_device = "cuda"
+        elif self._requested_device == "cpu":
+            resolved_device = "cpu"
+        else:
+            resolved_device = "cuda" if bool(torch.cuda.is_available()) else "cpu"
+        processor = AutoProcessor.from_pretrained(self.model_id)
+        model = AutoModel.from_pretrained(self.model_id)
+        model.to(resolved_device)
+        model.eval()
+        self._processor = processor
+        self._model = model
+        self._torch = torch
+        self._device = resolved_device
+        return processor, model, torch, resolved_device
+
+    def embed_image(self, image_path: Path) -> np.ndarray:
+        from PIL import Image
+
+        processor, model, torch, device = self._ensure_loaded()
+        with Image.open(Path(image_path)) as image:
+            rgb = image.convert("RGB")
+            inputs = processor(images=rgb, return_tensors="pt")
+            pixel_values = inputs["pixel_values"].to(device)
+            with torch.no_grad():
+                features = model.get_image_features(pixel_values=pixel_values)
+        vector: np.ndarray = np.asarray(
+            features[0].detach().cpu().numpy(), dtype=np.float32
+        )
+        return _normalize_vector(vector)
+
+    def embed_text(self, text: str) -> np.ndarray:
+        processor, model, torch, device = self._ensure_loaded()
+        inputs = processor(text=[text], return_tensors="pt", padding=True)
+        input_ids = inputs["input_ids"].to(device)
+        attention_mask = inputs.get("attention_mask")
+        with torch.no_grad():
+            if attention_mask is not None:
+                features = model.get_text_features(
+                    input_ids=input_ids, attention_mask=attention_mask.to(device)
+                )
+            else:
+                features = model.get_text_features(input_ids=input_ids)
+        vector: np.ndarray = np.asarray(
+            features[0].detach().cpu().numpy(), dtype=np.float32
+        )
+        return _normalize_vector(vector)
+
+
+class SearchHit(BaseModel):
+    """Um resultado da busca semântica com seus scores."""
+
+    asset_id: int
+    score: float = 0.0
+    cosine_similarity: float = 0.0
+    final_score: float | None = None
+    penalty: float = 0.0
+    asset: AssetRecord | None = None
+
+    @model_validator(mode="after")
+    def _sync_scores(self) -> SearchHit:
+        fields_set = self.model_fields_set
+        if self.final_score is None:
+            self.final_score = self.score
+        elif "score" not in fields_set and "final_score" in fields_set:
+            self.score = float(self.final_score)
+        if "cosine_similarity" not in fields_set and "score" in fields_set:
+            self.cosine_similarity = self.score
+        return self
+
+    @property
+    def id(self) -> int:
+        return self.asset_id
+
+
+def _normalized_iso(value: datetime | None) -> str:
+    if value is None:
+        return datetime.min.replace(tzinfo=UTC).isoformat()
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat()
+
+
+def _align_timezone(value: datetime, reference: datetime) -> datetime:
+    if (value.tzinfo is None) != (reference.tzinfo is None):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+    return value
+
+
+class SemanticSearchEngine:
+    """Busca cosseno (NumPy) com penalidade anti-repetição por ``last_used_at``."""
+
+    def __init__(self, repo: AssetRepository, embedder: Embedder) -> None:
+        self.repo = repo
+        self.embedder = embedder
+
+    def index_asset(self, asset_id: int) -> None:
+        """Gera e persiste o embedding da thumbnail do asset."""
+        record = self.repo.get_asset(int(asset_id))
+        if record is None:
+            raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
+        if record.thumb_path is None:
+            raise FileNotFoundError(
+                f"asset {asset_id} sem thumb_path para indexação"
+            )
+        thumb_path = Path(record.thumb_path)
+        if not thumb_path.exists():
+            raise FileNotFoundError(
+                f"thumbnail não encontrado para indexação: {thumb_path}"
+            )
+        vector = _normalize_vector(
+            np.asarray(self.embedder.embed_image(thumb_path), dtype=np.float32)
+        )
+        self.repo.upsert_embedding(
+            int(asset_id),
+            str(self.embedder.model_id),
+            vector.astype(np.float32).tobytes(),
+            dim=int(vector.size),
+        )
+
+    def search(
+        self,
+        query: str,
+        tags: Sequence[str] | None = None,
+        limit: int = 10,
+        status: AssetStatus = "approved",
+        recency_weight: float = 0.25,
+        cooldown_hours: float = 168.0,
+        now: datetime | None = None,
+    ) -> list[SearchHit]:
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query de busca não pode ser vazia")
+        if limit < 0:
+            raise ValueError("limit deve ser >= 0")
+        if cooldown_hours <= 0:
+            raise ValueError("cooldown_hours deve ser > 0")
+        if recency_weight < 0:
+            raise ValueError("recency_weight deve ser >= 0")
+        if limit == 0:
+            return []
+        moment = now or datetime.now(UTC)
+        tag_list = list(tags) if tags is not None else None
+        rows = self.repo.load_embeddings(status=status, tags=tag_list)
+        if not rows:
+            return []
+        query_vector = _normalize_vector(
+            np.asarray(self.embedder.embed_text(query), dtype=np.float32)
+        )
+        if query_vector.size == 0:
+            return []
+
+        scored: list[tuple[float, bool, str, int, float, float, datetime | None]] = []
+        for row in rows:
+            if row.model_id != self.embedder.model_id:
+                continue
+            asset_vector_raw = np.frombuffer(row.vector, dtype=np.float32)
+            if asset_vector_raw.size != query_vector.size:
+                continue
+            if int(row.dim) != int(asset_vector_raw.size):
+                continue
+            asset_vector = _normalize_vector(asset_vector_raw)
+            cosine_sim = float(np.dot(query_vector, asset_vector))
+            last_used = row.last_used_at
+            if last_used is None:
+                penalty = 0.0
+            else:
+                aligned_last = _align_timezone(last_used, moment)
+                aligned_now = _align_timezone(moment, aligned_last)
+                hours = max(
+                    0.0, (aligned_now - aligned_last).total_seconds() / 3600.0
+                )
+                penalty = float(
+                    recency_weight * math.exp(-hours / float(cooldown_hours))
+                )
+            final_score = cosine_sim - penalty
+            scored.append(
+                (
+                    -final_score,
+                    last_used is not None,
+                    _normalized_iso(last_used),
+                    int(row.asset_id),
+                    cosine_sim,
+                    penalty,
+                    last_used,
+                )
+            )
+        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+        hits: list[SearchHit] = []
+        for neg_final, _unused, _iso, asset_id, cosine_sim, penalty, _last in scored[
+            : int(limit)
+        ]:
+            final_score = -neg_final
+            asset = self.repo.get_asset(asset_id)
+            hits.append(
+                SearchHit(
+                    asset_id=asset_id,
+                    score=float(final_score),
+                    cosine_similarity=float(cosine_sim),
+                    final_score=float(final_score),
+                    penalty=float(penalty),
+                    asset=asset,
+                )
+            )
+        return hits
+
+
+__all__ = [
+    "Embedder",
+    "SiglipEmbedder",
+    "SearchHit",
+    "SemanticSearchEngine",
+]

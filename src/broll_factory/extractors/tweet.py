@@ -1,0 +1,491 @@
+"""Provedores pluggáveis de Tweet: syndication (grátis), API paga e JSON manual."""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import re
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlparse
+
+import httpx
+from pydantic import BaseModel, Field
+
+from broll_factory.config import Settings
+
+_SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result"
+_TWITTERAPI_URL = "https://api.twitterapi.io/twitter/tweets"
+_ALLOWED_HOSTS = frozenset(
+    {
+        "x.com",
+        "www.x.com",
+        "mobile.x.com",
+        "twitter.com",
+        "www.twitter.com",
+        "mobile.twitter.com",
+    }
+)
+_STATUS_RE = re.compile(r"/(?:[^/]+/)?status/(\d+)")
+_BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+class TweetExtractionError(RuntimeError):
+    """Falha ao buscar/interpretar um Tweet."""
+
+
+class ProviderNotConfiguredError(RuntimeError):
+    """Provedor que exige configuração (chave) não configurado."""
+
+
+class TweetData(BaseModel):
+    """Dados normalizados de um Tweet."""
+
+    tweet_id: str
+    author_name: str
+    author_handle: str
+    text: str
+    created_at: str = ""
+    verified: bool = False
+    avatar_url: str | None = None
+    media_urls: list[str] = Field(default_factory=list)
+    likes: int | None = None
+    retweets: int | None = None
+    source_url: str = ""
+
+
+class TweetProvider(Protocol):
+    """Contrato de provedores de Tweet."""
+
+    def fetch(self, url_or_id: str) -> TweetData:
+        """Busca um Tweet por URL, ID ou (manual) caminho de JSON."""
+        ...
+
+
+def extract_tweet_id(url_or_id: str) -> str:
+    """Extrai o ID numérico de um Tweet a partir de ID ou URL x/twitter.com."""
+    if isinstance(url_or_id, int):
+        return str(url_or_id)
+    candidate = str(url_or_id).strip()
+    if candidate.isdigit():
+        return candidate
+    if not candidate:
+        raise ValueError("URL/ID de tweet vazio")
+    parse_target = candidate if "://" in candidate else f"https://{candidate}"
+    parsed = urlparse(parse_target)
+    host = (parsed.netloc or "").lower().split("@")[-1].split(":")[0]
+    if host not in _ALLOWED_HOSTS:
+        raise ValueError(
+            f"URL de tweet inválida (host não permitido): {url_or_id!r}; "
+            "esperado ID numérico ou URL x.com/twitter.com/.../status/{id}"
+        )
+    match = _STATUS_RE.search(parsed.path)
+    if match is None:
+        raise ValueError(
+            f"URL de tweet sem '/status/{{id}}': {url_or_id!r}"
+        )
+    return match.group(1)
+
+
+def _syndication_token(tweet_id: str) -> str:
+    value = abs((int(tweet_id) / 1e15) * math.pi)
+    integer = int(value)
+    if integer <= 0:
+        return "1"
+    encoded = ""
+    while integer > 0:
+        integer, remainder = divmod(integer, 36)
+        encoded = _BASE36_DIGITS[remainder] + encoded
+    token = encoded.replace("0", "").replace(".", "")
+    return token or "1"
+
+
+def _as_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _as_str(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _collect_media_urls(data: dict[str, object]) -> list[str]:
+    urls: list[str] = []
+
+    def collect(container: object) -> None:
+        if not isinstance(container, dict):
+            return
+        media_obj = container.get("media")
+        if not isinstance(media_obj, list):
+            return
+        for item in media_obj:
+            if not isinstance(item, dict):
+                continue
+            for key in ("media_url_https", "media_url", "url"):
+                candidate = item.get(key)
+                if isinstance(candidate, str) and candidate and candidate not in urls:
+                    urls.append(candidate)
+                    break
+
+    entities: object = data.get("entities")
+    if isinstance(entities, dict):
+        collect(entities)
+    extended: object = data.get("extended_entities")
+    if isinstance(extended, dict):
+        collect(extended)
+    return urls
+
+
+class SyndicationTweetProvider:
+    """Provider gratuito via endpoint público de syndication do X/Twitter."""
+
+    def __init__(
+        self,
+        transport: httpx.BaseTransport | None = None,
+        *,
+        client: httpx.Client | None = None,
+        timeout: float = 15.0,
+    ) -> None:
+        self._transport = transport
+        self._client = client
+        self._timeout = float(timeout)
+
+    def fetch(self, url_or_id: str) -> TweetData:
+        tweet_id = extract_tweet_id(url_or_id)
+        token = _syndication_token(tweet_id)
+        url = f"{_SYNDICATION_URL}?id={tweet_id}&lang=en&token={token}"
+        try:
+            if self._client is not None:
+                response = self._client.get(url)
+            elif self._transport is not None:
+                with httpx.Client(
+                    timeout=self._timeout, transport=self._transport
+                ) as client:
+                    response = client.get(url)
+            else:
+                with httpx.Client(timeout=self._timeout) as client:
+                    response = client.get(url)
+        except httpx.HTTPError as exc:
+            raise TweetExtractionError(
+                f"falha de rede ao buscar tweet {tweet_id} via syndication: {exc}"
+            ) from exc
+        if response.status_code != 200:
+            raise TweetExtractionError(
+                f"syndication retornou HTTP {response.status_code} para "
+                f"o tweet {tweet_id}; tente o provider manual com JSON local"
+            )
+        try:
+            parsed: object = response.json()
+        except ValueError as exc:
+            raise TweetExtractionError(
+                f"syndication retornou JSON inválido para o tweet {tweet_id}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise TweetExtractionError(
+                f"syndication retornou formato inesperado para o tweet {tweet_id}"
+            )
+        data = parsed
+        text = data.get("text")
+        user_obj = data.get("user")
+        if not isinstance(text, str) or not text:
+            raise TweetExtractionError(
+                f"resposta da syndication sem campo 'text' para o tweet {tweet_id}; "
+                "tente o provider manual com JSON local"
+            )
+        if not isinstance(user_obj, dict):
+            raise TweetExtractionError(
+                f"resposta da syndication sem campo 'user' para o tweet {tweet_id}; "
+                "tente o provider manual com JSON local"
+            )
+        user = user_obj
+        resolved_id = _as_str(data.get("id_str")) or tweet_id
+        handle = _as_str(user.get("screen_name"))
+        avatar = user.get("profile_image_url_https") or user.get("profile_image_url")
+        return TweetData(
+            tweet_id=resolved_id,
+            author_name=_as_str(user.get("name")),
+            author_handle=handle,
+            text=text,
+            created_at=_as_str(data.get("created_at")),
+            verified=bool(user.get("verified", False)),
+            avatar_url=avatar if isinstance(avatar, str) else None,
+            media_urls=_collect_media_urls(data),
+            likes=_as_int(data.get("favorite_count")),
+            retweets=_as_int(data.get("retweet_count")),
+            source_url=(
+                f"https://x.com/{handle}/status/{resolved_id}"
+                if handle
+                else f"https://x.com/i/status/{resolved_id}"
+            ),
+        )
+
+
+def _map_twitterapi_tweet(raw: dict[str, object], fallback_id: str) -> TweetData:
+    text = raw.get("text")
+    if not isinstance(text, str) or not text:
+        raise TweetExtractionError("resposta do twitterapi.io sem campo 'text'")
+    author_obj = raw.get("author")
+    author: dict[str, object] = author_obj if isinstance(author_obj, dict) else {}
+    handle = ""
+    for source in (author, raw):
+        for key in ("userName", "screen_name", "username", "handle"):
+            candidate = source.get(key)
+            if isinstance(candidate, str) and candidate:
+                handle = candidate
+                break
+        if handle:
+            break
+    name = _as_str(author.get("name")) or _as_str(raw.get("author_name"))
+    avatar_obj: object = None
+    for key in ("profilePicture", "avatar_url", "profile_image_url_https", "profile_image_url"):
+        if author.get(key) is not None:
+            avatar_obj = author.get(key)
+            break
+    if avatar_obj is None:
+        avatar_obj = raw.get("avatar_url")
+    verified_value = None
+    for key in ("isBlueVerified", "verified", "verifiedBlue"):
+        if author.get(key) is not None:
+            verified_value = author.get(key)
+            break
+    if verified_value is None:
+        verified_value = raw.get("verified", False)
+    created = ""
+    for key in ("createdAt", "created_at", "date"):
+        candidate = raw.get(key)
+        if isinstance(candidate, str) and candidate:
+            created = candidate
+            break
+    likes = _as_int(raw.get("likeCount"))
+    if likes is None:
+        likes = _as_int(raw.get("favorite_count"))
+    retweets = _as_int(raw.get("retweetCount"))
+    if retweets is None:
+        retweets = _as_int(raw.get("retweet_count"))
+    tweet_id = (
+        _as_str(raw.get("id_str"))
+        or _as_str(raw.get("id"))
+        or _as_str(raw.get("tweet_id"))
+        or fallback_id
+    )
+    if tweet_id.isdigit() is False and raw.get("id") is not None:
+        tweet_id = str(raw.get("id"))
+    media_urls = _collect_media_urls(raw)
+    if not media_urls:
+        entities: object = raw.get("entities")
+        if isinstance(entities, dict):
+            media_urls = _collect_media_urls({"entities": entities})
+    source_url = _as_str(raw.get("url")) or _as_str(raw.get("source_url"))
+    if not source_url:
+        source_url = (
+            f"https://x.com/{handle}/status/{tweet_id}"
+            if handle
+            else f"https://x.com/i/status/{tweet_id}"
+        )
+    return TweetData(
+        tweet_id=tweet_id,
+        author_name=name,
+        author_handle=handle,
+        text=text,
+        created_at=created,
+        verified=bool(verified_value),
+        avatar_url=avatar_obj if isinstance(avatar_obj, str) else None,
+        media_urls=media_urls,
+        likes=likes,
+        retweets=retweets,
+        source_url=source_url,
+    )
+
+
+class TwitterApiIoProvider:
+    """Provider plugável twitterapi.io (exige chave; custo 0 quando ausente)."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        client: httpx.Client | None = None,
+        timeout: float = 15.0,
+    ) -> None:
+        if api_key is None or not str(api_key).strip():
+            raise ProviderNotConfiguredError(
+                "twitterapi_io requer chave: defina TWITTERAPI_IO_KEY no .env "
+                "ou use tweet_provider='syndication'"
+            )
+        self._api_key = str(api_key).strip()
+        self._transport = transport
+        self._client = client
+        self._timeout = float(timeout)
+
+    def fetch(self, url_or_id: str) -> TweetData:
+        tweet_id = extract_tweet_id(url_or_id)
+        url = f"{_TWITTERAPI_URL}?tweet_ids={tweet_id}"
+        headers = {"X-API-Key": self._api_key}
+        try:
+            if self._client is not None:
+                response = self._client.get(url, headers=headers)
+            elif self._transport is not None:
+                with httpx.Client(
+                    timeout=self._timeout, transport=self._transport
+                ) as client:
+                    response = client.get(url, headers=headers)
+            else:
+                with httpx.Client(timeout=self._timeout) as client:
+                    response = client.get(url, headers=headers)
+        except httpx.HTTPError as exc:
+            raise TweetExtractionError(
+                f"falha de rede ao buscar tweet {tweet_id} via twitterapi.io: {exc}"
+            ) from exc
+        if response.status_code != 200:
+            raise TweetExtractionError(
+                f"twitterapi.io retornou HTTP {response.status_code} "
+                f"para o tweet {tweet_id}"
+            )
+        try:
+            parsed: object = response.json()
+        except ValueError as exc:
+            raise TweetExtractionError(
+                f"twitterapi.io retornou JSON inválido para o tweet {tweet_id}"
+            ) from exc
+        candidates: list[dict[str, object]] = []
+        if isinstance(parsed, dict):
+            data_obj: object = parsed.get("data")
+            tweets_obj: object = None
+            if isinstance(data_obj, dict):
+                tweets_obj = data_obj.get("tweets")
+                if tweets_obj is None and data_obj.get("text") is not None:
+                    candidates.append(data_obj)
+            if tweets_obj is None:
+                tweets_obj = parsed.get("tweets")
+            if isinstance(tweets_obj, list):
+                for item in tweets_obj:
+                    if isinstance(item, dict):
+                        candidates.append(item)
+            elif parsed.get("text") is not None:
+                candidates.append(parsed)
+        elif isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, dict):
+                    candidates.append(item)
+        if not candidates:
+            raise TweetExtractionError(
+                f"twitterapi.io não retornou tweets para o ID {tweet_id}"
+            )
+        return _map_twitterapi_tweet(candidates[0], tweet_id)
+
+
+class ManualTweetProvider:
+    """Provider offline: lê e valida um JSON local de TweetData."""
+
+    def __init__(self, path: Path | str | None = None) -> None:
+        self._path = Path(path) if path is not None else None
+
+    def fetch(self, url_or_id: str) -> TweetData:
+        candidate = Path(str(url_or_id))
+        source_path = candidate if candidate.exists() else self._path
+        if source_path is None:
+            raise FileNotFoundError(
+                f"arquivo JSON de tweet não encontrado: {url_or_id}"
+            )
+        if not source_path.exists():
+            raise FileNotFoundError(f"arquivo JSON de tweet não encontrado: {source_path}")
+        content = source_path.read_text(encoding="utf-8")
+        try:
+            return TweetData.model_validate_json(content)
+        except Exception as exc:
+            raise TweetExtractionError(
+                f"JSON manual inválido em {source_path}: {exc}"
+            ) from exc
+
+
+def resolve_tweet_provider(settings: Settings) -> TweetProvider:
+    """Escolhe o provider conforme ``Settings.tweet_provider`` (auto = grátis)."""
+    provider_name = settings.tweet_provider
+    if provider_name == "syndication":
+        return SyndicationTweetProvider()
+    if provider_name == "twitterapi_io":
+        return TwitterApiIoProvider(settings.twitterapi_io_key or "")
+    if provider_name == "manual":
+        return ManualTweetProvider()
+    if provider_name == "auto":
+        if settings.twitterapi_io_key and settings.twitterapi_io_key.strip():
+            return TwitterApiIoProvider(settings.twitterapi_io_key)
+        return SyndicationTweetProvider()
+    raise ValueError(f"tweet_provider inválido: {provider_name!r}")
+
+
+_MAX_IMAGE_BYTES = 10_000_000
+
+
+def download_image_as_data_uri(url: str) -> str | None:
+    """Baixa uma imagem (timeout estrito) e retorna como data URI, ou None."""
+    candidate = str(url).strip()
+    if not candidate:
+        return None
+    if candidate.startswith("data:"):
+        return candidate
+    local = Path(candidate)
+    if not candidate.startswith(("http://", "https://")) and local.exists():
+        mime = "image/png"
+        suffix = local.suffix.lower()
+        if suffix in (".jpg", ".jpeg"):
+            mime = "image/jpeg"
+        elif suffix == ".webp":
+            mime = "image/webp"
+        elif suffix == ".gif":
+            mime = "image/gif"
+        encoded_local = base64.b64encode(local.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{encoded_local}"
+    try:
+        response = httpx.get(candidate, timeout=10.0, follow_redirects=True)
+    except Exception:
+        return None
+    if response.status_code != 200:
+        return None
+    content = response.content
+    if not content or len(content) > _MAX_IMAGE_BYTES:
+        return None
+    content_type = response.headers.get("content-type", "")
+    mime = content_type.split(";")[0].strip().lower()
+    if not mime.startswith("image/"):
+        return None
+    encoded = base64.b64encode(content).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def parse_manual_tweet_json(content: str) -> TweetData:
+    """Valida JSON manual (utilitário; ``ManualTweetProvider`` usa o mesmo caminho)."""
+    try:
+        return TweetData.model_validate_json(content)
+    except Exception as exc:
+        raise TweetExtractionError(f"JSON manual inválido: {exc}") from exc
+
+
+def loads_tweet_json(content: str) -> dict[str, object]:
+    parsed: object = json.loads(content)
+    if not isinstance(parsed, dict):
+        raise TweetExtractionError("JSON de tweet deve ser um objeto")
+    return parsed
+
+
+__all__ = [
+    "ManualTweetProvider",
+    "ProviderNotConfiguredError",
+    "SyndicationTweetProvider",
+    "TweetData",
+    "TweetExtractionError",
+    "TweetProvider",
+    "TwitterApiIoProvider",
+    "download_image_as_data_uri",
+    "extract_tweet_id",
+    "resolve_tweet_provider",
+]

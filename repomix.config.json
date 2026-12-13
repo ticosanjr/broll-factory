@@ -1,0 +1,42 @@
+{
+  "input": {
+    "maxFileSize": 1048576
+  },
+  "output": {
+    "filePath": "repomix-output.xml",
+    "style": "xml"
+  },
+  "include": [
+    "src/**/*",
+    "tests/**/*",
+    "pyproject.toml",
+    "README.md",
+    "PLANO.md",
+    "repomix.config.json",
+    ".env.example",
+    ".gitignore"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDotIgnore": true,
+    "customPatterns": [
+      ".venv",
+      "data",
+      "dist",
+      "*.mp4",
+      "*.webm",
+      "*.db",
+      "*.mov",
+      "__pycache__",
+      "*.pyc",
+      ".pytest_cache",
+      ".mypy_cache",
+      ".ruff_cache",
+      "repomix-output.xml",
+      ".git"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}

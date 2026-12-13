@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Site 3D</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 800px at 30% 15%, #24344d 0%, #0b1220 60%, #05080f 100%);
+    display: grid; place-items: center;
+  }
+  body.alpha { background: transparent; }
+  #scene {
+    width: 100%; height: 100%;
+    display: grid; place-items: center;
+    perspective: 1200px;
+  }
+  #window {
+    width: min(1520px, 88vw);
+    height: min(920px, 86vh);
+    border-radius: 20px;
+    overflow: hidden;
+    background: #0d1117;
+    box-shadow: 0 40px 100px rgba(0,0,0,0.6), 0 6px 22px rgba(0,0,0,0.4);
+    transform: rotateY(var(--tilt-y, -12deg)) rotateX(var(--tilt-x, 6deg));
+    transform-style: preserve-3d;
+    position: relative;
+    display: flex; flex-direction: column;
+  }
+  .chrome {
+    height: 52px; flex: none;
+    display: flex; align-items: center; gap: 16px;
+    padding: 0 20px;
+    background: #161b22;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+  }
+  .dots { display: flex; gap: 9px; }
+  .dot { width: 14px; height: 14px; border-radius: 50%; }
+  .dot.r { background: #ff5f57; } .dot.y { background: #febc2e; } .dot.g { background: #28c840; }
+  #url-label {
+    flex: 1; text-align: center;
+    font-size: 19px; color: #c9d1d9;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #page-title { width: 120px; font-size: 16px; color: #8b98a5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #viewport { position: relative; flex: 1; overflow: hidden; background: #fff; }
+  #shot { position: absolute; left: 0; top: 0; width: 100%; display: block; will-change: transform; }
+  #shine {
+    position: absolute; inset: -20% -40%;
+    pointer-events: none;
+    background: linear-gradient(105deg, transparent 42%, rgba(255,255,255,0.16) 50%, transparent 58%);
+    transform: translateX(-60%);
+    will-change: transform;
+  }
+</style>
+</head>
+<body>
+<div id="scene">
+  <div id="window">
+    <div class="chrome">
+      <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <div id="url-label"></div>
+      <div id="page-title"></div>
+    </div>
+    <div id="viewport">
+      <img id="shot" alt="">
+      <div id="shine"></div>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  var state = null;
+  var shotEl = null;
+  var viewportEl = null;
+  var shineEl = null;
+  var windowEl = null;
+
+  function clamp01(value) {
+    if (!isFinite(value)) { return 0; }
+    return Math.min(1, Math.max(0, value));
+  }
+
+  function finiteNumber(value, fallback) {
+    var parsed = parseFloat(value);
+    return isFinite(parsed) ? parsed : fallback;
+  }
+
+  function easeInOut(x) {
+    x = clamp01(x);
+    return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
+  }
+
+  function waitForImage(img) {
+    if (img.complete && img.naturalWidth > 0) { return Promise.resolve(); }
+    return new Promise(function (resolve) {
+      img.addEventListener("load", resolve, { once: true });
+      img.addEventListener("error", resolve, { once: true });
+    });
+  }
+
+  window.__initTemplate = async function (payload) {
+    state = payload || {};
+    document.body.className = state.alpha === true ? "alpha" : "";
+    windowEl = document.getElementById("window");
+    viewportEl = document.getElementById("viewport");
+    shotEl = document.getElementById("shot");
+    shineEl = document.getElementById("shine");
+
+    var tiltX = finiteNumber(state.tilt_x_deg, 6.0);
+    var tiltY = finiteNumber(state.tilt_y_deg, -12.0);
+    windowEl.style.setProperty("--tilt-x", tiltX + "deg");
+    windowEl.style.setProperty("--tilt-y", tiltY + "deg");
+
+    var label = typeof state.url_label === "string" && state.url_label
+      ? state.url_label
+      : (typeof state.title === "string" ? state.title : "");
+    document.getElementById("url-label").textContent = label;
+    document.getElementById("page-title").textContent =
+      typeof state.title === "string" ? state.title : "";
+
+    var uri = typeof state.screenshot_data_uri === "string" ? state.screenshot_data_uri : "";
+    shotEl.src = uri;
+    if (document.fonts && document.fonts.ready) { await document.fonts.ready; }
+    await waitForImage(shotEl);
+    window.__renderFrame(0, 2);
+    return true;
+  };
+
+  window.__renderFrame = function (frameIndex, totalFrames) {
+    if (!state || !shotEl || !viewportEl) { return true; }
+    var t = clamp01(Number(frameIndex) / Math.max(1, Number(totalFrames) - 1));
+    var startPct = clamp01(finiteNumber(state.scroll_start_pct, 0.0));
+    var endPct = clamp01(finiteNumber(state.scroll_end_pct, 0.65));
+    var eased = easeInOut(t);
+    var pct = startPct + (endPct - startPct) * eased;
+    var imageHeight = shotEl.offsetHeight || 0;
+    var viewportHeight = viewportEl.clientHeight || 0;
+    var scrollable = Math.max(0, imageHeight - viewportHeight);
+    var offset = scrollable * pct;
+    shotEl.style.transform = "translateY(" + (-offset).toFixed(2) + "px)";
+    if (shineEl) {
+      var shineX = -60 + 120 * eased;
+      shineEl.style.transform = "translateX(" + shineX.toFixed(2) + "%)";
+    }
+    return true;
+  };
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>broll-factory — Aprovação rápida</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0b1220; color: #e7e9ea; }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 20px; background: #111a2b; border-bottom: 1px solid #26334d; }
+  header h1 { font-size: 20px; margin: 0; }
+  header .hint { color: #8b98a5; font-size: 14px; }
+  kbd { background: #26334d; border-radius: 6px; padding: 1px 7px; font-family: inherit; }
+  #layout { display: grid; grid-template-columns: 1fr 340px; gap: 0; min-height: calc(100vh - 57px); }
+  main { padding: 20px; }
+  aside { padding: 20px; background: #0d1626; border-left: 1px solid #26334d; }
+  aside h2 { font-size: 16px; margin: 18px 0 10px; }
+  aside h2:first-child { margin-top: 0; }
+  #queue-label { color: #8b98a5; font-size: 14px; margin-bottom: 12px; }
+  .card { width: min(880px, 100%); margin: 0 auto 18px; background: #15202b; border: 2px solid #26334d; border-radius: 18px; overflow: hidden; }
+  .card.active { border-color: #1d9bf0; box-shadow: 0 0 0 3px rgba(29,155,240,0.25); }
+  .card video { width: 100%; display: block; background: #000; aspect-ratio: 16 / 9; }
+  .meta { padding: 14px 18px; }
+  .title { font-weight: 600; margin-bottom: 8px; overflow-wrap: anywhere; }
+  .chips span { display: inline-block; background: #1d2c44; border-radius: 999px; padding: 2px 10px; margin: 0 6px 6px 0; font-size: 13px; color: #b9d7f5; }
+  .actions { display: flex; gap: 10px; padding: 0 18px 16px; flex-wrap: wrap; }
+  button { background: #1d9bf0; color: #fff; border: 0; border-radius: 10px; padding: 9px 16px; font-size: 15px; cursor: pointer; }
+  button.secondary { background: #26334d; }
+  button.danger { background: #c2273f; }
+  input[type="text"], textarea { width: 100%; background: #111a2b; color: #e7e9ea; border: 1px solid #26334d; border-radius: 10px; padding: 10px 12px; font-size: 15px; }
+  textarea { min-height: 110px; resize: vertical; }
+  label.check { display: flex; gap: 8px; align-items: center; margin: 10px 0; font-size: 14px; }
+  .prefixes { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+  .prefixes button { padding: 5px 10px; font-size: 13px; }
+  #tag-editor { margin-top: 12px; }
+  #results, #ingest-report { font-size: 14px; color: #b9c6d8; overflow-wrap: anywhere; }
+  .result { padding: 10px 0; border-bottom: 1px solid #26334d; }
+  .result img { width: 96px; border-radius: 8px; display: block; margin-bottom: 6px; }
+  .empty { color: #8b98a5; padding: 30px 0; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1>broll-factory</h1>
+  <span class="hint">
+    <kbd>A</kbd> aprovar · <kbd>D</kbd> rejeitar · <kbd>Shift+D</kbd> rejeitar e apagar · <kbd>T</kbd> editar tags
+  </span>
+</header>
+<div id="layout">
+  <main>
+    <div id="queue-label">Fila do inbox</div>
+    <div id="queue"></div>
+  </main>
+  <aside>
+    <h2>Editar tags do item ativo</h2>
+    <div id="tag-editor">
+      <div class="prefixes">
+        <button type="button" class="secondary prefix-btn" data-prefix="ent:">ent:</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="tipo:">tipo:</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="tema:">tema:</button>
+        <button type="button" class="secondary prefix-btn" data-prefix="uso:">uso:</button>
+      </div>
+      <input type="text" id="tags-input" placeholder="ent:exemplo, tipo:footage">
+      <div style="height:10px"></div>
+      <button type="button" id="tags-save">Salvar tags</button>
+    </div>
+
+    <h2>Busca semântica</h2>
+    <input type="text" id="search-input" placeholder="Descreva o B-roll...">
+    <div style="height:10px"></div>
+    <button type="button" id="search-btn">Buscar</button>
+    <div id="results"></div>
+
+    <h2>Ingerir URLs</h2>
+    <textarea id="ingest-urls" placeholder="Cole uma URL por linha: x.com/..., youtube.com/..., sites"></textarea>
+    <div style="height:10px"></div>
+    <input type="text" id="ingest-tags" placeholder="tags extras: ent:exemplo, tema:tech">
+    <label class="check"><input type="checkbox" id="ingest-alpha"> Fundo transparente (alpha)</label>
+    <button type="button" id="ingest-btn">Ingerir</button>
+    <div id="ingest-report"></div>
+  </aside>
+</div>
+<script>
+(function () {
+  "use strict";
+  var queueEl = document.getElementById("queue");
+  var tagsInput = document.getElementById("tags-input");
+  var state = { assets: [], activeIndex: 0 };
+
+  function activeAsset() {
+    return state.assets[state.activeIndex] || null;
+  }
+
+  function setActive(index) {
+    state.activeIndex = Math.max(0, Math.min(index, Math.max(0, state.assets.length - 1)));
+    render();
+    var asset = activeAsset();
+    if (asset) {
+      tagsInput.value = (asset.tags || []).join(", ");
+      var node = queueEl.querySelector('[data-asset-id="' + asset.id + '"]');
+      if (node) { node.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+    }
+  }
+
+  function parseTags(text) {
+    return String(text || "")
+      .split(/[\s,]+/)
+      .map(function (part) { return part.trim(); })
+      .filter(function (part) { return part.length > 0; });
+  }
+
+  async function act(assetId, action, query) {
+    var url = "/api/assets/" + assetId + "/" + action + (query || "");
+    var response = await fetch(url, { method: "POST" });
+    if (!response.ok) { throw new Error("HTTP " + response.status); }
+    return response.json();
+  }
+
+  async function approve(asset) {
+    await act(asset.id, "approve");
+    removeActive();
+  }
+
+  async function reject(asset, deleteFile) {
+    await act(asset.id, "reject", deleteFile ? "?delete_file=true" : "");
+    removeActive();
+  }
+
+  function removeActive() {
+    state.assets.splice(state.activeIndex, 1);
+    if (state.activeIndex >= state.assets.length) {
+      state.activeIndex = Math.max(0, state.assets.length - 1);
+    }
+    render();
+    var asset = activeAsset();
+    if (asset) { tagsInput.value = (asset.tags || []).join(", "); }
+  }
+
+  function cardFor(asset, index) {
+    var card = document.createElement("article");
+    card.className = "card" + (index === state.activeIndex ? " active" : "");
+    card.dataset.assetId = String(asset.id);
+
+    var video = document.createElement("video");
+    video.src = "/media/" + asset.id;
+    if (asset.thumb_path) { video.poster = "/thumbs/" + asset.id; }
+    video.muted = true;
+    video.loop = true;
+    video.playsInline = true;
+    video.setAttribute("muted", "");
+    video.setAttribute("playsinline", "");
+    card.addEventListener("mouseenter", function () {
+      setActive(index);
+      var p = video.play();
+      if (p && p.catch) { p.catch(function () {}); }
+    });
+    card.addEventListener("mouseleave", function () { video.pause(); });
+    card.addEventListener("focusin", function () {
+      setActive(index);
+      var p = video.play();
+      if (p && p.catch) { p.catch(function () {}); }
+    });
+    card.addEventListener("click", function () { setActive(index); });
+    card.appendChild(video);
+
+    var meta = document.createElement("div");
+    meta.className = "meta";
+    var title = document.createElement("div");
+    title.className = "title";
+    title.textContent = [asset.id, asset.title || asset.source_type || "", asset.duration_sec ? (Number(asset.duration_sec).toFixed(1) + "s") : ""]
+      .filter(Boolean).join(" · ");
+    meta.appendChild(title);
+    var chips = document.createElement("div");
+    chips.className = "chips";
+    (asset.tags || []).forEach(function (tag) {
+      var chip = document.createElement("span");
+      chip.textContent = tag;
+      chips.appendChild(chip);
+    });
+    meta.appendChild(chips);
+    card.appendChild(meta);
+
+    var actions = document.createElement("div");
+    actions.className = "actions";
+    var approveBtn = document.createElement("button");
+    approveBtn.type = "button";
+    approveBtn.textContent = "Aprovar (A)";
+    approveBtn.addEventListener("click", function () { approve(asset).catch(reportError); });
+    var rejectBtn = document.createElement("button");
+    rejectBtn.type = "button";
+    rejectBtn.className = "danger";
+    rejectBtn.textContent = "Rejeitar (D)";
+    rejectBtn.addEventListener("click", function () { reject(asset, false).catch(reportError); });
+    var deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "secondary";
+    deleteBtn.textContent = "Rejeitar e apagar";
+    deleteBtn.addEventListener("click", function () { reject(asset, true).catch(reportError); });
+    actions.appendChild(approveBtn);
+    actions.appendChild(rejectBtn);
+    actions.appendChild(deleteBtn);
+    card.appendChild(actions);
+    return card;
+  }
+
+  function render() {
+    queueEl.replaceChildren();
+    if (!state.assets.length) {
+      var empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "Inbox vazio. Ingira URLs no painel ao lado.";
+      queueEl.appendChild(empty);
+      return;
+    }
+    state.assets.forEach(function (asset, index) {
+      queueEl.appendChild(cardFor(asset, index));
+    });
+  }
+
+  function reportError(error) {
+    var box = document.getElementById("ingest-report");
+    box.textContent = "Erro: " + error.message;
+  }
+
+  async function loadQueue() {
+    var response = await fetch("/api/assets?status=inbox&limit=100");
+    if (!response.ok) { throw new Error("HTTP " + response.status); }
+    state.assets = await response.json();
+    state.activeIndex = 0;
+    render();
+    var asset = activeAsset();
+    if (asset) { tagsInput.value = (asset.tags || []).join(", "); }
+  }
+
+  document.querySelectorAll(".prefix-btn").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var prefix = button.getAttribute("data-prefix") || "";
+      var current = tagsInput.value.trim();
+      tagsInput.value = current ? (current.replace(/[, ]+$/, "") + ", " + prefix) : prefix;
+      tagsInput.focus();
+    });
+  });
+
+  document.getElementById("tags-save").addEventListener("click", async function () {
+    var asset = activeAsset();
+    if (!asset) { return; }
+    try {
+      var response = await fetch("/api/assets/" + asset.id + "/tags", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tags: parseTags(tagsInput.value) })
+      });
+      if (!response.ok) { throw new Error(await response.text()); }
+      var updated = await response.json();
+      asset.tags = updated.tags;
+      render();
+    } catch (error) {
+      reportError(error);
+    }
+  });
+
+  document.getElementById("search-btn").addEventListener("click", async function () {
+    var resultsEl = document.getElementById("results");
+    resultsEl.replaceChildren();
+    var query = document.getElementById("search-input").value;
+    var response = await fetch("/api/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: query, limit: 10 })
+    });
+    if (!response.ok) {
+      resultsEl.textContent = "HTTP " + response.status;
+      return;
+    }
+    var hits = await response.json();
+    if (!hits.length) {
+      resultsEl.textContent = "Nenhum resultado.";
+      return;
+    }
+    hits.forEach(function (hit) {
+      var box = document.createElement("div");
+      box.className = "result";
+      var assetId = hit.asset_id || hit.id;
+      var img = document.createElement("img");
+      img.src = "/thumbs/" + assetId;
+      img.alt = "";
+      box.appendChild(img);
+      var label = document.createElement("div");
+      var score = typeof hit.score === "number" ? hit.score : (typeof hit.final_score === "number" ? hit.final_score : 0);
+      label.textContent = "#" + assetId + " · score " + score.toFixed(3);
+      box.appendChild(label);
+      resultsEl.appendChild(box);
+    });
+  });
+
+  document.getElementById("ingest-btn").addEventListener("click", async function () {
+    var reportEl = document.getElementById("ingest-report");
+    var urls = document.getElementById("ingest-urls").value.split(/\s+/).filter(Boolean);
+    var response = await fetch("/api/ingest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        urls: urls,
+        extra_tags: parseTags(document.getElementById("ingest-tags").value),
+        alpha: document.getElementById("ingest-alpha").checked
+      })
+    });
+    if (!response.ok) {
+      reportEl.textContent = "HTTP " + response.status;
+      return;
+    }
+    var report = await response.json();
+    var created = (report.created || []).length;
+    var errors = report.errors || [];
+    reportEl.textContent = "Criados: " + created + " · Erros: " + errors.length +
+      (errors.length ? " (" + errors.map(function (e) { return e[1] + ": " + e[2]; }).join("; ") + ")" : "");
+    await loadQueue();
+  });
+
+  document.addEventListener("keydown", async function (event) {
+    var target = event.target;
+    var tagName = target && target.tagName ? target.tagName : "";
+    if (tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" || (target && target.isContentEditable)) {
+      return;
+    }
+    var asset = activeAsset();
+    if (!asset) { return; }
+    if (event.key === "a" || event.key === "A") {
+      event.preventDefault();
+      approve(asset).catch(reportError);
+    } else if (event.key === "d" || event.key === "D") {
+      event.preventDefault();
+      reject(asset, event.shiftKey).catch(reportError);
+    } else if (event.key === "t" || event.key === "T") {
+      event.preventDefault();
+      tagsInput.focus();
+      tagsInput.select();
+    }
+  });
+
+  loadQueue().catch(reportError);
+})();
+</script>
+</body>
+</html>

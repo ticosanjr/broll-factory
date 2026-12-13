@@ -1,0 +1,70 @@
+"""Configuração tipada e fail-closed da aplicação."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+VideoEncoder = Literal["auto", "h264_nvenc", "libx264"]
+TweetProviderName = Literal["auto", "syndication", "twitterapi_io", "manual"]
+EmbedDevice = Literal["auto", "cuda", "cpu"]
+
+
+class Settings(BaseSettings):
+    """Configurações locais; derivados de ``data_dir`` quando não informados."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    data_dir: Path = Path("data")
+    db_path: Path | None = None
+    media_dir: Path | None = None
+    thumb_dir: Path | None = None
+    tmp_dir: Path | None = None
+    video_encoder: VideoEncoder = "auto"
+    tweet_provider: TweetProviderName = "auto"
+    twitterapi_io_key: str | None = None
+    embed_model_id: str = "google/siglip-base-patch16-256-multilingual"
+    embed_device: EmbedDevice = "auto"
+    api_host: str = "127.0.0.1"
+    api_port: int = Field(default=8765, ge=1, le=65535)
+
+    @model_validator(mode="after")
+    def _fill_derived_paths(self) -> Settings:
+        if self.db_path is None:
+            self.db_path = self.data_dir / "broll.db"
+        if self.media_dir is None:
+            self.media_dir = self.data_dir / "media"
+        if self.thumb_dir is None:
+            self.thumb_dir = self.data_dir / "thumbs"
+        if self.tmp_dir is None:
+            self.tmp_dir = self.data_dir / "tmp"
+        if self.twitterapi_io_key is not None and not self.twitterapi_io_key.strip():
+            self.twitterapi_io_key = None
+        if self.tweet_provider == "twitterapi_io" and not self.twitterapi_io_key:
+            raise ValueError(
+                "twitterapi_io_key é obrigatório quando "
+                "tweet_provider='twitterapi_io'"
+            )
+        return self
+
+    def ensure_dirs(self) -> None:
+        """Cria os diretórios de dados (idempotente)."""
+        for path in self.all_dirs():
+            path.mkdir(parents=True, exist_ok=True)
+        if self.db_path is not None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def all_dirs(self) -> list[Path]:
+        dirs = [self.data_dir]
+        for derived in (self.media_dir, self.thumb_dir, self.tmp_dir):
+            if derived is not None:
+                dirs.append(derived)
+        return dirs
