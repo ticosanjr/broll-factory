@@ -5,7 +5,8 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 (RTX 3060 com fallback CPU; também roda em Linux/macOS):
 
 - SQLite (WAL) com taxonomia obrigatória de tags `ent:`, `tipo:`, `tema:`, `uso:`, `sfx:`, `music:`, `mood:`
-- Busca semântica local com SigLIP + penalidade anti-repetição e busca híbrida (`min_score`/`prefer_tags`)
+- Busca semântica local com SigLIP + penalidade anti-repetição e busca híbrida (`min_score`/`prefer_tags`), com filtros `exclude_ids`/`orientation`/duração e `search_batch` com exclusão mútua entre slots (contrato para buscadores multi-fonte como o `vf-studio`)
+- Contrato HTTP/MCP endurecido: escritas atômicas + leitura `utf-8-sig`, retry/circuit-breaker HTTP com limite de 40 MB, metadados de licença/crédito, `blur_bg` sem barras pretas, envelope SFX com `peak_offset_sec`/ganho linear e `@tool_guard` estruturado no MCP (`ok`/`error_code`/`fix_hint`)
 - Motor determinístico HTML → vídeo (Playwright): Tweet, Site 3D, Headline e Quote, com alpha, presets de câmera e preview PNG
 - Extratores custo zero: Tweets (syndication/manual/`twitterapi.io` plugável, com vídeo nativo), sites/imagens via Playwright, download e fatiamento `yt-dlp` + PySceneDetect com filtros de qualidade visual e deduplicação por `dHash` persistido no SQLite
 - Biblioteca de SFX local: normalização EBU R128, waveform PNG, sintetizador procedural (8 presets), busca semântica/lexical e pareamento automático no plano de roteiro
@@ -17,7 +18,7 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.5.0-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.6.0-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -55,7 +56,8 @@ broll-factory render-tweet --json tweet.json --out tweet.mp4
 broll-factory render-headline --json headline.json --out headline.mp4
 broll-factory render-quote --json quote.json --out quote.mp4
 broll-factory render-site --screenshot site.png --out site3d.mp4
-broll-factory search "pessoa falando" --prefer-tag ent:exemplo --min-score 0.22
+broll-factory search "pessoa falando" --prefer-tag ent:exemplo --min-score 0.22 --orientation landscape --exclude-id 42
+broll-factory ingest "https://x.com/user/status/123" --fit-mode blur_bg
 broll-factory match-script --srt roteiro.srt --out plan.json
 broll-factory seed-sfx
 broll-factory ingest-sfx ./efeitos
@@ -82,11 +84,15 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
   `X-Total-Count`), `/api/assets/batch-status`, `/api/assets/batch-tags`,
   `/api/jobs/ingest`, `/api/jobs/slice-entity`, `/api/sfx/*`, `/api/music/*`,
   `/api/upload/*`, `/api/discover`, `/api/stats`, `/api/match-script`,
-  `/api/export/fcpxml`, `/api/doctor`.
-- Servidor MCP (stdio) com as tools `search_broll`, `mark_broll_used`,
+  `/api/export/fcpxml`, `/api/doctor`, `/api/search/batch` (busca em lote sem
+  repetição entre slots, com `exclude_ids`/`orientation`/duração).
+- Servidor MCP (stdio) com as tools `search_broll`, `search_broll_batch`,
+  `health_check`, `mark_broll_used`,
   `ingest_urls`, `list_entities`, `search_sfx`, `mark_sfx_used`,
   `ingest_sfx`, `search_music`, `mark_music_used`, `ingest_music`,
-  `get_library_stats`, `match_script_brolls` e `export_timeline_fcpxml`. Gere a
+  `get_library_stats`, `match_script_brolls` e `export_timeline_fcpxml`
+  (registradas com `@tool_guard`: erros viram envelope
+  `ok`/`error_code`/`message`/`fix_hint` sem derrubar o servidor). Gere a
   configuração com `broll-factory mcp-config` (aponta para
   `broll-factory.bat mcp`) ou `broll-factory.bat mcp-config`.
 
@@ -97,5 +103,6 @@ ruff check . && mypy src tests && pytest -q
 npx -y repomix --style markdown -o repomix-output.md
 ```
 
-Release atual: `v0.5.0`. Veja `PLANO_V5.md` para o plano de música/galeria/
-segurança LAN e o histórico em `PLANO.md`/`PLANO_V2.md`/`PLANO_V3.md`/`PLANO_V4.md`.
+Release atual: `v0.6.0`. Veja `PLANO_V6.md` para o plano de produção
+(blur_bg/EXIF/envelope SFX/busca em lote/MCP guard) e o histórico em
+`PLANO.md`/`PLANO_V2.md`/`PLANO_V3.md`/`PLANO_V4.md`/`PLANO_V5.md`.

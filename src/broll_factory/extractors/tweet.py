@@ -14,6 +14,8 @@ import httpx
 from pydantic import BaseModel, Field
 
 from broll_factory.config import Settings
+from broll_factory.http_utils import build_http_client, request_with_retry
+from broll_factory.io_utils import read_text_utf8
 
 _SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result"
 _TWITTERAPI_URL = "https://api.twitterapi.io/twitter/tweets"
@@ -265,15 +267,12 @@ class SyndicationTweetProvider:
         url = f"{_SYNDICATION_URL}?id={tweet_id}&lang=en&token={token}"
         try:
             if self._client is not None:
-                response = self._client.get(url)
-            elif self._transport is not None:
-                with httpx.Client(
+                response = request_with_retry(self._client, url)
+            else:
+                with build_http_client(
                     timeout=self._timeout, transport=self._transport
                 ) as client:
-                    response = client.get(url)
-            else:
-                with httpx.Client(timeout=self._timeout) as client:
-                    response = client.get(url)
+                    response = request_with_retry(client, url)
         except httpx.HTTPError as exc:
             raise TweetExtractionError(
                 f"falha de rede ao buscar tweet {tweet_id} via syndication: {exc}"
@@ -439,15 +438,12 @@ class TwitterApiIoProvider:
         headers = {"X-API-Key": self._api_key}
         try:
             if self._client is not None:
-                response = self._client.get(url, headers=headers)
-            elif self._transport is not None:
-                with httpx.Client(
+                response = request_with_retry(self._client, url, headers=headers)
+            else:
+                with build_http_client(
                     timeout=self._timeout, transport=self._transport
                 ) as client:
-                    response = client.get(url, headers=headers)
-            else:
-                with httpx.Client(timeout=self._timeout) as client:
-                    response = client.get(url, headers=headers)
+                    response = request_with_retry(client, url, headers=headers)
         except httpx.HTTPError as exc:
             raise TweetExtractionError(
                 f"falha de rede ao buscar tweet {tweet_id} via twitterapi.io: {exc}"
@@ -505,7 +501,7 @@ class ManualTweetProvider:
             )
         if not source_path.exists():
             raise FileNotFoundError(f"arquivo JSON de tweet não encontrado: {source_path}")
-        content = source_path.read_text(encoding="utf-8")
+        content = read_text_utf8(source_path)
         try:
             return TweetData.model_validate_json(content)
         except Exception as exc:
@@ -530,11 +526,13 @@ def resolve_tweet_provider(settings: Settings) -> TweetProvider:
     raise ValueError(f"tweet_provider inválido: {provider_name!r}")
 
 
-_MAX_IMAGE_BYTES = 10_000_000
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
-def download_image_as_data_uri(url: str) -> str | None:
-    """Baixa uma imagem (timeout estrito) e retorna como data URI, ou None."""
+def download_image_as_data_uri(
+    url: str, max_bytes: int = 10 * 1024 * 1024
+) -> str | None:
+    """Baixa uma imagem em stream com limite de bytes e retorna data URI, ou None."""
     candidate = str(url).strip()
     if not candidate:
         return None
@@ -553,19 +551,28 @@ def download_image_as_data_uri(url: str) -> str | None:
         encoded_local = base64.b64encode(local.read_bytes()).decode("ascii")
         return f"data:{mime};base64,{encoded_local}"
     try:
-        response = httpx.get(candidate, timeout=10.0, follow_redirects=True)
+        with (
+            build_http_client(timeout=10.0) as client,
+            client.stream("GET", candidate) as response,
+        ):
+            if response.status_code != 200:
+                return None
+            content_type = response.headers.get("content-type", "")
+            mime = content_type.split(";")[0].strip().lower()
+            if not mime.startswith("image/"):
+                return None
+            data = bytearray()
+            for chunk in response.iter_bytes():
+                if not chunk:
+                    continue
+                data.extend(chunk)
+                if len(data) > int(max_bytes):
+                    return None
     except Exception:
         return None
-    if response.status_code != 200:
+    if not data:
         return None
-    content = response.content
-    if not content or len(content) > _MAX_IMAGE_BYTES:
-        return None
-    content_type = response.headers.get("content-type", "")
-    mime = content_type.split(";")[0].strip().lower()
-    if not mime.startswith("image/"):
-        return None
-    encoded = base64.b64encode(content).decode("ascii")
+    encoded = base64.b64encode(bytes(data)).decode("ascii")
     return f"data:{mime};base64,{encoded}"
 
 

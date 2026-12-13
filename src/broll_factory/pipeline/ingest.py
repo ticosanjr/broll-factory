@@ -32,7 +32,11 @@ from broll_factory.extractors.video import (
     slice_video_into_brolls,
 )
 from broll_factory.extractors.web import capture_website
+from broll_factory.http_utils import clean_source_url
+from broll_factory.io_utils import move_atomic
 from broll_factory.media.ffmpeg import (
+    FitMode,
+    KenBurnsMotion,
     compute_sha256,
     extract_middle_frame,
     image_to_ken_burns,
@@ -50,6 +54,14 @@ from broll_factory.render.renderer import (
 from broll_factory.search.embedder import Embedder, SemanticSearchEngine
 
 UrlKind = Literal["tweet", "video", "website"]
+
+_KEN_BURNS_ROTATION: tuple[KenBurnsMotion, ...] = (
+    "zoom_in",
+    "pan_left",
+    "zoom_out",
+    "pan_right",
+    "diagonal_kb",
+)
 
 
 class BatchIngestReport(BaseModel):
@@ -166,6 +178,8 @@ class IngestPipeline:
         tags: Sequence[str],
         max_duplicate_sim: float | None = None,
         max_dhash_distance: int | None = None,
+        creator: str = "",
+        license: str = "local_curated",
     ) -> AssetRecord:
         source_temp = Path(temp_file)
         if not source_temp.exists():
@@ -182,9 +196,7 @@ class IngestPipeline:
         suffix = source_temp.suffix.lower() or ".mp4"
         stem = f"{_slugify(stem_hint)}_{sha256[:12]}"
         final_path = media_dir / f"{stem}{suffix}"
-        if final_path.exists():
-            final_path.unlink()
-        shutil.move(str(source_temp), str(final_path))
+        move_atomic(source_temp, final_path)
 
         info = probe_media(final_path)
         thumb_path = thumb_dir / f"{stem}.png"
@@ -222,7 +234,9 @@ class IngestPipeline:
             file_path=final_path,
             sha256=sha256,
             thumb_path=thumb_path,
-            source_url=source_url,
+            source_url=clean_source_url(source_url) or None,
+            creator=creator,
+            license=license,
             source_type=source_type,
             duration_sec=float(info.duration_sec),
             width=int(info.width),
@@ -257,6 +271,7 @@ class IngestPipeline:
         prefer_tweet_video: bool = True,
         max_duplicate_sim: float | None = 0.95,
         max_dhash_distance: int | None = 6,
+        fit_mode: FitMode = "auto",
     ) -> list[AssetRecord]:
         provider = resolve_tweet_provider(self.settings)
         tweet: TweetData = provider.fetch(url)
@@ -275,6 +290,7 @@ class IngestPipeline:
                 Path(downloaded),
                 normalized_temp,
                 encoder=self.settings.video_encoder,
+                fit_mode=fit_mode,
             )
             video_tags = _merged_tags(
                 ["tipo:tweet-video", "uso:fullscreen"], extra_tags
@@ -289,6 +305,8 @@ class IngestPipeline:
                     tags=video_tags,
                     max_duplicate_sim=max_duplicate_sim,
                     max_dhash_distance=max_dhash_distance,
+                    creator=f"@{tweet.author_handle}" if tweet.author_handle else "",
+                    license="social_embed",
                 )
             )
             if not alpha:
@@ -331,6 +349,8 @@ class IngestPipeline:
             tags=tags,
             max_duplicate_sim=max_duplicate_sim,
             max_dhash_distance=max_dhash_distance,
+            creator=f"@{tweet.author_handle}" if tweet.author_handle else "",
+            license="social_embed",
         )
         records.append(record)
         return records
@@ -390,10 +410,12 @@ class IngestPipeline:
                 if not image_path.exists():
                     continue
                 temp_ken = work_dir / f"kenburns_{index}.mp4"
+                motion = _KEN_BURNS_ROTATION[(index - 1) % len(_KEN_BURNS_ROTATION)]
                 image_to_ken_burns(
                     image_path,
                     temp_ken,
                     encoder=self.settings.video_encoder,
+                    motion=motion,
                 )
                 records.append(
                     self._register_file(
@@ -419,6 +441,7 @@ class IngestPipeline:
         end_sec: float | None,
         max_duplicate_sim: float | None = 0.95,
         max_dhash_distance: int | None = 6,
+        fit_mode: FitMode = "auto",
     ) -> list[AssetRecord]:
         download_dir = work_dir / "download"
         downloaded = download_video_section(
@@ -435,6 +458,7 @@ class IngestPipeline:
             Path(downloaded),
             normalized_temp,
             encoder=self.settings.video_encoder,
+            fit_mode=fit_mode,
         )
         uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
         tags = _merged_tags(["tipo:footage", uso_tag], extra_tags)
@@ -463,6 +487,7 @@ class IngestPipeline:
         prefer_tweet_video: bool = True,
         max_duplicate_sim: float | None = 0.95,
         max_dhash_distance: int | None = 6,
+        fit_mode: FitMode = "auto",
     ) -> list[AssetRecord]:
         _validate_max_duplicate_sim(max_duplicate_sim)
         _validate_max_dhash_distance(max_dhash_distance)
@@ -480,6 +505,7 @@ class IngestPipeline:
                     prefer_tweet_video=bool(prefer_tweet_video),
                     max_duplicate_sim=max_duplicate_sim,
                     max_dhash_distance=max_dhash_distance,
+                    fit_mode=fit_mode,
                 )
             if kind == "website":
                 return self._ingest_website(
@@ -500,6 +526,7 @@ class IngestPipeline:
                 end_sec,
                 max_duplicate_sim=max_duplicate_sim,
                 max_dhash_distance=max_dhash_distance,
+                fit_mode=fit_mode,
             )
         finally:
             self._cleanup_dir(work_dir)
@@ -513,6 +540,7 @@ class IngestPipeline:
         extra_tags: Sequence[str] = (),
         max_duplicate_sim: float | None = 0.95,
         max_dhash_distance: int | None = 6,
+        fit_mode: FitMode = "auto",
     ) -> list[AssetRecord]:
         _validate_max_duplicate_sim(max_duplicate_sim)
         _validate_max_dhash_distance(max_dhash_distance)
@@ -545,6 +573,7 @@ class IngestPipeline:
                 clips_dir,
                 max_clips=int(max_clips),
                 encoder=self.settings.video_encoder,
+                fit_mode=fit_mode,
             )
             records: list[AssetRecord] = []
             for index, clip_obj in enumerate(list(clips), start=1):
@@ -577,6 +606,7 @@ class IngestPipeline:
         prefer_tweet_video: bool = True,
         max_duplicate_sim: float | None = 0.95,
         max_dhash_distance: int | None = 6,
+        fit_mode: FitMode = "auto",
     ) -> BatchIngestReport:
         report = BatchIngestReport()
         for url in list(urls):
@@ -591,6 +621,7 @@ class IngestPipeline:
                     prefer_tweet_video=bool(prefer_tweet_video),
                     max_duplicate_sim=max_duplicate_sim,
                     max_dhash_distance=max_dhash_distance,
+                    fit_mode=fit_mode,
                 )
                 report.created.extend(records)
             except Exception as exc:

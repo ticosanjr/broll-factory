@@ -312,4 +312,5 @@ def test_mcp_match_script_brolls(env: EnvTuple, tmp_path: Path) -> None:
     assert plan["total_cues"] == 2
     assert plan["matched_count"] == 1
     assert plan["gap_count"] == 1
-    assert plan["matched"][0]["asset_id"] == red
+    matched = cast(list[dict[str, object]], plan["matched"])
+    assert matched[0]["asset_id"] == red

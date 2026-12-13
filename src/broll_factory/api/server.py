@@ -10,7 +10,7 @@ import shutil
 import tempfile
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -30,6 +30,7 @@ from broll_factory.db import (
     DuplicateAssetError,
     LibraryStats,
     MediaType,
+    OrientationFilter,
     normalize_tag,
 )
 from broll_factory.doctor import DoctorReport, run_doctor
@@ -39,7 +40,12 @@ from broll_factory.extractors.video import (
     search_youtube_urls,
 )
 from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
-from broll_factory.media.ffmpeg import image_to_ken_burns, normalize_video
+from broll_factory.media.ffmpeg import (
+    FitMode,
+    KenBurnsMotion,
+    image_to_ken_burns,
+    normalize_video,
+)
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
 from broll_factory.pipeline.jobs import JobManager, JobRecord
@@ -63,6 +69,9 @@ from broll_factory.render.renderer import (
     render_tweet_card,
 )
 from broll_factory.search.embedder import (
+    BatchSearchItemResult,
+    BatchSearchQuery,
+    BatchSearchResponse,
     Embedder,
     SearchHit,
     SemanticSearchEngine,
@@ -71,6 +80,8 @@ from broll_factory.search.embedder import (
     search_sfx_lexical,
 )
 
+_FIT_MODE_FORM: Any = Form(default="auto")
+_MOTION_FORM: Any = Form(default="zoom_in")
 _STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
 _STATIC_DIR = Path(__file__).parent / "static"
 _TWEET_TEMPLATE = (
@@ -88,6 +99,20 @@ class SearchRequest(BaseModel):
     prefer_tags: list[str] | None = None
     min_score: float | None = None
     limit: int = 10
+    exclude_ids: list[int] | None = None
+    orientation: OrientationFilter = "any"
+    min_duration_sec: float | None = None
+    max_duration_sec: float | None = None
+
+
+class SearchBatchRequest(BaseModel):
+    queries: list[BatchSearchQuery | str] = Field(default_factory=list)
+    exclude_ids: list[int] = Field(default_factory=list)
+    deduplicate_across_batch: bool = True
+    default_media_type: MediaType = "video"
+    default_orientation: OrientationFilter = "any"
+    default_limit: int = 2
+    default_min_score: float | None = None
 
 
 class MatchScriptRequest(BaseModel):
@@ -109,6 +134,9 @@ class SfxSearchRequest(BaseModel):
     prefer_tags: list[str] | None = None
     limit: int = 10
     min_score: float = 0.0
+    exclude_ids: list[int] | None = None
+    min_duration_sec: float | None = None
+    max_duration_sec: float | None = None
 
 
 class SfxFolderRequest(BaseModel):
@@ -163,6 +191,11 @@ class AssetMetadataUpdate(BaseModel):
     description: str | None = None
     bpm: float | None = None
     musical_key: str | None = None
+    peak_offset_sec: float | None = None
+    creator: str | None = None
+    license: str | None = None
+    license_version: str | None = None
+    attribution_required: bool | None = None
 
 
 class BatchTagsRequest(BaseModel):
@@ -188,6 +221,9 @@ class MusicSearchRequest(BaseModel):
     max_bpm: float | None = None
     limit: int = 10
     min_score: float = 0.0
+    exclude_ids: list[int] | None = None
+    min_duration_sec: float | None = None
+    max_duration_sec: float | None = None
 
 
 class MusicFolderRequest(BaseModel):
@@ -506,10 +542,19 @@ def create_app(
         sort_by: AssetSortBy = "newest",
         min_bpm: float | None = None,
         max_bpm: float | None = None,
+        orientation: OrientationFilter = "any",
+        min_duration_sec: float | None = None,
+        max_duration_sec: float | None = None,
     ) -> list[AssetRecord]:
         try:
             total = resolved_repo.count_assets(
-                status=status, media_type=media_type, tags=tags, search_text=q
+                status=status,
+                media_type=media_type,
+                tags=tags,
+                search_text=q,
+                orientation=orientation,
+                min_duration_sec=min_duration_sec,
+                max_duration_sec=max_duration_sec,
             )
             assets = resolved_repo.list_assets(
                 status=status,
@@ -521,6 +566,9 @@ def create_app(
                 sort_by=sort_by,
                 min_bpm=min_bpm,
                 max_bpm=max_bpm,
+                orientation=orientation,
+                min_duration_sec=min_duration_sec,
+                max_duration_sec=max_duration_sec,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -587,7 +635,114 @@ def create_app(
                 prefer_tags=body.prefer_tags,
                 min_score=resolved_min_score,
                 limit=body.limit,
+                exclude_ids=body.exclude_ids,
+                orientation=body.orientation,
+                min_duration_sec=body.min_duration_sec,
+                max_duration_sec=body.max_duration_sec,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/search/batch", response_model=BatchSearchResponse)
+    async def search_batch(body: SearchBatchRequest) -> BatchSearchResponse:
+        if not body.queries:
+            raise HTTPException(status_code=400, detail="queries não pode ser vazia")
+        if len(body.queries) > 200:
+            raise HTTPException(
+                status_code=400, detail="queries excede o máximo de 200 itens"
+            )
+        converted: list[BatchSearchQuery] = []
+        for raw_item in body.queries:
+            item = (
+                raw_item
+                if isinstance(raw_item, BatchSearchQuery)
+                else BatchSearchQuery(
+                    query=str(raw_item),
+                    media_type=body.default_media_type,
+                    orientation=body.default_orientation,
+                    limit=int(body.default_limit),
+                )
+            )
+            if item.min_score is None:
+                if body.default_min_score is not None:
+                    filled_min_score = float(body.default_min_score)
+                elif item.media_type == "video":
+                    filled_min_score = float(resolved_settings.min_search_score)
+                else:
+                    filled_min_score = 0.0
+                item = item.model_copy(update={"min_score": filled_min_score})
+            converted.append(item)
+        try:
+            search_batch_fn = getattr(resolved_engine, "search_batch", None)
+            if callable(search_batch_fn):
+                batch_result = search_batch_fn(
+                    converted,
+                    exclude_ids=list(body.exclude_ids),
+                    deduplicate_across_batch=bool(body.deduplicate_across_batch),
+                    default_min_score=0.0,
+                )
+                return cast(BatchSearchResponse, batch_result)
+            if any(item.media_type == "video" for item in converted):
+                raise HTTPException(
+                    status_code=400,
+                    detail="search_batch indisponível para media_type video neste engine",
+                )
+            initial_excluded: set[int] = {int(item) for item in body.exclude_ids}
+            claimed: set[int] = set(initial_excluded)
+            newly_claimed: list[int] = []
+            fallback_results: list[BatchSearchItemResult] = []
+            for item in converted:
+                effective_exclude: set[int] = (
+                    set(claimed)
+                    if body.deduplicate_across_batch
+                    else set(initial_excluded)
+                )
+                if item.media_type == "sfx":
+                    hits = search_sfx_lexical(
+                        resolved_repo,
+                        item.query,
+                        tags=item.tags,
+                        prefer_tags=item.prefer_tags,
+                        limit=int(item.limit),
+                        status="approved",
+                        exclude_ids=sorted(effective_exclude),
+                        min_duration_sec=item.min_duration_sec,
+                        max_duration_sec=item.max_duration_sec,
+                    )
+                else:
+                    hits = search_music_lexical(
+                        resolved_repo,
+                        item.query,
+                        tags=item.tags,
+                        prefer_tags=item.prefer_tags,
+                        min_bpm=item.min_bpm,
+                        max_bpm=item.max_bpm,
+                        limit=int(item.limit),
+                        status="approved",
+                        exclude_ids=sorted(effective_exclude),
+                        min_duration_sec=item.min_duration_sec,
+                        max_duration_sec=item.max_duration_sec,
+                    )
+                fallback_results.append(
+                    BatchSearchItemResult(
+                        query=str(item.query),
+                        media_type=item.media_type,
+                        hits=list(hits),
+                        count=len(list(hits)),
+                    )
+                )
+                if body.deduplicate_across_batch:
+                    for hit in hits:
+                        if int(hit.asset_id) not in claimed:
+                            claimed.add(int(hit.asset_id))
+                            newly_claimed.append(int(hit.asset_id))
+            return BatchSearchResponse(
+                results=fallback_results,
+                query_count=len(fallback_results),
+                claimed_ids=newly_claimed,
+            )
+        except HTTPException:
+            raise
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -673,6 +828,11 @@ def create_app(
                 description=body.description,
                 bpm=body.bpm,
                 musical_key=body.musical_key,
+                peak_offset_sec=body.peak_offset_sec,
+                creator=body.creator,
+                license=body.license,
+                license_version=body.license_version,
+                attribution_required=body.attribution_required,
             )
         except AssetNotFoundError as exc:
             raise _not_found(asset_id) from exc
@@ -771,6 +931,9 @@ def create_app(
                     max_bpm=body.max_bpm,
                     limit=body.limit,
                     min_score=float(body.min_score),
+                    exclude_ids=body.exclude_ids,
+                    min_duration_sec=body.min_duration_sec,
+                    max_duration_sec=body.max_duration_sec,
                 )
             else:
                 hits = search_music_lexical(
@@ -782,6 +945,9 @@ def create_app(
                     max_bpm=body.max_bpm,
                     limit=body.limit,
                     status="approved",
+                    exclude_ids=body.exclude_ids,
+                    min_duration_sec=body.min_duration_sec,
+                    max_duration_sec=body.max_duration_sec,
                 )
             return hits
         except ValueError as exc:
@@ -1000,6 +1166,9 @@ def create_app(
                     prefer_tags=body.prefer_tags,
                     limit=body.limit,
                     min_score=float(body.min_score),
+                    exclude_ids=body.exclude_ids,
+                    min_duration_sec=body.min_duration_sec,
+                    max_duration_sec=body.max_duration_sec,
                 )
             else:
                 hits = search_sfx_lexical(
@@ -1009,6 +1178,9 @@ def create_app(
                     prefer_tags=body.prefer_tags,
                     limit=body.limit,
                     status="approved",
+                    exclude_ids=body.exclude_ids,
+                    min_duration_sec=body.min_duration_sec,
+                    max_duration_sec=body.max_duration_sec,
                 )
             return hits
         except ValueError as exc:
@@ -1112,6 +1284,8 @@ def create_app(
         tags: str = Form(default=""),
         ken_burns: bool = Form(default=True),
         auto_approve: bool = Form(default=False),
+        fit_mode: FitMode = _FIT_MODE_FORM,
+        motion: KenBurnsMotion = _MOTION_FORM,
     ) -> AssetRecord:
         suffix = Path(file.filename or "").suffix.lower()
         video_exts = {".mp4", ".mov", ".mkv", ".webm"}
@@ -1156,12 +1330,14 @@ def create_app(
                             normalized_temp,
                             zoom_end=1.12 if ken_burns else 1.0,
                             encoder=resolved_settings.video_encoder,
+                            motion=motion,
                         )
                     else:
                         normalize_video(
                             temp_path,
                             normalized_temp,
                             encoder=resolved_settings.video_encoder,
+                            fit_mode=fit_mode,
                         )
                     merged_tags = list(
                         dict.fromkeys(

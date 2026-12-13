@@ -14,9 +14,13 @@ from pathlib import Path
 from broll_factory.config import Settings
 from broll_factory.db import AssetCreate, AssetRecord, AssetRepository, normalize_tag
 from broll_factory.extractors.video import VideoExtractionError, build_ytdlp_auth_args
+from broll_factory.http_utils import clean_source_url
+from broll_factory.io_utils import move_atomic
 from broll_factory.media.audio import (
     SUPPORTED_AUDIO_EXTENSIONS,
     generate_waveform_png,
+    is_rejected_sfx,
+    is_speech_blocked,
     normalize_sfx,
 )
 from broll_factory.media.ffmpeg import compute_sha256
@@ -74,6 +78,12 @@ class SfxIngestPipeline:
         description: str = "",
         extra_tags: Sequence[str] = (),
         auto_approve: bool = False,
+        creator: str = "",
+        license: str = "local_curated",
+        attribution_required: bool = False,
+        burst_trim_sec: float | None = None,
+        filter_content: bool = False,
+        source_url: str | None = None,
     ) -> AssetRecord:
         """Normaliza um arquivo de áudio e registra como SFX no banco."""
         source = Path(audio_path)
@@ -86,6 +96,11 @@ class SfxIngestPipeline:
                 f"esperado uma de {sorted(SUPPORTED_AUDIO_EXTENSIONS)}"
             )
         resolved_title = (title or "").strip() or source.stem
+        if filter_content and (
+            is_speech_blocked(resolved_title, description, str(source))
+            or is_rejected_sfx(resolved_title, description)
+        ):
+            raise ValueError("sfx_content_filtered")
         mandatory = infer_sfx_tags_from_name(f"{source.stem} {resolved_title}")
         tags = _merged_sfx_tags(mandatory, list(extra_tags))
 
@@ -100,6 +115,7 @@ class SfxIngestPipeline:
                 temp_normalized,
                 target_lufs=float(self.settings.sfx_target_lufs),
                 true_peak_db=float(self.settings.sfx_true_peak_db),
+                burst_trim_sec=burst_trim_sec,
             )
             sha256 = compute_sha256(temp_normalized)
             existing = self.repo.get_by_sha256(sha256)
@@ -109,9 +125,7 @@ class SfxIngestPipeline:
             stem = f"{slug or 'sfx'}_{sha256[:12]}"
             sfx_root = Path(self.settings.sfx_dir or (self.settings.data_dir / "sfx"))
             final_path = sfx_root / f"{stem}.wav"
-            if final_path.exists():
-                final_path.unlink()
-            shutil.move(str(temp_normalized), str(final_path))
+            move_atomic(temp_normalized, final_path)
             thumb_root = Path(
                 self.settings.thumb_dir or (self.settings.data_dir / "thumbs")
             )
@@ -121,7 +135,10 @@ class SfxIngestPipeline:
                 file_path=final_path,
                 sha256=sha256,
                 thumb_path=thumb_path,
-                source_url=None,
+                source_url=clean_source_url(source_url) or None,
+                creator=creator,
+                license=license,
+                attribution_required=bool(attribution_required),
                 source_type="sfx",
                 duration_sec=float(info.duration_sec),
                 width=0,
@@ -133,6 +150,7 @@ class SfxIngestPipeline:
                 description=description or "",
                 lufs=float(info.lufs) if info.lufs is not None else None,
                 peak_db=float(info.peak_db) if info.peak_db is not None else None,
+                peak_offset_sec=float(info.peak_offset_sec),
             )
             record = self.repo.create_asset(payload, tags=tags)
             if self.embedder is not None:
@@ -147,6 +165,8 @@ class SfxIngestPipeline:
         extra_tags: Sequence[str] = (),
         auto_approve: bool = False,
         recursive: bool = True,
+        burst_trim_sec: float | None = None,
+        filter_content: bool = False,
     ) -> BatchIngestReport:
         """Ingere todos os áudios suportados de uma pasta, sem abortar o lote."""
         source_dir = Path(folder)
@@ -169,6 +189,8 @@ class SfxIngestPipeline:
                     candidate,
                     extra_tags=list(extra_tags),
                     auto_approve=bool(auto_approve),
+                    burst_trim_sec=burst_trim_sec,
+                    filter_content=bool(filter_content),
                 )
                 report.created.append(record)
             except Exception as exc:
@@ -185,6 +207,8 @@ class SfxIngestPipeline:
         title: str | None = None,
         extra_tags: Sequence[str] = (),
         auto_approve: bool = False,
+        burst_trim_sec: float | None = 3.5,
+        filter_content: bool = True,
     ) -> AssetRecord:
         """Baixa o áudio de uma URL via yt-dlp e delega para ``ingest_file``."""
         target_url = str(url).strip()
@@ -257,6 +281,9 @@ class SfxIngestPipeline:
                 description="",
                 extra_tags=list(extra_tags),
                 auto_approve=bool(auto_approve),
+                burst_trim_sec=burst_trim_sec,
+                filter_content=bool(filter_content),
+                source_url=clean_source_url(target_url) or None,
             )
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)

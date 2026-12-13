@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+import broll_factory.extractors.tweet as tweet_module
 import broll_factory.extractors.video as video_module
 from broll_factory.config import Settings
 from broll_factory.extractors.tweet import (
@@ -247,13 +248,17 @@ def test_download_image_as_data_uri_success(monkeypatch: pytest.MonkeyPatch) -> 
     Image.new("RGB", (4, 4), (255, 0, 0)).save(buffer, format="PNG")
     content = buffer.getvalue()
 
-    def fake_get(url: str, **kwargs: object) -> httpx.Response:
-        _ = (url, kwargs)
+    def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200, content=content, headers={"content-type": "image/png"}
         )
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    def fake_build_client(timeout: float = 10.0) -> httpx.Client:
+        return httpx.Client(
+            transport=httpx.MockTransport(handler), timeout=timeout
+        )
+
+    monkeypatch.setattr(tweet_module, "build_http_client", fake_build_client)
     uri = download_image_as_data_uri("https://example.com/a.png")
     assert uri is not None and uri.startswith("data:image/png;base64,")
     encoded = uri.split(",", 1)[1]
@@ -263,10 +268,15 @@ def test_download_image_as_data_uri_success(monkeypatch: pytest.MonkeyPatch) -> 
 def test_download_image_as_data_uri_failure_returns_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_get(url: str, **kwargs: object) -> httpx.Response:
+    def handler(_request: httpx.Request) -> httpx.Response:
         raise RuntimeError("rede indisponível")
 
-    monkeypatch.setattr(httpx, "get", fake_get)
+    def fake_build_client(timeout: float = 10.0) -> httpx.Client:
+        return httpx.Client(
+            transport=httpx.MockTransport(handler), timeout=timeout
+        )
+
+    monkeypatch.setattr(tweet_module, "build_http_client", fake_build_client)
     assert download_image_as_data_uri("https://example.com/a.png") is None
 
 
@@ -299,8 +309,14 @@ def test_extract_large_images_pools_single_http_client(
         instances = 0
         closed = False
 
-        def __init__(self, timeout: float = 15.0, follow_redirects: bool = False) -> None:
-            _ = (timeout, follow_redirects)
+        def __init__(
+            self,
+            timeout: float = 15.0,
+            follow_redirects: bool = False,
+            headers: object = None,
+            transport: object = None,
+        ) -> None:
+            _ = (timeout, follow_redirects, headers, transport)
             type(self).instances += 1
 
         def __enter__(self) -> FakeClient:
@@ -309,8 +325,8 @@ def test_extract_large_images_pools_single_http_client(
         def __exit__(self, *args: object) -> None:
             type(self).closed = True
 
-        def get(self, url: str) -> httpx.Response:
-            _ = url
+        def get(self, url: str, **kwargs: object) -> httpx.Response:
+            _ = (url, kwargs)
             return httpx.Response(
                 200, content=_png, headers={"content-type": "image/png"}
             )

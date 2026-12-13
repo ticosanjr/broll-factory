@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 try:
     from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]
 except ImportError:  # mcp >= 2 renomeou FastMCP para MCPServer
     from mcp.server.mcpserver import MCPServer as FastMCP
 
+from broll_factory import __version__
 from broll_factory.config import Settings
-from broll_factory.db import AssetNotFoundError, AssetRecord, AssetRepository
+from broll_factory.db import (
+    AssetNotFoundError,
+    AssetRecord,
+    AssetRepository,
+    DuplicateAssetError,
+)
+from broll_factory.doctor import run_doctor
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
 from broll_factory.pipeline.matcher import (
@@ -24,6 +34,7 @@ from broll_factory.pipeline.matcher import (
 from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.search.embedder import (
+    BatchSearchQuery,
     Embedder,
     SemanticSearchEngine,
     SiglipEmbedder,
@@ -139,6 +150,12 @@ def _asset_to_dict(asset: Any) -> dict[str, object]:
             "title": asset.get("title", ""),
             "use_count": asset.get("use_count", 0),
             "last_used_at": str(asset["last_used_at"]) if asset.get("last_used_at") else None,
+            "source_url": asset.get("source_url"),
+            "creator": str(asset.get("creator", "") or ""),
+            "license": str(asset.get("license", "local_curated") or "local_curated"),
+            "license_version": str(asset.get("license_version", "") or ""),
+            "attribution_required": bool(asset.get("attribution_required", False)),
+            "peak_offset_sec": asset.get("peak_offset_sec"),
         }
     if isinstance(asset, AssetRecord):
         return {
@@ -152,6 +169,12 @@ def _asset_to_dict(asset: Any) -> dict[str, object]:
             "title": asset.title,
             "use_count": int(asset.use_count),
             "last_used_at": asset.last_used_at.isoformat() if asset.last_used_at else None,
+            "source_url": asset.source_url,
+            "creator": asset.creator,
+            "license": asset.license,
+            "license_version": asset.license_version,
+            "attribution_required": bool(asset.attribution_required),
+            "peak_offset_sec": asset.peak_offset_sec,
         }
     return {
         "id": getattr(asset, "id", getattr(asset, "asset_id", None)),
@@ -164,6 +187,12 @@ def _asset_to_dict(asset: Any) -> dict[str, object]:
         "title": getattr(asset, "title", ""),
         "use_count": getattr(asset, "use_count", 0),
         "last_used_at": str(getattr(asset, "last_used_at", "") or "") or None,
+        "source_url": getattr(asset, "source_url", None),
+        "creator": str(getattr(asset, "creator", "") or ""),
+        "license": str(getattr(asset, "license", "local_curated") or "local_curated"),
+        "license_version": str(getattr(asset, "license_version", "") or ""),
+        "attribution_required": bool(getattr(asset, "attribution_required", False)),
+        "peak_offset_sec": getattr(asset, "peak_offset_sec", None),
     }
 
 
@@ -258,16 +287,94 @@ def _report_to_dict(report: Any) -> dict[str, object]:
     return {"created": created, "errors": errors}
 
 
+_FIX_HINTS: dict[str, str] = {
+    "asset_not_found": (
+        "confirme o asset_id com search_broll/search_sfx/search_music ou list_assets"
+    ),
+    "duplicate_asset": "o arquivo já está na biblioteca; busque pelo sha256/título existente",
+    "invalid_media_type": "use a tool correspondente ao media_type do asset (video/sfx/music)",
+    "validation_error": (
+        "corrija os parâmetros (query vazia, min_score ou faixa de duração inválida)"
+    ),
+    "file_not_found": "verifique se o caminho existe e se o diretório de dados está correto",
+    "media_error": "verifique o ffmpeg/ffprobe e a integridade do arquivo de mídia",
+    "embedder_unavailable": (
+        "instale o extra de IA (pip install \"broll-factory[ai]\") ou rode o doctor"
+    ),
+    "unexpected_error": "consulte o doctor (broll-factory doctor) e tente novamente",
+}
+
+
+def _error_code(exc: BaseException) -> str:
+    if isinstance(exc, AssetNotFoundError):
+        return "asset_not_found"
+    if isinstance(exc, DuplicateAssetError):
+        return "duplicate_asset"
+    if isinstance(exc, FileNotFoundError):
+        return "file_not_found"
+    if type(exc).__name__ in ("MediaProcessingError", "VideoExtractionError"):
+        return "media_error"
+    if isinstance(exc, ValueError):
+        message = str(exc).casefold()
+        if "não é sfx" in message or "não é música" in message or "media_type" in message:
+            return "invalid_media_type"
+        return "validation_error"
+    if isinstance(exc, RuntimeError):
+        message = str(exc).casefold()
+        if any(term in message for term in ("siglip", "embedder", "transformers", "torch")):
+            return "embedder_unavailable"
+    return "unexpected_error"
+
+
+def tool_guard(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Envelopa erros em ``{ok, error_code, message, fix_hint}`` preservando a assinatura.
+
+    Em sucesso retorna o payload; dicts ganham ``ok: True`` (se ainda não o têm).
+    As funções puras continuam lançando exceções — o guard vale só no registro MCP.
+    """
+
+    @wraps(fn)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:
+            code = _error_code(exc)
+            return {
+                "ok": False,
+                "error_code": code,
+                "message": f"{type(exc).__name__}: {exc}",
+                "fix_hint": _FIX_HINTS.get(code, _FIX_HINTS["unexpected_error"]),
+            }
+        if isinstance(result, dict) and "ok" not in result:
+            return {"ok": True, **result}
+        return result
+
+    try:
+        evaluated_signature = inspect.signature(fn, eval_str=True)
+    except Exception:
+        evaluated_signature = inspect.signature(fn)
+    guarded.__signature__ = evaluated_signature  # type: ignore[attr-defined]
+    return guarded
+
+
+def call_guarded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Chama ``fn`` através do ``tool_guard`` (envelope estruturado de erro)."""
+    return tool_guard(fn)(*args, **kwargs)
+
+
 mcp = FastMCP("broll-factory")
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def search_broll(
     query: str,
     tags: list[str] | None = None,
     prefer_tags: list[str] | None = None,
     min_score: float | None = None,
     limit: int = 5,
+    exclude_ids: list[int] | None = None,
+    orientation: Literal["landscape", "portrait", "any"] = "any",
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
 ) -> list[dict[str, object]]:
     """Busca B-rolls aprovados; lista vazia quando nada atinge ``min_score``."""
     context = _resolve_context()
@@ -282,6 +389,10 @@ def search_broll(
         prefer_tags=prefer_tags,
         min_score=resolved_min_score,
         limit=limit,
+        exclude_ids=exclude_ids,
+        orientation=orientation,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
     )
     results: list[dict[str, object]] = []
     for hit in list(hits):
@@ -291,7 +402,6 @@ def search_broll(
     return results
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def match_script_brolls(
     srt_content: str,
     min_score: float | None = None,
@@ -332,17 +442,25 @@ def match_script_brolls(
     return plan.model_dump(mode="json")
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def search_sfx(
     query: str,
     tags: list[str] | None = None,
     prefer_tags: list[str] | None = None,
     limit: int = 5,
+    exclude_ids: list[int] | None = None,
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
 ) -> list[dict[str, object]]:
     """Busca efeitos sonoros aprovados no banco local."""
     context = _resolve_context()
     hits = context.search_engine.search_sfx(
-        query, tags=tags, prefer_tags=prefer_tags, limit=limit
+        query,
+        tags=tags,
+        prefer_tags=prefer_tags,
+        limit=limit,
+        exclude_ids=exclude_ids,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
     )
     results: list[dict[str, object]] = []
     for hit in list(hits):
@@ -352,7 +470,6 @@ def search_sfx(
     return results
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def mark_sfx_used(asset_id: int) -> dict[str, object]:
     """Marca um SFX como usado (valida ``media_type == "sfx"``)."""
     context = _resolve_context()
@@ -364,7 +481,6 @@ def mark_sfx_used(asset_id: int) -> dict[str, object]:
     return _asset_to_dict(context.repo.mark_used(int(asset_id)))
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def ingest_sfx(
     source: str,
     extra_tags: list[str] | None = None,
@@ -393,7 +509,6 @@ def ingest_sfx(
     raise FileNotFoundError(f"fonte SFX não encontrada: {source}")
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def export_timeline_fcpxml(
     srt_content: str,
     output_path: str,
@@ -446,7 +561,6 @@ def export_timeline_fcpxml(
     }
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def search_music(
     query: str,
     tags: list[str] | None = None,
@@ -454,6 +568,9 @@ def search_music(
     min_bpm: float | None = None,
     max_bpm: float | None = None,
     limit: int = 5,
+    exclude_ids: list[int] | None = None,
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
 ) -> list[dict[str, object]]:
     """Busca músicas de fundo aprovadas (com filtro opcional de BPM)."""
     context = _resolve_context()
@@ -464,6 +581,9 @@ def search_music(
         min_bpm=min_bpm,
         max_bpm=max_bpm,
         limit=limit,
+        exclude_ids=exclude_ids,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
     )
     results: list[dict[str, object]] = []
     for hit in list(hits):
@@ -473,7 +593,6 @@ def search_music(
     return results
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def mark_music_used(asset_id: int) -> dict[str, object]:
     """Marca uma música como usada (valida ``media_type == "music"``)."""
     context = _resolve_context()
@@ -487,7 +606,6 @@ def mark_music_used(asset_id: int) -> dict[str, object]:
     return _asset_to_dict(context.repo.mark_used(int(asset_id)))
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def ingest_music(
     source: str,
     extra_tags: list[str] | None = None,
@@ -516,14 +634,90 @@ def ingest_music(
     raise FileNotFoundError(f"fonte de música não encontrada: {source}")
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def get_library_stats() -> dict[str, object]:
     """Retorna estatísticas da biblioteca (totais, tipos, status e tops)."""
     context = _resolve_context()
     return context.repo.get_stats().model_dump(mode="json")
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
+def search_broll_batch(
+    queries: list[dict[str, object] | str],
+    exclude_ids: list[int] | None = None,
+    deduplicate_across_batch: bool = True,
+    default_orientation: Literal["landscape", "portrait", "any"] = "any",
+    default_limit: int = 2,
+    min_score: float | None = None,
+) -> dict[str, object]:
+    """Busca em lote com exclusão mútua entre slots (zero repetição se deduplicar)."""
+    context = _resolve_context()
+    converted: list[BatchSearchQuery] = []
+    for raw_item in list(queries):
+        if isinstance(raw_item, str):
+            converted.append(
+                BatchSearchQuery(
+                    query=raw_item,
+                    orientation=default_orientation,
+                    limit=int(default_limit),
+                    min_score=min_score,
+                )
+            )
+        elif isinstance(raw_item, dict):
+            data = dict(raw_item)
+            if "orientation" not in data:
+                data["orientation"] = default_orientation
+            if "limit" not in data:
+                data["limit"] = int(default_limit)
+            if min_score is not None and "min_score" not in data:
+                data["min_score"] = float(min_score)
+            converted.append(BatchSearchQuery.model_validate(data))
+        else:
+            raise ValueError(
+                f"query inválida no lote (esperado str ou dict): {raw_item!r}"
+            )
+    response = context.search_engine.search_batch(
+        converted,
+        exclude_ids=list(exclude_ids or []),
+        deduplicate_across_batch=bool(deduplicate_across_batch),
+        default_min_score=(
+            float(min_score)
+            if min_score is not None
+            else float(context.settings.min_search_score)
+        ),
+    )
+    results: list[dict[str, object]] = []
+    for item in response.results:
+        mapped_hits: list[dict[str, object]] = []
+        for hit in item.hits:
+            mapped = _hit_to_dict(hit)
+            if mapped is not None:
+                mapped_hits.append(mapped)
+        results.append(
+            {
+                "query": item.query,
+                "media_type": item.media_type,
+                "hits": mapped_hits,
+                "count": len(mapped_hits),
+            }
+        )
+    return {
+        "results": results,
+        "query_count": int(response.query_count),
+        "claimed_ids": list(response.claimed_ids),
+    }
+
+
+def health_check() -> dict[str, object]:
+    """Saúde do ambiente: doctor + versão + estatísticas da biblioteca."""
+    context = _resolve_context()
+    report = run_doctor(context.settings)
+    return {
+        "ok": bool(report.ok),
+        "version": __version__,
+        "checks": report.model_dump(mode="json")["checks"],
+        "stats": context.repo.get_stats().model_dump(mode="json"),
+    }
+
+
 def mark_broll_used(asset_id: int) -> dict[str, object]:
     """Marca um B-roll como usado agora (anti-repetição)."""
     context = _resolve_context()
@@ -531,7 +725,6 @@ def mark_broll_used(asset_id: int) -> dict[str, object]:
     return _asset_to_dict(record)
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def ingest_urls(
     urls: list[str],
     extra_tags: list[str] | None = None,
@@ -545,7 +738,6 @@ def ingest_urls(
     return _report_to_dict(report)
 
 
-@mcp.tool()  # type: ignore[untyped-decorator]
 def list_entities() -> list[str]:
     """Lista as entidades (tags ``ent:``) presentes no banco, ordenadas."""
     context = _resolve_context()
@@ -564,6 +756,29 @@ def list_entities() -> list[str]:
     return sorted(entities)
 
 
+# Registro MCP: apenas as versões com tool_guard entram no FastMCP; as funções
+# puras acima (importadas pelos testes) seguem lançando exceções de domínio.
+for _tool_fn in (
+    search_broll,
+    search_broll_batch,
+    match_script_brolls,
+    search_sfx,
+    mark_sfx_used,
+    ingest_sfx,
+    export_timeline_fcpxml,
+    search_music,
+    mark_music_used,
+    ingest_music,
+    get_library_stats,
+    health_check,
+    mark_broll_used,
+    ingest_urls,
+    list_entities,
+):
+    mcp.tool()(tool_guard(_tool_fn))
+del _tool_fn
+
+
 def run_mcp_server(settings: Settings | None = None) -> None:
     """Inicia o servidor MCP em stdio."""
     configure_mcp(settings=settings)
@@ -574,9 +789,11 @@ def run_mcp_server(settings: Settings | None = None) -> None:
 run_server = run_mcp_server
 
 __all__ = [
+    "call_guarded",
     "configure_mcp",
     "export_timeline_fcpxml",
     "get_library_stats",
+    "health_check",
     "ingest_music",
     "ingest_sfx",
     "ingest_urls",
@@ -590,9 +807,11 @@ __all__ = [
     "repo",
     "run_mcp_server",
     "search_broll",
+    "search_broll_batch",
     "search_engine",
     "search_music",
     "search_sfx",
     "settings",
     "sfx_pipeline",
+    "tool_guard",
 ]

@@ -12,8 +12,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
+
+from broll_factory.http_utils import build_http_client, request_with_retry
 
 _MAX_HEIGHT_PX = 8000
 _VIEWPORT_WIDTH = 1920
@@ -72,8 +74,9 @@ def _save_image_bytes(
     try:
         with Image.open(io.BytesIO(content)) as image:
             image.load()
-            width = int(image.size[0])
             fmt = str(image.format or "PNG")
+            transposed = ImageOps.exif_transpose(image)
+            width = int(transposed.size[0])
     except (UnidentifiedImageError, OSError, ValueError):
         return None
     if width < min_width:
@@ -90,6 +93,7 @@ def extract_large_images(
     output_dir: Path,
     min_image_width: int = 800,
     max_images: int = 5,
+    max_image_bytes: int = 15 * 1024 * 1024,
 ) -> list[Path]:
     """Baixa/decodifica imagens elegíveis (lista vinda da página) como arquivos."""
     destination_dir = Path(output_dir)
@@ -114,18 +118,27 @@ def extract_large_images(
                         content = base64.b64decode(payload, validate=False)
                     except ValueError:
                         continue
+                    if len(content) > int(max_image_bytes):
+                        continue
             elif src.startswith(("http://", "https://")):
                 if client is None:
-                    client = stack.enter_context(
-                        httpx.Client(timeout=15.0, follow_redirects=True)
-                    )
+                    client = stack.enter_context(build_http_client(timeout=15.0))
                 try:
-                    response = client.get(src)
+                    response = request_with_retry(client, src)
                 except httpx.HTTPError:
                     continue
                 if response.status_code != 200:
                     continue
+                length_header = response.headers.get("content-length")
+                if length_header is not None:
+                    try:
+                        if int(length_header) > int(max_image_bytes):
+                            continue
+                    except ValueError:
+                        pass
                 content = response.content
+                if len(content) > int(max_image_bytes):
+                    continue
             else:
                 continue
             if content is None:

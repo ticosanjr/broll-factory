@@ -334,9 +334,9 @@ def _fake_render_site(
 
 
 def _fake_ken_burns(
-    image_path: Path, output_path: Path, encoder: str = "auto"
+    image_path: Path, output_path: Path, encoder: str = "auto", motion: str = "zoom_in"
 ) -> MediaInfo:
-    _ = encoder
+    _ = (encoder, motion)
     return _write_fake_video(
         Path(output_path), f"ken-{Path(image_path).stem}", (30, 220, 30)
     )
@@ -365,8 +365,9 @@ def _fake_slice(
     max_sec: float = 8.0,
     max_clips: int = 40,
     encoder: str = "auto",
+    fit_mode: str = "auto",
 ) -> list[Path]:
-    _ = (input_video, min_sec, max_sec, encoder)
+    _ = (input_video, min_sec, max_sec, encoder, fit_mode)
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     clips: list[Path] = []

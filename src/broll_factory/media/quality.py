@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 
@@ -38,7 +38,8 @@ def compute_dhash(image_path: Path, hash_size: int = 8) -> int:
     if int(hash_size) < 1:
         raise ValueError("hash_size deve ser >= 1")
     with Image.open(Path(image_path)) as image:
-        return _dhash_from_gray_image(image.convert("L"), int(hash_size))
+        transposed = ImageOps.exif_transpose(image)
+        return _dhash_from_gray_image(transposed.convert("L"), int(hash_size))
 
 
 def hamming_distance(a: int, b: int) -> int:
@@ -69,7 +70,7 @@ def evaluate_frame_quality(
     if min_luma > max_luma:
         raise ValueError("min_luma deve ser <= max_luma")
     with Image.open(path) as image:
-        gray_img = image.convert("L")
+        gray_img = ImageOps.exif_transpose(image).convert("L")
         gray = np.array(gray_img, dtype=np.float32)
         if gray.ndim != 2 or gray.shape[0] < 3 or gray.shape[1] < 3:
             raise ValueError(

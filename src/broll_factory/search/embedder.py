@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from broll_factory.config import Settings
 from broll_factory.db import (
@@ -19,6 +19,7 @@ from broll_factory.db import (
     AssetRepository,
     AssetStatus,
     MediaType,
+    OrientationFilter,
     normalize_tag,
 )
 
@@ -209,6 +210,80 @@ class SearchHit(BaseModel):
         return self.asset_id
 
 
+class BatchSearchQuery(BaseModel):
+    """Uma consulta do ``search_batch`` (contrato de busca em lote)."""
+
+    query: str
+    media_type: MediaType = "video"
+    tags: list[str] | None = None
+    prefer_tags: list[str] | None = None
+    orientation: OrientationFilter = "any"
+    min_duration_sec: float | None = None
+    max_duration_sec: float | None = None
+    min_bpm: float | None = None
+    max_bpm: float | None = None
+    min_score: float | None = None
+    limit: int = 2
+
+
+class BatchSearchItemResult(BaseModel):
+    """Resultado de um slot do ``search_batch``."""
+
+    query: str
+    media_type: MediaType
+    hits: list[SearchHit] = Field(default_factory=list)
+    count: int = 0
+
+
+class BatchSearchResponse(BaseModel):
+    """Resposta completa do ``search_batch``."""
+
+    results: list[BatchSearchItemResult] = Field(default_factory=list)
+    query_count: int = 0
+    claimed_ids: list[int] = Field(default_factory=list)
+
+
+def _validate_duration_range(
+    min_duration_sec: float | None, max_duration_sec: float | None
+) -> None:
+    if (
+        min_duration_sec is not None
+        and max_duration_sec is not None
+        and float(min_duration_sec) > float(max_duration_sec)
+    ):
+        raise ValueError("min_duration_sec deve ser <= max_duration_sec")
+
+
+def _orientation_matches(asset: AssetRecord, orientation: OrientationFilter) -> bool:
+    if orientation == "landscape":
+        return int(asset.width) >= int(asset.height) and int(asset.width) > 0
+    if orientation == "portrait":
+        return int(asset.height) > int(asset.width) and int(asset.height) > 0
+    return True
+
+
+def _asset_passes_filters(
+    asset: AssetRecord | None,
+    *,
+    orientation: OrientationFilter,
+    min_duration_sec: float | None,
+    max_duration_sec: float | None,
+) -> bool:
+    if orientation == "any" and min_duration_sec is None and max_duration_sec is None:
+        return True
+    if asset is None:
+        return False
+    if not _orientation_matches(asset, orientation):
+        return False
+    if min_duration_sec is not None and float(asset.duration_sec) < float(
+        min_duration_sec
+    ):
+        return False
+    return max_duration_sec is None or float(asset.duration_sec) <= float(
+        max_duration_sec
+    )
+
+
 def _normalized_iso(value: datetime | None) -> str:
     if value is None:
         return datetime.min.replace(tzinfo=UTC).isoformat()
@@ -295,7 +370,15 @@ class SemanticSearchEngine:
         min_score: float = 0.0,
         virtual_used_at: Mapping[int, datetime] | None = None,
         media_type: MediaType = "video",
+        exclude_ids: Sequence[int] | None = None,
+        orientation: OrientationFilter = "any",
+        min_duration_sec: float | None = None,
+        max_duration_sec: float | None = None,
     ) -> list[SearchHit]:
+        _validate_duration_range(min_duration_sec, max_duration_sec)
+        if orientation not in ("landscape", "portrait", "any"):
+            raise ValueError(f"orientation inválida: {orientation!r}")
+        excluded: set[int] = {int(item) for item in exclude_ids} if exclude_ids else set()
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query de busca não pode ser vazia")
         if limit < 0:
@@ -332,6 +415,8 @@ class SemanticSearchEngine:
             tuple[float, bool, str, int, float, float, AssetRecord | None]
         ] = []
         for row in rows:
+            if int(row.asset_id) in excluded:
+                continue
             if row.model_id != self.embedder.model_id:
                 continue
             asset_vector_raw = np.frombuffer(row.vector, dtype=np.float32)
@@ -344,6 +429,13 @@ class SemanticSearchEngine:
             if base_sim < float(min_score):
                 continue
             asset = self.repo.get_asset(int(row.asset_id))
+            if not _asset_passes_filters(
+                asset,
+                orientation=orientation,
+                min_duration_sec=min_duration_sec,
+                max_duration_sec=max_duration_sec,
+            ):
+                continue
             db_last_used = (
                 asset.last_used_at
                 if asset is not None and asset.last_used_at is not None
@@ -416,8 +508,12 @@ class SemanticSearchEngine:
         cooldown_hours: float = 168.0,
         virtual_used_at: Mapping[int, datetime] | None = None,
         now: datetime | None = None,
+        exclude_ids: Sequence[int] | None = None,
+        min_duration_sec: float | None = None,
+        max_duration_sec: float | None = None,
     ) -> list[SearchHit]:
         """Busca SFX: semântica se houver embeddings compatíveis, senão lexical."""
+        _validate_duration_range(min_duration_sec, max_duration_sec)
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query de busca SFX não pode ser vazia")
         sfx_rows = self.repo.load_embeddings(status=status, media_type="sfx")
@@ -437,6 +533,9 @@ class SemanticSearchEngine:
                 virtual_used_at=virtual_used_at,
                 now=now,
                 media_type="sfx",
+                exclude_ids=exclude_ids,
+                min_duration_sec=min_duration_sec,
+                max_duration_sec=max_duration_sec,
             )
         return search_sfx_lexical(
             self.repo,
@@ -447,6 +546,9 @@ class SemanticSearchEngine:
             status=status,
             virtual_used_at=virtual_used_at,
             now=now,
+            exclude_ids=exclude_ids,
+            min_duration_sec=min_duration_sec,
+            max_duration_sec=max_duration_sec,
         )
 
 
@@ -464,8 +566,12 @@ class SemanticSearchEngine:
         cooldown_hours: float = 168.0,
         virtual_used_at: Mapping[int, datetime] | None = None,
         now: datetime | None = None,
+        exclude_ids: Sequence[int] | None = None,
+        min_duration_sec: float | None = None,
+        max_duration_sec: float | None = None,
     ) -> list[SearchHit]:
         """Busca música aprovada: semântica com filtro de BPM ou fallback lexical."""
+        _validate_duration_range(min_duration_sec, max_duration_sec)
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query de busca de música não pode ser vazia")
         if min_bpm is not None and max_bpm is not None and float(min_bpm) > float(max_bpm):
@@ -486,6 +592,9 @@ class SemanticSearchEngine:
                 status=status,
                 virtual_used_at=virtual_used_at,
                 now=now,
+                exclude_ids=exclude_ids,
+                min_duration_sec=min_duration_sec,
+                max_duration_sec=max_duration_sec,
             )
         internal_limit = int(limit) if int(limit) < 0 else max(int(limit) * 5, int(limit) + 10)
         hits = self.search(
@@ -500,6 +609,9 @@ class SemanticSearchEngine:
             virtual_used_at=virtual_used_at,
             now=now,
             media_type="music",
+            exclude_ids=exclude_ids,
+            min_duration_sec=min_duration_sec,
+            max_duration_sec=max_duration_sec,
         )
         if min_bpm is None and max_bpm is None:
             return hits[: int(limit)] if int(limit) >= 0 else hits
@@ -514,6 +626,97 @@ class SemanticSearchEngine:
                 continue
             filtered.append(hit)
         return filtered[: int(limit)]
+
+    def search_batch(
+        self,
+        queries: Sequence[BatchSearchQuery],
+        *,
+        exclude_ids: Sequence[int] = (),
+        deduplicate_across_batch: bool = True,
+        default_min_score: float = 0.0,
+        status: AssetStatus = "approved",
+        now: datetime | None = None,
+    ) -> BatchSearchResponse:
+        """Busca em lote garantindo zero repetição entre slots (se deduplicar)."""
+        query_list = list(queries)
+        if not (1 <= len(query_list) <= 200):
+            raise ValueError("search_batch requer entre 1 e 200 queries")
+        initial_excluded: set[int] = {int(item) for item in exclude_ids}
+        claimed: set[int] = set(initial_excluded)
+        newly_claimed: list[int] = []
+        results: list[BatchSearchItemResult] = []
+        for item in query_list:
+            _validate_duration_range(item.min_duration_sec, item.max_duration_sec)
+            effective_exclude: set[int] = (
+                set(claimed) if deduplicate_across_batch else set(initial_excluded)
+            )
+            resolved_min_score = (
+                float(item.min_score)
+                if item.min_score is not None
+                else float(default_min_score)
+            )
+            if item.media_type == "video":
+                hits = self.search(
+                    item.query,
+                    tags=item.tags,
+                    prefer_tags=item.prefer_tags,
+                    limit=int(item.limit),
+                    status=status,
+                    now=now,
+                    min_score=resolved_min_score,
+                    media_type="video",
+                    exclude_ids=sorted(effective_exclude),
+                    orientation=item.orientation,
+                    min_duration_sec=item.min_duration_sec,
+                    max_duration_sec=item.max_duration_sec,
+                )
+            elif item.media_type == "sfx":
+                hits = self.search_sfx(
+                    item.query,
+                    tags=item.tags,
+                    prefer_tags=item.prefer_tags,
+                    limit=int(item.limit),
+                    status=status,
+                    min_score=resolved_min_score,
+                    now=now,
+                    exclude_ids=sorted(effective_exclude),
+                    min_duration_sec=item.min_duration_sec,
+                    max_duration_sec=item.max_duration_sec,
+                )
+            else:
+                hits = self.search_music(
+                    item.query,
+                    tags=item.tags,
+                    prefer_tags=item.prefer_tags,
+                    min_bpm=item.min_bpm,
+                    max_bpm=item.max_bpm,
+                    limit=int(item.limit),
+                    status=status,
+                    min_score=resolved_min_score,
+                    now=now,
+                    exclude_ids=sorted(effective_exclude),
+                    min_duration_sec=item.min_duration_sec,
+                    max_duration_sec=item.max_duration_sec,
+                )
+            results.append(
+                BatchSearchItemResult(
+                    query=str(item.query),
+                    media_type=item.media_type,
+                    hits=list(hits),
+                    count=len(list(hits)),
+                )
+            )
+            if deduplicate_across_batch:
+                for hit in hits:
+                    hit_id = int(hit.asset_id)
+                    if hit_id not in claimed:
+                        claimed.add(hit_id)
+                        newly_claimed.append(hit_id)
+        return BatchSearchResponse(
+            results=results,
+            query_count=len(results),
+            claimed_ids=newly_claimed,
+        )
 
 
 def _tokenize_text(text: str) -> set[str]:
@@ -532,7 +735,15 @@ def _lexical_search(
     now: datetime | None = None,
     min_bpm: float | None = None,
     max_bpm: float | None = None,
+    exclude_ids: Sequence[int] | None = None,
+    orientation: OrientationFilter = "any",
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
 ) -> list[SearchHit]:
+    _validate_duration_range(min_duration_sec, max_duration_sec)
+    if orientation not in ("landscape", "portrait", "any"):
+        raise ValueError(f"orientation inválida: {orientation!r}")
+    excluded: set[int] = {int(item) for item in exclude_ids} if exclude_ids else set()
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query de busca não pode ser vazia")
     if int(limit) < 0:
@@ -551,6 +762,15 @@ def _lexical_search(
     )
     scored: list[tuple[float, bool, str, int, float, float, AssetRecord]] = []
     for asset in candidates:
+        if int(asset.id) in excluded:
+            continue
+        if not _asset_passes_filters(
+            asset,
+            orientation=orientation,
+            min_duration_sec=min_duration_sec,
+            max_duration_sec=max_duration_sec,
+        ):
+            continue
         if min_bpm is not None or max_bpm is not None:
             if asset.bpm is None:
                 continue
@@ -615,6 +835,9 @@ def search_sfx_lexical(
     status: AssetStatus = "approved",
     virtual_used_at: Mapping[int, datetime] | None = None,
     now: datetime | None = None,
+    exclude_ids: Sequence[int] | None = None,
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
 ) -> list[SearchHit]:
     """Fallback lexical determinístico de SFX (sem embedder/GPU)."""
     return _lexical_search(
@@ -627,6 +850,9 @@ def search_sfx_lexical(
         status=status,
         virtual_used_at=virtual_used_at,
         now=now,
+        exclude_ids=exclude_ids,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
     )
 
 
@@ -641,6 +867,9 @@ def search_music_lexical(
     status: AssetStatus = "approved",
     virtual_used_at: Mapping[int, datetime] | None = None,
     now: datetime | None = None,
+    exclude_ids: Sequence[int] | None = None,
+    min_duration_sec: float | None = None,
+    max_duration_sec: float | None = None,
 ) -> list[SearchHit]:
     """Fallback lexical determinístico de música com filtro opcional de BPM."""
     return _lexical_search(
@@ -655,10 +884,16 @@ def search_music_lexical(
         now=now,
         min_bpm=min_bpm,
         max_bpm=max_bpm,
+        exclude_ids=exclude_ids,
+        min_duration_sec=min_duration_sec,
+        max_duration_sec=max_duration_sec,
     )
 
 
 __all__ = [
+    "BatchSearchItemResult",
+    "BatchSearchQuery",
+    "BatchSearchResponse",
     "Embedder",
     "SiglipEmbedder",
     "SearchHit",

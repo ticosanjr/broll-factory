@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,14 +15,26 @@ from functools import cache
 from io import BufferedIOBase
 from pathlib import Path
 from typing import Literal, cast
+from uuid import uuid4
 
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel
 
 VideoEncoder = Literal["auto", "h264_nvenc", "libx264"]
 ResolvedEncoder = Literal["h264_nvenc", "libx264"]
 AlphaFormat = Literal["webm", "mov"]
 BinaryName = Literal["ffmpeg", "ffprobe"]
+FitMode = Literal["auto", "cover", "blur_bg", "pad"]
+KenBurnsMotion = Literal["zoom_in", "zoom_out", "pan_left", "pan_right", "diagonal_kb"]
+
+_FIT_MODES: tuple[str, ...] = ("auto", "cover", "blur_bg", "pad")
+_KEN_BURNS_MOTIONS: tuple[str, ...] = (
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "diagonal_kb",
+)
 
 _ENCODER_LINE_RE = re.compile(r"^[VAS][A-Z.]{5}$")
 _ALPHA_PIX_FMTS = frozenset(
@@ -96,6 +109,11 @@ def stderr_tail(text: str, limit: int = 4000) -> str:
 def remove_partial(path: Path) -> None:
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
+
+
+def _tmp_output_path(destination: Path) -> Path:
+    """Arquivo temporário de saída no mesmo diretório do destino."""
+    return destination.parent / f"{destination.stem}.tmp.{uuid4().hex}{destination.suffix}"
 
 
 def run_ffmpeg(cmd: list[str], *, cleanup: Path | None = None) -> subprocess.CompletedProcess[str]:
@@ -354,39 +372,82 @@ def normalize_video(
     width: int = 1920,
     height: int = 1080,
     fps: int = 30,
+    fit_mode: FitMode = "auto",
 ) -> MediaInfo:
-    """Normaliza para ``width``x``height``/``fps`` sem áudio (pad preto)."""
+    """Normaliza para ``width``x``height``/``fps`` sem áudio.
+
+    ``fit_mode``: ``auto`` (cover ou blur_bg conforme o aspect da origem),
+    ``cover`` (corta), ``blur_bg`` (fundo desfocado, sem barras pretas) ou
+    ``pad`` (legado, barras pretas). Saída atômica via temporário.
+    """
     source = Path(input_path)
     destination = Path(output_path)
     if not source.exists():
         raise FileNotFoundError(f"vídeo de entrada não encontrado: {source}")
     if width <= 0 or height <= 0 or fps <= 0:
         raise ValueError("width, height e fps devem ser > 0")
+    if fit_mode not in _FIT_MODES:
+        raise ValueError(f"fit_mode inválido: {fit_mode!r}")
+    resolved_fit: FitMode = fit_mode
+    if fit_mode == "auto":
+        src_info = probe_media(source)
+        src_ratio = src_info.width / max(1, src_info.height)
+        target_ratio = width / height
+        resolved_fit = (
+            "blur_bg"
+            if abs(src_ratio - target_ratio) / target_ratio > 0.15
+            else "cover"
+        )
     ffmpeg = require_binary("ffmpeg")
     resolved = resolve_h264_encoder(encoder)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    video_filter = (
-        f"fps={fps},"
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
-    )
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-y",
-        "-i",
-        str(source),
-        "-an",
-        "-vf",
-        video_filter,
-        *_h264_encode_args(resolved),
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        str(destination),
-    ]
-    run_ffmpeg(cmd, cleanup=destination)
+    tmp_path = _tmp_output_path(destination)
+    try:
+        tail = [
+            *_h264_encode_args(resolved),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(tmp_path),
+        ]
+        if resolved_fit == "blur_bg":
+            filter_complex = (
+                f"[0:v]fps={fps},split=2[a][b];"
+                f"[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},gblur=sigma=20,eq=brightness=-0.3[bg];"
+                f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]"
+            )
+            filter_args = ["-filter_complex", filter_complex, "-map", "[v]"]
+        elif resolved_fit == "cover":
+            video_filter = (
+                f"fps={fps},"
+                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height}"
+            )
+            filter_args = ["-vf", video_filter]
+        else:  # pad (legado)
+            video_filter = (
+                f"fps={fps},"
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+            )
+            filter_args = ["-vf", video_filter]
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(source),
+            "-an",
+            *filter_args,
+            *tail,
+        ]
+        run_ffmpeg(cmd, cleanup=tmp_path)
+        os.replace(tmp_path, destination)
+    finally:
+        remove_partial(tmp_path)
     return probe_media(destination)
 
 
@@ -407,6 +468,7 @@ def extract_middle_frame(
     seek_sec = effective_duration / 2 if effective_duration >= 0.2 else 0.0
     ffmpeg = require_binary("ffmpeg")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = _tmp_output_path(destination)
     cmd = [
         ffmpeg,
         "-hide_banner",
@@ -417,9 +479,13 @@ def extract_middle_frame(
         str(source),
         "-frames:v",
         "1",
-        str(destination),
+        str(tmp_path),
     ]
-    run_ffmpeg(cmd, cleanup=destination)
+    try:
+        run_ffmpeg(cmd, cleanup=tmp_path)
+        os.replace(tmp_path, destination)
+    finally:
+        remove_partial(tmp_path)
     return destination
 
 
@@ -427,9 +493,45 @@ def _image_size(path: Path) -> tuple[int, int]:
     try:
         with Image.open(path) as image:
             image.load()
-            return int(image.size[0]), int(image.size[1])
+            transposed = ImageOps.exif_transpose(image)
+            return int(transposed.size[0]), int(transposed.size[1])
     except Exception as exc:
         raise ValueError(f"imagem inválida ou ilegível: {path}: {exc}") from exc
+
+
+def _ken_burns_zoompan(
+    motion: KenBurnsMotion,
+    total_frames: int,
+    increment: float,
+    zoom_end: float,
+) -> tuple[str, str, str]:
+    """Expressões ``zoom``/``x``/``y`` determinísticas dos 5 motions."""
+    denominator = str(max(1, int(total_frames) - 1))
+    center_x = "iw/2-(iw/zoom/2)"
+    center_y = "ih/2-(ih/zoom/2)"
+    if motion == "zoom_in":
+        return f"min(1+{increment:.10f}*on,{zoom_end:.10f})", center_x, center_y
+    if motion == "zoom_out":
+        return f"max({zoom_end:.10f}-{increment:.10f}*on,1.0000000000)", center_x, center_y
+    if motion == "pan_left":
+        return (
+            f"{zoom_end:.10f}",
+            f"(iw-iw/zoom)*(1-on/{denominator})",
+            center_y,
+        )
+    if motion == "pan_right":
+        return (
+            f"{zoom_end:.10f}",
+            f"(iw-iw/zoom)*(on/{denominator})",
+            center_y,
+        )
+    if motion == "diagonal_kb":
+        return (
+            f"min(1+{increment:.10f}*on,{zoom_end:.10f})",
+            f"(iw-iw/zoom)*(on/{denominator})",
+            f"(ih-ih/zoom)*(on/{denominator})",
+        )
+    raise ValueError(f"motion de Ken Burns inválido: {motion!r}")
 
 
 def image_to_ken_burns(
@@ -440,6 +542,7 @@ def image_to_ken_burns(
     zoom_end: float = 1.12,
     min_width: int = 800,
     encoder: VideoEncoder = "auto",
+    motion: KenBurnsMotion = "zoom_in",
 ) -> MediaInfo:
     """Converte imagem estática em clipe Ken Burns 1920x1080 sem áudio."""
     source = Path(image_path)
@@ -450,50 +553,86 @@ def image_to_ken_burns(
         raise ValueError("duration_sec e fps devem ser > 0")
     if zoom_end < 1.0:
         raise ValueError("zoom_end deve ser >= 1.0")
-    image_width, image_height = _image_size(source)
-    if image_width < min_width:
-        raise ValueError(
-            f"imagem com largura {image_width}px abaixo do mínimo "
-            f"de {min_width}px: {source}"
-        )
-    if image_height <= 0:
-        raise ValueError(f"imagem com altura inválida: {source}")
-    ffmpeg = require_binary("ffmpeg")
-    resolved = resolve_h264_encoder(encoder)
+    if motion not in _KEN_BURNS_MOTIONS:
+        raise ValueError(f"motion de Ken Burns inválido: {motion!r}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    total_frames = max(1, round(duration_sec * fps))
-    increment = (zoom_end - 1.0) / max(1, total_frames - 1) if zoom_end > 1.0 else 0.0
-    zoom_expr = f"min(1+{increment:.10f}*on,{zoom_end:.10f})"
-    video_filter = (
-        "scale=1920:1080:force_original_aspect_ratio=increase,"
-        "crop=1920:1080,"
-        f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-        f":d=1:s=1920x1080:fps={fps}"
-    )
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-y",
-        "-loop",
-        "1",
-        "-framerate",
-        str(fps),
-        "-i",
-        str(source),
-        "-vf",
-        video_filter,
-        "-t",
-        f"{duration_sec:.6f}",
-        "-an",
-        *_h264_encode_args(resolved),
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        str(destination),
-    ]
-    run_ffmpeg(cmd, cleanup=destination)
-    return probe_media(destination)
+    temp_input: Path | None = None
+    tmp_output = _tmp_output_path(destination)
+    ffmpeg_input = source
+    try:
+        try:
+            with Image.open(source) as image:
+                image.load()
+                orientation = 1
+                try:
+                    orientation = int(image.getexif().get(274, 1) or 1)
+                except Exception:
+                    orientation = 1
+                oriented = ImageOps.exif_transpose(image)
+                image_width = int(oriented.size[0])
+                image_height = int(oriented.size[1])
+                if orientation != 1:
+                    temp_input = (
+                        destination.parent
+                        / f".{destination.stem}.input.{uuid4().hex}.png"
+                    )
+                    oriented.save(temp_input, format="PNG")
+                    ffmpeg_input = temp_input
+        except Exception as exc:
+            raise ValueError(
+                f"imagem inválida ou ilegível: {source}: {exc}"
+            ) from exc
+        if image_width < min_width:
+            raise ValueError(
+                f"imagem com largura {image_width}px abaixo do mínimo "
+                f"de {min_width}px: {source}"
+            )
+        if image_height <= 0:
+            raise ValueError(f"imagem com altura inválida: {source}")
+        ffmpeg = require_binary("ffmpeg")
+        resolved = resolve_h264_encoder(encoder)
+        total_frames = max(1, round(duration_sec * fps))
+        increment = (
+            (zoom_end - 1.0) / max(1, total_frames - 1) if zoom_end > 1.0 else 0.0
+        )
+        zoom_expr, x_expr, y_expr = _ken_burns_zoompan(
+            motion, total_frames, increment, float(zoom_end)
+        )
+        video_filter = (
+            "scale=1920:1080:force_original_aspect_ratio=increase,"
+            "crop=1920:1080,"
+            f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}'"
+            f":d=1:s=1920x1080:fps={fps}"
+        )
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-loop",
+            "1",
+            "-framerate",
+            str(fps),
+            "-i",
+            str(ffmpeg_input),
+            "-vf",
+            video_filter,
+            "-t",
+            f"{duration_sec:.6f}",
+            "-an",
+            *_h264_encode_args(resolved),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(tmp_output),
+        ]
+        run_ffmpeg(cmd, cleanup=tmp_output)
+        os.replace(tmp_output, destination)
+        return probe_media(destination)
+    finally:
+        remove_partial(tmp_output)
+        if temp_input is not None:
+            remove_partial(temp_input)
 
 
 def _close_and_wait(proc: subprocess.Popen[bytes]) -> None:
@@ -532,6 +671,7 @@ def encode_png_stream(
         raise ValueError(f"alpha_format inválido: {alpha_format!r}")
     ffmpeg = require_binary("ffmpeg")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = _tmp_output_path(destination)
     cmd = [
         ffmpeg,
         "-hide_banner",
@@ -578,7 +718,7 @@ def encode_png_stream(
             "-pix_fmt",
             "yuva444p10le",
         ]
-    cmd.append(str(destination))
+    cmd.append(str(tmp_path))
 
     with tempfile.TemporaryFile() as stderr_file:
         proc: subprocess.Popen[bytes] | None = None
@@ -599,42 +739,45 @@ def encode_png_stream(
                     proc.stdin.write(bytes(frame))
             except ValueError:
                 _close_and_wait(proc)
-                remove_partial(destination)
+                remove_partial(tmp_path)
                 raise
             except (BrokenPipeError, OSError) as exc:
                 _close_and_wait(proc)
-                remove_partial(destination)
+                remove_partial(tmp_path)
                 raise MediaProcessingError(
                     f"falha ao enviar frames para ffmpeg: "
                     f"{_read_stderr_tail(stderr_file)}"
                 ) from exc
             except BaseException:
                 _close_and_wait(proc)
-                remove_partial(destination)
+                remove_partial(tmp_path)
                 raise
             _close_and_wait(proc)
             if frame_count == 0:
-                remove_partial(destination)
+                remove_partial(tmp_path)
                 raise ValueError("encode_png_stream recebeu 0 frames")
             if proc.returncode != 0:
                 detail = _read_stderr_tail(stderr_file)
-                remove_partial(destination)
+                remove_partial(tmp_path)
                 raise MediaProcessingError(
                     f"ffmpeg falhou (exit {proc.returncode}): {detail}"
                 )
         except (OSError, subprocess.TimeoutExpired) as exc:
             if proc is not None:
                 _close_and_wait(proc)
-            remove_partial(destination)
+            remove_partial(tmp_path)
             raise MediaProcessingError(
                 f"falha ao executar ffmpeg: {exc}"
             ) from exc
+    os.replace(tmp_path, destination)
     return probe_media(destination)
 
 
 __all__ = [
     "AlphaFormat",
     "BinaryName",
+    "FitMode",
+    "KenBurnsMotion",
     "EncoderUnavailableError",
     "FfmpegNotFoundError",
     "MediaInfo",

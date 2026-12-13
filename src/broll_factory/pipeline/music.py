@@ -14,10 +14,13 @@ from pathlib import Path
 from broll_factory.config import Settings
 from broll_factory.db import AssetCreate, AssetRecord, AssetRepository, normalize_tag
 from broll_factory.extractors.video import VideoExtractionError, build_ytdlp_auth_args
+from broll_factory.http_utils import clean_source_url
+from broll_factory.io_utils import move_atomic
 from broll_factory.media.audio import (
     SUPPORTED_AUDIO_EXTENSIONS,
     estimate_bpm,
     generate_waveform_png,
+    is_vocal_title,
     normalize_music,
 )
 from broll_factory.media.ffmpeg import compute_sha256
@@ -77,6 +80,11 @@ class MusicIngestPipeline:
         musical_key: str = "",
         extra_tags: Sequence[str] = (),
         auto_approve: bool = False,
+        creator: str = "",
+        license: str = "local_curated",
+        attribution_required: bool = False,
+        allow_vocals: bool = True,
+        source_url: str | None = None,
     ) -> AssetRecord:
         """Normaliza um arquivo de áudio para FLAC -24 LUFS e registra como música."""
         source = Path(audio_path)
@@ -89,6 +97,8 @@ class MusicIngestPipeline:
                 f"esperado uma de {sorted(SUPPORTED_AUDIO_EXTENSIONS)}"
             )
         resolved_title = (title or "").strip() or source.stem
+        if not allow_vocals and is_vocal_title(f"{resolved_title} {description}"):
+            raise ValueError("music_vocals_filtered")
         mandatory = infer_music_tags_from_name(f"{source.stem} {resolved_title}")
         tags = _merged_music_tags(mandatory, list(extra_tags))
         tmp_root = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
@@ -114,9 +124,7 @@ class MusicIngestPipeline:
             )
             music_root.mkdir(parents=True, exist_ok=True)
             final_path = music_root / f"{stem}.flac"
-            if final_path.exists():
-                final_path.unlink()
-            shutil.move(str(temp_normalized), str(final_path))
+            move_atomic(temp_normalized, final_path)
             thumb_root = Path(
                 self.settings.thumb_dir or (self.settings.data_dir / "thumbs")
             )
@@ -128,7 +136,10 @@ class MusicIngestPipeline:
                 file_path=final_path,
                 sha256=sha256,
                 thumb_path=thumb_path,
-                source_url=None,
+                source_url=clean_source_url(source_url) or None,
+                creator=creator,
+                license=license,
+                attribution_required=bool(attribution_required),
                 source_type="music",
                 duration_sec=float(info.duration_sec),
                 width=0,
@@ -156,6 +167,7 @@ class MusicIngestPipeline:
         extra_tags: Sequence[str] = (),
         auto_approve: bool = False,
         recursive: bool = True,
+        allow_vocals: bool = True,
     ) -> BatchIngestReport:
         """Ingere todos os áudios suportados de uma pasta, sem abortar o lote."""
         source_dir = Path(folder)
@@ -178,6 +190,7 @@ class MusicIngestPipeline:
                     candidate,
                     extra_tags=list(extra_tags),
                     auto_approve=bool(auto_approve),
+                    allow_vocals=bool(allow_vocals),
                 )
                 report.created.append(record)
             except Exception as exc:
@@ -197,6 +210,7 @@ class MusicIngestPipeline:
         musical_key: str = "",
         extra_tags: Sequence[str] = (),
         auto_approve: bool = False,
+        allow_vocals: bool = False,
     ) -> AssetRecord:
         """Baixa o áudio de uma URL via yt-dlp e delega para ``ingest_file``."""
         target_url = str(url).strip()
@@ -272,6 +286,8 @@ class MusicIngestPipeline:
                 musical_key=musical_key,
                 extra_tags=list(extra_tags),
                 auto_approve=bool(auto_approve),
+                allow_vocals=bool(allow_vocals),
+                source_url=clean_source_url(target_url) or None,
             )
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)

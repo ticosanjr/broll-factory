@@ -135,8 +135,8 @@ def test_mcp_music_tools(tmp_path: Path) -> None:
     assert used["use_count"] == 1
 
     stats = get_library_stats()
-    assert stats["total_assets"] >= 5
-    assert stats["by_media_type"]["music"] == 4
+    assert int(str(stats["total_assets"])) >= 5
+    assert cast(dict[str, int], stats["by_media_type"])["music"] == 4
 
 
 def test_mcp_ingest_music_and_export_with_music(

@@ -305,12 +305,12 @@ def test_mcp_tools(env: EnvTuple, tmp_path: Path) -> None:
         engine.index_asset(asset_id)
 
     hits = search_broll("red")
-    hit_ids = [int(hit["id"]) for hit in hits]
+    hit_ids = [int(str(hit["id"])) for hit in hits]
     assert approved in hit_ids
     assert inbox not in hit_ids
     assert rejected not in hit_ids
-    assert hits[0]["file_path"].endswith(".mp4")
-    assert "ent:sam-altman" in hits[0]["tags"]
+    assert str(hits[0]["file_path"]).endswith(".mp4")
+    assert "ent:sam-altman" in cast(list[str], hits[0]["tags"])
 
     used = mark_broll_used(approved)
     assert used["id"] == approved

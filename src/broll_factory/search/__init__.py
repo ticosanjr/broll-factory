@@ -1,6 +1,9 @@
 """Busca semântica local (SigLIP) e embeddings."""
 
 from broll_factory.search.embedder import (
+    BatchSearchItemResult,
+    BatchSearchQuery,
+    BatchSearchResponse,
     Embedder,
     SearchHit,
     SemanticSearchEngine,
@@ -10,6 +13,9 @@ from broll_factory.search.embedder import (
 )
 
 __all__ = [
+    "BatchSearchItemResult",
+    "BatchSearchQuery",
+    "BatchSearchResponse",
     "Embedder",
     "SearchHit",
     "SemanticSearchEngine",

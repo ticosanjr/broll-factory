@@ -13,6 +13,7 @@ from typing import cast
 from pydantic import BaseModel
 
 from broll_factory.media.ffmpeg import (
+    FitMode,
     MediaProcessingError,
     VideoEncoder,
     extract_middle_frame,
@@ -405,6 +406,7 @@ def slice_video_into_brolls(
     max_luma: float = 240.0,
     min_sharpness: float = 35.0,
     max_dhash_distance: int = 6,
+    fit_mode: FitMode = "auto",
 ) -> list[Path]:
     """Fatia um vídeo em B-rolls normalizados 1920x1080/30 sem áudio."""
     source = Path(input_video)
@@ -437,7 +439,9 @@ def slice_video_into_brolls(
         output_path = destination_dir / f"clip_{index:03d}.mp4"
         try:
             _cut_segment(source, segment_path, float(start_sec), float(duration))
-            normalize_video(segment_path, output_path, encoder=encoder)
+            normalize_video(
+                segment_path, output_path, encoder=encoder, fit_mode=fit_mode
+            )
         finally:
             with contextlib.suppress(OSError):
                 segment_path.unlink(missing_ok=True)

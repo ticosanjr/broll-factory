@@ -16,6 +16,7 @@ from broll_factory.config import Settings
 
 AssetStatus = Literal["inbox", "approved", "rejected"]
 MediaType = Literal["video", "sfx", "music"]
+OrientationFilter = Literal["landscape", "portrait", "any"]
 AssetSortBy = Literal[
     "newest",
     "oldest",
@@ -151,6 +152,15 @@ def _now_utc() -> datetime:
     return datetime.now(UTC)
 
 
+def _canonical_peak_offset(value: float | None) -> float | None:
+    if value is None:
+        return None
+    offset = float(value)
+    if offset < 0.0:
+        raise ValueError(f"peak_offset_sec deve ser >= 0.0: {value!r}")
+    return offset
+
+
 def _canonical_bpm(value: float | None) -> float | None:
     if value is None:
         return None
@@ -178,6 +188,11 @@ class AssetCreate(BaseModel):
     description: str = ""
     lufs: float | None = None
     peak_db: float | None = None
+    peak_offset_sec: float | None = None
+    creator: str = ""
+    license: str = "local_curated"
+    license_version: str = ""
+    attribution_required: bool = False
     dhash: str | None = None
     bpm: float | None = None
     musical_key: str = ""
@@ -195,6 +210,11 @@ class AssetCreate(BaseModel):
     @classmethod
     def _validate_bpm(cls, value: float | None) -> float | None:
         return _canonical_bpm(value)
+
+    @field_validator("peak_offset_sec", mode="after")
+    @classmethod
+    def _validate_peak_offset(cls, value: float | None) -> float | None:
+        return _canonical_peak_offset(value)
 
 
 class AssetRecord(BaseModel):
@@ -216,6 +236,11 @@ class AssetRecord(BaseModel):
     description: str = ""
     lufs: float | None = None
     peak_db: float | None = None
+    peak_offset_sec: float | None = None
+    creator: str = ""
+    license: str = "local_curated"
+    license_version: str = ""
+    attribution_required: bool = False
     dhash: str | None = None
     bpm: float | None = None
     musical_key: str = ""
@@ -235,6 +260,11 @@ class AssetRecord(BaseModel):
     @classmethod
     def _validate_bpm(cls, value: float | None) -> float | None:
         return _canonical_bpm(value)
+
+    @field_validator("peak_offset_sec", mode="after")
+    @classmethod
+    def _validate_peak_offset(cls, value: float | None) -> float | None:
+        return _canonical_peak_offset(value)
 
 
 class EmbeddingRow(BaseModel):
@@ -311,6 +341,11 @@ class AssetRepository:
                 "dhash": "TEXT",
                 "bpm": "REAL",
                 "musical_key": "TEXT NOT NULL DEFAULT ''",
+                "peak_offset_sec": "REAL",
+                "creator": "TEXT NOT NULL DEFAULT ''",
+                "license": "TEXT NOT NULL DEFAULT 'local_curated'",
+                "license_version": "TEXT NOT NULL DEFAULT ''",
+                "attribution_required": "INTEGER NOT NULL DEFAULT 0",
             }
             for column, ddl in migrations.items():
                 if column not in columns:
@@ -365,7 +400,9 @@ class AssetRepository:
             raise ValueError(f"media_type inválido no banco: {media_type!r}")
         lufs_value = col("lufs")
         peak_value = col("peak_db")
+        peak_offset_value = col("peak_offset_sec")
         bpm_value = col("bpm")
+        attribution_value = col("attribution_required", 0)
         thumb = row["thumb_path"]
         return AssetRecord(
             id=int(row["id"]),
@@ -384,6 +421,16 @@ class AssetRepository:
             description=str(col("description", "") or ""),
             lufs=float(lufs_value) if isinstance(lufs_value, (int, float)) else None,
             peak_db=float(peak_value) if isinstance(peak_value, (int, float)) else None,
+            peak_offset_sec=(
+                float(peak_offset_value)
+                if isinstance(peak_offset_value, (int, float))
+                else None
+            ),
+            creator=str(col("creator", "") or ""),
+            license=str(col("license", "local_curated") or "local_curated"),
+            license_version=str(col("license_version", "") or ""),
+            attribution_required=isinstance(attribution_value, int)
+            and bool(attribution_value),
             dhash=str(col("dhash")) if col("dhash") is not None else None,
             bpm=float(bpm_value) if isinstance(bpm_value, (int, float)) else None,
             musical_key=str(col("musical_key", "") or ""),
@@ -429,8 +476,10 @@ class AssetRepository:
                     "INSERT INTO assets (file_path, sha256, thumb_path, source_url, "
                     "source_type, duration_sec, width, height, has_alpha, status, "
                     "title, created_at, last_used_at, use_count, media_type, "
-                    "description, lufs, peak_db, dhash, bpm, musical_key) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, ?, ?, ?)",
+                    "description, lufs, peak_db, peak_offset_sec, creator, license, "
+                    "license_version, attribution_required, dhash, bpm, musical_key) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, "
+                    "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         str(payload.file_path),
                         sha256,
@@ -448,6 +497,15 @@ class AssetRepository:
                         payload.description,
                         float(payload.lufs) if payload.lufs is not None else None,
                         float(payload.peak_db) if payload.peak_db is not None else None,
+                        (
+                            float(payload.peak_offset_sec)
+                            if payload.peak_offset_sec is not None
+                            else None
+                        ),
+                        payload.creator,
+                        payload.license,
+                        payload.license_version,
+                        1 if payload.attribution_required else 0,
                         payload.dhash,
                         float(payload.bpm) if payload.bpm is not None else None,
                         payload.musical_key,
@@ -492,7 +550,19 @@ class AssetRepository:
         search_text: str | None,
         min_bpm: float | None,
         max_bpm: float | None,
+        orientation: OrientationFilter = "any",
+        min_duration_sec: float | None = None,
+        max_duration_sec: float | None = None,
+        exclude_ids: Sequence[int] | None = None,
     ) -> tuple[str, list[object]]:
+        if orientation not in ("landscape", "portrait", "any"):
+            raise ValueError(f"orientation inválida: {orientation!r}")
+        if (
+            min_duration_sec is not None
+            and max_duration_sec is not None
+            and float(min_duration_sec) > float(max_duration_sec)
+        ):
+            raise ValueError("min_duration_sec deve ser <= max_duration_sec")
         clauses: list[str] = []
         params: list[object] = []
         if status is not None:
@@ -527,6 +597,21 @@ class AssetRepository:
         if max_bpm is not None:
             clauses.append("a.bpm <= ?")
             params.append(float(max_bpm))
+        if orientation == "landscape":
+            clauses.append("(a.width >= a.height AND a.width > 0)")
+        elif orientation == "portrait":
+            clauses.append("(a.height > a.width AND a.height > 0)")
+        if min_duration_sec is not None:
+            clauses.append("a.duration_sec >= ?")
+            params.append(float(min_duration_sec))
+        if max_duration_sec is not None:
+            clauses.append("a.duration_sec <= ?")
+            params.append(float(max_duration_sec))
+        excluded = [int(item) for item in exclude_ids] if exclude_ids else []
+        if excluded:
+            placeholders = ",".join("?" for _ in excluded)
+            clauses.append(f"a.id NOT IN ({placeholders})")
+            params.extend(excluded)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where, params
 
@@ -541,6 +626,10 @@ class AssetRepository:
         sort_by: AssetSortBy = "newest",
         min_bpm: float | None = None,
         max_bpm: float | None = None,
+        orientation: OrientationFilter = "any",
+        min_duration_sec: float | None = None,
+        max_duration_sec: float | None = None,
+        exclude_ids: Sequence[int] | None = None,
     ) -> list[AssetRecord]:
         normalized_tags = _normalize_tags(list(tags)) if tags else []
         if limit < 0 or offset < 0:
@@ -552,7 +641,16 @@ class AssetRepository:
         if min_bpm is not None and max_bpm is not None and float(min_bpm) > float(max_bpm):
             raise ValueError("min_bpm deve ser <= max_bpm")
         where, params = self._asset_where(
-            status, normalized_tags, media_type, search_text, min_bpm, max_bpm
+            status,
+            normalized_tags,
+            media_type,
+            search_text,
+            min_bpm,
+            max_bpm,
+            orientation=orientation,
+            min_duration_sec=min_duration_sec,
+            max_duration_sec=max_duration_sec,
+            exclude_ids=exclude_ids,
         )
         query = (
             "SELECT a.* FROM assets a "
@@ -574,12 +672,25 @@ class AssetRepository:
         media_type: MediaType | None = None,
         tags: Sequence[str] | None = None,
         search_text: str | None = None,
+        orientation: OrientationFilter = "any",
+        min_duration_sec: float | None = None,
+        max_duration_sec: float | None = None,
+        exclude_ids: Sequence[int] | None = None,
     ) -> int:
         if media_type is not None and media_type not in _MEDIA_TYPES:
             raise ValueError(f"media_type inválido: {media_type!r}")
         normalized_tags = _normalize_tags(list(tags)) if tags else []
         where, params = self._asset_where(
-            status, normalized_tags, media_type, search_text, None, None
+            status,
+            normalized_tags,
+            media_type,
+            search_text,
+            None,
+            None,
+            orientation=orientation,
+            min_duration_sec=min_duration_sec,
+            max_duration_sec=max_duration_sec,
+            exclude_ids=exclude_ids,
         )
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -595,8 +706,14 @@ class AssetRepository:
         description: str | None = None,
         bpm: float | None = None,
         musical_key: str | None = None,
+        peak_offset_sec: float | None = None,
+        creator: str | None = None,
+        license: str | None = None,
+        license_version: str | None = None,
+        attribution_required: bool | None = None,
     ) -> AssetRecord:
         canonical_bpm = _canonical_bpm(bpm) if bpm is not None else None
+        canonical_peak = _canonical_peak_offset(peak_offset_sec)
         updates: dict[str, object] = {}
         if title is not None:
             updates["title"] = title
@@ -606,6 +723,16 @@ class AssetRepository:
             updates["bpm"] = canonical_bpm
         if musical_key is not None:
             updates["musical_key"] = musical_key
+        if canonical_peak is not None:
+            updates["peak_offset_sec"] = canonical_peak
+        if creator is not None:
+            updates["creator"] = creator
+        if license is not None:
+            updates["license"] = license
+        if license_version is not None:
+            updates["license_version"] = license_version
+        if attribution_required is not None:
+            updates["attribution_required"] = 1 if attribution_required else 0
         with closing(self._connect()) as conn, conn:
             self._require(conn, int(asset_id))
             if updates:
@@ -891,6 +1018,7 @@ __all__ = [
     "AssetSortBy",
     "LibraryStats",
     "MediaType",
+    "OrientationFilter",
     "format_dhash",
     "normalize_tag",
     "parse_dhash",

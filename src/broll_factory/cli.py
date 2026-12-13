@@ -15,6 +15,7 @@ from broll_factory.db import AssetRepository, normalize_tag
 from broll_factory.doctor import run_doctor
 from broll_factory.extractors.tweet import TweetData, download_image_as_data_uri
 from broll_factory.extractors.video import search_youtube_urls
+from broll_factory.io_utils import read_text_utf8
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import IngestPipeline
 from broll_factory.pipeline.maintenance import (
@@ -126,6 +127,7 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
             extra_tags=tags,
             alpha=bool(args.alpha),
             include_ken_burns=bool(args.ken_burns),
+            fit_mode=getattr(args, "fit_mode", "auto") or "auto",
         )
     except Exception as exc:
         print(f"erro ao ingerir URLs: {exc}", file=sys.stderr)
@@ -153,6 +155,7 @@ def _cmd_slice_entity(args: argparse.Namespace) -> int:
             str(args.entity),
             max_clips=int(args.max_clips),
             auto_approve=bool(args.approve),
+            fit_mode=getattr(args, "fit_mode", "auto") or "auto",
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -168,7 +171,7 @@ def _cmd_slice_entity(args: argparse.Namespace) -> int:
 
 
 def _load_tweet_data(path: Path) -> TweetData:
-    content = path.read_text(encoding="utf-8")
+    content = read_text_utf8(path)
     try:
         return TweetData.model_validate_json(content)
     except ValidationError:
@@ -309,6 +312,11 @@ def _cmd_search(args: argparse.Namespace) -> int:
             prefer_tags=prefer_tags or None,
             min_score=resolved_min_score,
             limit=int(args.limit),
+            exclude_ids=[int(item) for item in (getattr(args, "exclude_id", []) or [])]
+            or None,
+            orientation=getattr(args, "orientation", "any") or "any",
+            min_duration_sec=getattr(args, "min_duration", None),
+            max_duration_sec=getattr(args, "max_duration", None),
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -385,7 +393,7 @@ def _cmd_match_script(args: argparse.Namespace) -> int:
     )
     try:
         cues = group_cues_into_windows(
-            parse_srt(srt_path.read_text(encoding="utf-8-sig")),
+            parse_srt(read_text_utf8(srt_path)),
             min_window_sec=float(args.min_window),
             max_window_sec=float(args.max_window),
         )
@@ -432,9 +440,7 @@ def _cmd_render_headline(args: argparse.Namespace) -> int:
         print(f"arquivo JSON não encontrado: {json_path}", file=sys.stderr)
         return 1
     try:
-        payload = HeadlineCardPayload.model_validate_json(
-            json_path.read_text(encoding="utf-8")
-        )
+        payload = HeadlineCardPayload.model_validate_json(read_text_utf8(json_path))
     except (OSError, ValidationError, ValueError) as exc:
         print(f"JSON de headline inválido: {exc}", file=sys.stderr)
         return 1
@@ -467,9 +473,7 @@ def _cmd_render_quote(args: argparse.Namespace) -> int:
         print(f"arquivo JSON não encontrado: {json_path}", file=sys.stderr)
         return 1
     try:
-        payload = QuoteCardPayload.model_validate_json(
-            json_path.read_text(encoding="utf-8")
-        )
+        payload = QuoteCardPayload.model_validate_json(read_text_utf8(json_path))
     except (OSError, ValidationError, ValueError) as exc:
         print(f"JSON de quote inválido: {exc}", file=sys.stderr)
         return 1
@@ -653,6 +657,10 @@ def _cmd_search_sfx(args: argparse.Namespace) -> int:
                 tags=tags or None,
                 prefer_tags=prefer_tags or None,
                 limit=int(args.limit),
+                exclude_ids=[int(item) for item in (getattr(args, "exclude_id", []) or [])]
+                or None,
+                min_duration_sec=getattr(args, "min_duration", None),
+                max_duration_sec=getattr(args, "max_duration", None),
             )
         else:
             engine = _build_engine(settings, repo)
@@ -661,6 +669,10 @@ def _cmd_search_sfx(args: argparse.Namespace) -> int:
                 tags=tags or None,
                 prefer_tags=prefer_tags or None,
                 limit=int(args.limit),
+                exclude_ids=[int(item) for item in (getattr(args, "exclude_id", []) or [])]
+                or None,
+                min_duration_sec=getattr(args, "min_duration", None),
+                max_duration_sec=getattr(args, "max_duration", None),
             )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -693,7 +705,7 @@ def _cmd_export_fcpxml(args: argparse.Namespace) -> int:
         else float(args.min_score)
     )
     try:
-        cues = group_cues_into_windows(parse_srt(srt_path.read_text(encoding="utf-8-sig")))
+        cues = group_cues_into_windows(parse_srt(read_text_utf8(srt_path)))
         plan = match_cues(cues, engine, min_score=resolved_min_score)
         if not getattr(args, "no_sfx", False):
             attach_sfx_suggestions(plan, repo, engine)
@@ -854,6 +866,10 @@ def _cmd_search_music(args: argparse.Namespace) -> int:
                 min_bpm=args.min_bpm,
                 max_bpm=args.max_bpm,
                 limit=int(args.limit),
+                exclude_ids=[int(item) for item in (getattr(args, "exclude_id", []) or [])]
+                or None,
+                min_duration_sec=getattr(args, "min_duration", None),
+                max_duration_sec=getattr(args, "max_duration", None),
             )
         else:
             engine = _build_engine(settings, repo)
@@ -864,6 +880,10 @@ def _cmd_search_music(args: argparse.Namespace) -> int:
                 min_bpm=args.min_bpm,
                 max_bpm=args.max_bpm,
                 limit=int(args.limit),
+                exclude_ids=[int(item) for item in (getattr(args, "exclude_id", []) or [])]
+                or None,
+                min_duration_sec=getattr(args, "min_duration", None),
+                max_duration_sec=getattr(args, "max_duration", None),
             )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -949,6 +969,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--tag", action="append", default=[])
     p_ingest.add_argument("--alpha", action="store_true")
     p_ingest.add_argument("--ken-burns", action="store_true")
+    p_ingest.add_argument(
+        "--fit-mode", choices=["auto", "cover", "blur_bg", "pad"], default="auto"
+    )
     p_ingest.add_argument("--no-embed", action="store_true")
     p_ingest.add_argument("--json", action="store_true")
     p_ingest.set_defaults(handler=_cmd_ingest)
@@ -960,6 +983,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_slice.add_argument("--entity", required=True)
     p_slice.add_argument("--max-clips", type=int, default=30)
     p_slice.add_argument("--approve", action="store_true")
+    p_slice.add_argument(
+        "--fit-mode", choices=["auto", "cover", "blur_bg", "pad"], default="auto"
+    )
     p_slice.add_argument("--no-embed", action="store_true")
     p_slice.add_argument("--json", action="store_true")
     p_slice.set_defaults(handler=_cmd_slice_entity)
@@ -991,6 +1017,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--prefer-tag", action="append", default=[], dest="prefer_tag")
     p_search.add_argument("--min-score", type=float, default=None)
     p_search.add_argument("--limit", type=int, default=5)
+    p_search.add_argument(
+        "--orientation", choices=["any", "landscape", "portrait"], default="any"
+    )
+    p_search.add_argument("--min-duration", type=float, default=None)
+    p_search.add_argument("--max-duration", type=float, default=None)
+    p_search.add_argument("--exclude-id", type=int, action="append", default=[])
     p_search.add_argument("--json", action="store_true")
     p_search.set_defaults(handler=_cmd_search)
 
@@ -1089,6 +1121,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_search_sfx.add_argument("--tag", action="append", default=[])
     p_search_sfx.add_argument("--prefer-tag", action="append", default=[], dest="prefer_tag")
     p_search_sfx.add_argument("--limit", type=int, default=5)
+    p_search_sfx.add_argument("--min-duration", type=float, default=None)
+    p_search_sfx.add_argument("--max-duration", type=float, default=None)
+    p_search_sfx.add_argument("--exclude-id", type=int, action="append", default=[])
     p_search_sfx.add_argument("--no-embed", action="store_true")
     p_search_sfx.add_argument("--json", action="store_true")
     p_search_sfx.set_defaults(handler=_cmd_search_sfx)
@@ -1143,6 +1178,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_search_music.add_argument("--min-bpm", type=float, default=None)
     p_search_music.add_argument("--max-bpm", type=float, default=None)
     p_search_music.add_argument("--limit", type=int, default=5)
+    p_search_music.add_argument("--min-duration", type=float, default=None)
+    p_search_music.add_argument("--max-duration", type=float, default=None)
+    p_search_music.add_argument("--exclude-id", type=int, action="append", default=[])
     p_search_music.add_argument("--no-embed", action="store_true")
     p_search_music.add_argument("--json", action="store_true")
     p_search_music.set_defaults(handler=_cmd_search_music)

@@ -293,7 +293,7 @@ def test_normalize_sfx_silence_fallback(tmp_path: Path) -> None:
     assert info.peak_db is None or math.isfinite(info.peak_db)
 
 
-def test_normalize_sfx_single_ffmpeg_pass(
+def test_normalize_sfx_envelope_multi_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = synthesize_sfx("whoosh", tmp_path / "raw.wav")
@@ -307,7 +307,8 @@ def test_normalize_sfx_single_ffmpeg_pass(
 
     monkeypatch.setattr(audio_module, "run_ffmpeg", counting_run_ffmpeg)
     info = normalize_sfx(source, tmp_path / "normalized.wav")
-    assert calls["count"] == 1
+    # v0.6: decode + medição linear + passe final + medição final (>= 3 passes).
+    assert calls["count"] >= 3
     assert info.lufs is None or math.isfinite(info.lufs)
     assert info.peak_db is None or math.isfinite(info.peak_db)
 
