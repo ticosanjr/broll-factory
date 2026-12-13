@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from broll_factory import __version__
 from broll_factory.api.server import create_app
 from broll_factory.config import Settings
 from broll_factory.db import AssetCreate, AssetNotFoundError, AssetRepository
@@ -137,7 +138,7 @@ def test_health_and_root_ui(env: EnvTuple) -> None:
     _settings, _repo, _engine, _pipe, client = env
     health = client.get("/api/health")
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "version": "0.1.0"}
+    assert health.json() == {"status": "ok", "version": __version__}
 
     root = client.get("/")
     assert root.status_code == 200
@@ -201,7 +202,9 @@ def test_search_endpoint(
         repo.set_status(asset_id, "approved")
         engine.index_asset(asset_id)
 
-    response = client.post("/api/search", json={"query": "red", "limit": 5})
+    response = client.post(
+        "/api/search", json={"query": "red", "limit": 5, "min_score": 0.0}
+    )
     assert response.status_code == 200
     hits = response.json()
     assert hits[0]["asset_id"] == red

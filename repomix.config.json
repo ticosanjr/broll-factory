@@ -12,6 +12,7 @@
     "pyproject.toml",
     "README.md",
     "PLANO.md",
+    "PLANO_V2.md",
     "repomix.config.json",
     ".env.example",
     ".gitignore"

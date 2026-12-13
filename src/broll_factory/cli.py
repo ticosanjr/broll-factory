@@ -12,12 +12,28 @@ from pydantic import ValidationError
 
 from broll_factory.config import Settings
 from broll_factory.db import AssetRepository, normalize_tag
+from broll_factory.doctor import run_doctor
 from broll_factory.extractors.tweet import TweetData, download_image_as_data_uri
+from broll_factory.extractors.video import search_youtube_urls
 from broll_factory.pipeline.ingest import IngestPipeline
+from broll_factory.pipeline.maintenance import (
+    backup_database,
+    garbage_collect,
+    reindex_embeddings,
+)
+from broll_factory.pipeline.matcher import (
+    group_cues_into_windows,
+    match_cues,
+    parse_srt,
+)
 from broll_factory.render.renderer import (
+    HeadlineCardPayload,
+    QuoteCardPayload,
     RenderOptions,
     Site3DPayload,
     TweetCardPayload,
+    render_headline_card,
+    render_quote_card,
     render_site_3d,
     render_tweet_card,
 )
@@ -263,14 +279,26 @@ def _cmd_search(args: argparse.Namespace) -> int:
         return 2
     try:
         tags = _validate_tags(list(args.tag or []))
+        prefer_tags = _validate_tags(list(getattr(args, "prefer_tag", []) or []))
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
     settings = _settings_from_args(args)
     repo = _build_repo(settings)
     engine = _build_engine(settings, repo)
+    resolved_min_score = (
+        settings.min_search_score
+        if getattr(args, "min_score", None) is None
+        else float(args.min_score)
+    )
     try:
-        hits = engine.search(query, tags=tags or None, limit=int(args.limit))
+        hits = engine.search(
+            query,
+            tags=tags or None,
+            prefer_tags=prefer_tags or None,
+            min_score=resolved_min_score,
+            limit=int(args.limit),
+        )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -285,6 +313,206 @@ def _cmd_search(args: argparse.Namespace) -> int:
             print(f"#{hit.asset_id} score={hit.score:.4f} {file_path}")
         if not hits:
             print("nenhum resultado")
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    report = run_doctor(settings)
+    if getattr(args, "json", False):
+        print(report.model_dump_json())
+    else:
+        for check in report.checks:
+            line = f"[{check.status}] {check.name}: {check.detail}"
+            if check.fix_hint:
+                line += f" (fix: {check.fix_hint})"
+            print(line)
+        print(f"ok: {report.ok}")
+    return 0 if report.ok else 1
+
+
+def _cmd_discover(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    try:
+        videos = search_youtube_urls(
+            str(args.query),
+            max_results=int(args.max_results),
+            min_duration_sec=float(args.min_sec),
+            max_duration_sec=float(args.max_sec),
+            cookies_file=settings.ytdlp_cookies_file,
+            js_runtime=settings.ytdlp_js_runtime,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        print(f"erro na descoberta: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps([video.model_dump(mode="json") for video in videos], ensure_ascii=False))
+    else:
+        for video in videos:
+            duration = f"{video.duration_sec:.0f}s" if video.duration_sec is not None else "?"
+            print(f"{video.url} · {duration} · {video.channel} · {video.title}")
+        if not videos:
+            print("nenhum vídeo encontrado")
+    return 0
+
+
+def _cmd_match_script(args: argparse.Namespace) -> int:
+    srt_path = Path(args.srt)
+    if not srt_path.exists():
+        print(f"arquivo SRT não encontrado: {srt_path}", file=sys.stderr)
+        return 1
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    engine = _build_engine(settings, repo)
+    resolved_min_score = (
+        settings.min_search_score
+        if getattr(args, "min_score", None) is None
+        else float(args.min_score)
+    )
+    try:
+        cues = group_cues_into_windows(
+            parse_srt(srt_path.read_text(encoding="utf-8-sig")),
+            min_window_sec=float(args.min_window),
+            max_window_sec=float(args.max_window),
+        )
+        plan = match_cues(
+            cues,
+            engine,
+            min_score=resolved_min_score,
+            allow_intra_video_reuse=bool(args.allow_reuse),
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"erro ao montar plano: {exc}", file=sys.stderr)
+        return 1
+    payload = plan.model_dump(mode="json")
+    if getattr(args, "out", None):
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(str(out_path))
+    elif getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(
+            f"matched: {plan.matched_count}/{plan.total_cues} "
+            f"(gaps: {plan.gap_count}, cobertura: {plan.coverage_ratio:.2f})"
+        )
+    return 0
+
+
+def _cmd_render_headline(args: argparse.Namespace) -> int:
+    json_path = Path(args.json)
+    output_path = Path(args.out)
+    if not json_path.exists():
+        print(f"arquivo JSON não encontrado: {json_path}", file=sys.stderr)
+        return 1
+    try:
+        payload = HeadlineCardPayload.model_validate_json(
+            json_path.read_text(encoding="utf-8")
+        )
+    except (OSError, ValidationError, ValueError) as exc:
+        print(f"JSON de headline inválido: {exc}", file=sys.stderr)
+        return 1
+    settings = _settings_from_args(args)
+    try:
+        if payload.image_data_uri:
+            payload = payload.model_copy(
+                update={"image_data_uri": download_image_as_data_uri(payload.image_data_uri)}
+            )
+        render_headline_card(
+            payload,
+            output_path,
+            RenderOptions(
+                duration_sec=float(args.duration),
+                alpha=bool(args.alpha),
+                encoder=settings.video_encoder,
+            ),
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"erro ao renderizar headline: {exc}", file=sys.stderr)
+        return 1
+    print(str(output_path))
+    return 0
+
+
+def _cmd_render_quote(args: argparse.Namespace) -> int:
+    json_path = Path(args.json)
+    output_path = Path(args.out)
+    if not json_path.exists():
+        print(f"arquivo JSON não encontrado: {json_path}", file=sys.stderr)
+        return 1
+    try:
+        payload = QuoteCardPayload.model_validate_json(
+            json_path.read_text(encoding="utf-8")
+        )
+    except (OSError, ValidationError, ValueError) as exc:
+        print(f"JSON de quote inválido: {exc}", file=sys.stderr)
+        return 1
+    settings = _settings_from_args(args)
+    try:
+        render_quote_card(
+            payload,
+            output_path,
+            RenderOptions(
+                duration_sec=float(args.duration),
+                alpha=bool(args.alpha),
+                encoder=settings.video_encoder,
+            ),
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"erro ao renderizar quote: {exc}", file=sys.stderr)
+        return 1
+    print(str(output_path))
+    return 0
+
+
+def _cmd_reindex(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    engine = _build_engine(settings, repo)
+    report = reindex_embeddings(repo, engine, force=bool(args.force))
+    if getattr(args, "json", False):
+        print(report.model_dump_json())
+    else:
+        print(f"indexed: {report.indexed} skipped: {report.skipped} errors: {len(report.errors)}")
+        for asset_id, message in report.errors:
+            print(f"#{asset_id}: {message}", file=sys.stderr)
+    return 0
+
+
+def _cmd_gc(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    settings.ensure_dirs()
+    repo = _build_repo(settings)
+    report = garbage_collect(settings, repo, dry_run=not bool(args.apply))
+    if getattr(args, "json", False):
+        print(report.model_dump_json())
+    else:
+        print(
+            f"dry_run={report.dry_run} orphan_db_rows={len(report.orphan_db_rows)} "
+            f"orphan_media_files={len(report.orphan_media_files)} "
+            f"orphan_thumb_files={len(report.orphan_thumb_files)} "
+            f"tmp_files_removed={report.tmp_files_removed}"
+        )
+    return 0
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    if settings.db_path is None:
+        print("db_path não configurado", file=sys.stderr)
+        return 1
+    try:
+        dest = backup_database(settings.db_path, Path(args.out))
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"erro no backup: {exc}", file=sys.stderr)
+        return 1
+    print(str(dest))
     return 0
 
 
@@ -374,9 +602,75 @@ def build_parser() -> argparse.ArgumentParser:
     p_search = subparsers.add_parser("search", parents=[common], help="busca semântica")
     p_search.add_argument("query")
     p_search.add_argument("--tag", action="append", default=[])
+    p_search.add_argument("--prefer-tag", action="append", default=[], dest="prefer_tag")
+    p_search.add_argument("--min-score", type=float, default=None)
     p_search.add_argument("--limit", type=int, default=5)
     p_search.add_argument("--json", action="store_true")
     p_search.set_defaults(handler=_cmd_search)
+
+    p_doctor = subparsers.add_parser(
+        "doctor", parents=[common], help="diagnóstico de ambiente"
+    )
+    p_doctor.add_argument("--json", action="store_true")
+    p_doctor.set_defaults(handler=_cmd_doctor)
+
+    p_discover = subparsers.add_parser(
+        "discover", parents=[common], help="descobrir vídeos no YouTube"
+    )
+    p_discover.add_argument("query")
+    p_discover.add_argument("--max-results", type=int, default=5)
+    p_discover.add_argument("--min-sec", type=float, default=120.0)
+    p_discover.add_argument("--max-sec", type=float, default=7200.0)
+    p_discover.add_argument("--json", action="store_true")
+    p_discover.set_defaults(handler=_cmd_discover)
+
+    p_match = subparsers.add_parser(
+        "match-script", parents=[common], help="casar roteiro SRT com B-rolls"
+    )
+    p_match.add_argument("--srt", required=True)
+    p_match.add_argument("--min-score", type=float, default=None)
+    p_match.add_argument("--min-window", type=float, default=2.0)
+    p_match.add_argument("--max-window", type=float, default=8.0)
+    p_match.add_argument("--allow-reuse", action="store_true")
+    p_match.add_argument("--out", default=None)
+    p_match.add_argument("--json", action="store_true")
+    p_match.set_defaults(handler=_cmd_match_script)
+
+    p_headline = subparsers.add_parser(
+        "render-headline", parents=[common], help="renderizar headline de JSON local"
+    )
+    p_headline.add_argument("--json", required=True, dest="json")
+    p_headline.add_argument("--out", required=True)
+    p_headline.add_argument("--alpha", action="store_true")
+    p_headline.add_argument("--duration", type=float, default=5.0)
+    p_headline.set_defaults(handler=_cmd_render_headline)
+
+    p_quote = subparsers.add_parser(
+        "render-quote", parents=[common], help="renderizar quote de JSON local"
+    )
+    p_quote.add_argument("--json", required=True, dest="json")
+    p_quote.add_argument("--out", required=True)
+    p_quote.add_argument("--alpha", action="store_true")
+    p_quote.add_argument("--duration", type=float, default=5.0)
+    p_quote.set_defaults(handler=_cmd_render_quote)
+
+    p_reindex = subparsers.add_parser(
+        "reindex", parents=[common], help="reindexar embeddings"
+    )
+    p_reindex.add_argument("--force", action="store_true")
+    p_reindex.add_argument("--json", action="store_true")
+    p_reindex.set_defaults(handler=_cmd_reindex)
+
+    p_gc = subparsers.add_parser(
+        "gc", parents=[common], help="coleta de lixo (dry-run sem --apply)"
+    )
+    p_gc.add_argument("--apply", action="store_true")
+    p_gc.add_argument("--json", action="store_true")
+    p_gc.set_defaults(handler=_cmd_gc)
+
+    p_backup = subparsers.add_parser("backup", parents=[common], help="backup do SQLite")
+    p_backup.add_argument("--out", required=True)
+    p_backup.set_defaults(handler=_cmd_backup)
 
     p_serve = subparsers.add_parser("serve", parents=[common], help="API + UI local")
     p_serve.add_argument("--host", default=None)

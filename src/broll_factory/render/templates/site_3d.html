@@ -78,6 +78,7 @@
   var viewportEl = null;
   var shineEl = null;
   var windowEl = null;
+  var cameraPreset = "tilt_left";
 
   function clamp01(value) {
     if (!isFinite(value)) { return 0; }
@@ -104,6 +105,8 @@
 
   window.__initTemplate = async function (payload) {
     state = payload || {};
+    var presets = ["tilt_left", "tilt_right", "zoom_in", "zoom_out"];
+    cameraPreset = presets.indexOf(state.camera_preset) >= 0 ? state.camera_preset : "tilt_left";
     document.body.className = state.alpha === true ? "alpha" : "";
     windowEl = document.getElementById("window");
     viewportEl = document.getElementById("viewport");
@@ -142,6 +145,24 @@
     var scrollable = Math.max(0, imageHeight - viewportHeight);
     var offset = scrollable * pct;
     shotEl.style.transform = "translateY(" + (-offset).toFixed(2) + "px)";
+    var baseTiltY = finiteNumber(state.tilt_y_deg, -12.0);
+    var baseTiltX = finiteNumber(state.tilt_x_deg, 6.0);
+    var tiltY = baseTiltY;
+    var scale = 1.0;
+    if (cameraPreset === "tilt_left") {
+      tiltY = baseTiltY - 6 + 12 * eased;
+    } else if (cameraPreset === "tilt_right") {
+      tiltY = baseTiltY + 6 - 12 * eased;
+    } else if (cameraPreset === "zoom_in") {
+      scale = 1.0 + 0.06 * eased;
+    } else if (cameraPreset === "zoom_out") {
+      scale = 1.06 - 0.06 * eased;
+    }
+    if (windowEl) {
+      windowEl.style.transform =
+        "rotateY(" + tiltY.toFixed(3) + "deg) rotateX(" + baseTiltX.toFixed(3) + "deg)" +
+        " scale(" + scale.toFixed(5) + ")";
+    }
     if (shineEl) {
       var shineX = -60 + 120 * eased;
       shineEl.style.transform = "translateX(" + shineX.toFixed(2) + "%)";

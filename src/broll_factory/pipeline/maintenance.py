@@ -1,0 +1,170 @@
+"""Manutenção do banco: reindex de embeddings, GC de órfãos e backup."""
+
+from __future__ import annotations
+
+import contextlib
+import shutil
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from broll_factory.config import Settings
+from broll_factory.db import AssetRepository
+from broll_factory.search.embedder import SemanticSearchEngine
+
+
+class ReindexReport(BaseModel):
+    """Resultado de uma reindexação em lote."""
+
+    indexed: int = 0
+    skipped: int = 0
+    errors: list[tuple[int, str]] = Field(default_factory=list)
+
+
+class GcReport(BaseModel):
+    """Resultado da coleta de lixo (órfãos e resíduos temporários)."""
+
+    dry_run: bool = True
+    orphan_db_rows: list[int] = Field(default_factory=list)
+    orphan_media_files: list[str] = Field(default_factory=list)
+    orphan_thumb_files: list[str] = Field(default_factory=list)
+    tmp_files_removed: int = 0
+
+
+def reindex_embeddings(
+    repo: AssetRepository,
+    search_engine: SemanticSearchEngine,
+    force: bool = False,
+) -> ReindexReport:
+    """Indexa assets inbox/approved sem embedding válido (ou todos se force)."""
+    report = ReindexReport()
+    try:
+        existing_rows = repo.load_embeddings(status=None)
+    except TypeError:
+        existing_rows = repo.load_embeddings()
+    existing_models: dict[int, str] = {
+        int(row.asset_id): str(row.model_id) for row in existing_rows
+    }
+    assets = [
+        *repo.list_assets(status="inbox", limit=100000),
+        *repo.list_assets(status="approved", limit=100000),
+    ]
+    assets.sort(key=lambda asset: int(asset.id))
+    wanted_model = str(search_engine.embedder.model_id)
+    for asset in assets:
+        current_model = existing_models.get(int(asset.id))
+        needs_index = bool(force) or current_model != wanted_model
+        if not needs_index:
+            report.skipped += 1
+            continue
+        try:
+            search_engine.index_asset(int(asset.id))
+            report.indexed += 1
+        except Exception as exc:
+            report.errors.append((int(asset.id), str(exc)))
+    return report
+
+
+def _resolved(path: Path) -> str:
+    return str(Path(path).resolve())
+
+
+def _files_under(directory: Path) -> list[Path]:
+    if not directory.exists() or not directory.is_dir():
+        return []
+    return sorted(
+        (entry for entry in directory.rglob("*") if entry.is_file()),
+        key=lambda entry: str(entry),
+    )
+
+
+def _settings_dir(settings: Settings, field: str, fallback: str) -> Path:
+    value = getattr(settings, field, None)
+    return Path(value) if value is not None else settings.data_dir / fallback
+
+
+def garbage_collect(
+    settings: Settings, repo: AssetRepository, dry_run: bool = True
+) -> GcReport:
+    """Reporta (e opcionalmente remove) órfãos de banco/disco e resíduos tmp."""
+    media_dir = _settings_dir(settings, "media_dir", "media")
+    thumb_dir = _settings_dir(settings, "thumb_dir", "thumbs")
+    tmp_dir = _settings_dir(settings, "tmp_dir", "tmp")
+
+    all_assets = repo.list_assets(status=None, limit=100000)
+    orphan_db_rows = [
+        int(asset.id)
+        for asset in all_assets
+        if not Path(asset.file_path).exists()
+    ]
+    referenced_media = {_resolved(Path(asset.file_path)) for asset in all_assets}
+    referenced_thumbs = {
+        _resolved(Path(asset.thumb_path))
+        for asset in all_assets
+        if asset.thumb_path is not None
+    }
+    orphan_media = [
+        path
+        for path in _files_under(media_dir)
+        if _resolved(path) not in referenced_media
+    ]
+    orphan_thumbs = [
+        path
+        for path in _files_under(thumb_dir)
+        if _resolved(path) not in referenced_thumbs
+    ]
+    tmp_files = _files_under(tmp_dir)
+
+    tmp_removed = 0
+    if not dry_run:
+        for path in orphan_media:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        for path in orphan_thumbs:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        for asset_id in orphan_db_rows:
+            repo.delete_asset(int(asset_id))
+        if tmp_dir.exists() and tmp_dir.is_dir():
+            for entry in sorted(tmp_dir.iterdir(), key=lambda item: str(item)):
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                elif entry.is_file():
+                    with contextlib.suppress(OSError):
+                        entry.unlink(missing_ok=True)
+            tmp_removed = len(tmp_files)
+
+    return GcReport(
+        dry_run=bool(dry_run),
+        orphan_db_rows=orphan_db_rows,
+        orphan_media_files=[str(path) for path in orphan_media],
+        orphan_thumb_files=[str(path) for path in orphan_thumbs],
+        tmp_files_removed=tmp_removed,
+    )
+
+
+def backup_database(db_path: Path, dest_path: Path) -> Path:
+    """Cópia online e consistente do SQLite via ``Connection.backup``."""
+    source = Path(db_path)
+    destination = Path(dest_path)
+    if not source.exists():
+        raise FileNotFoundError(f"banco de origem não encontrado: {source}")
+    if destination.resolve() == source.resolve():
+        raise ValueError("destino do backup não pode ser o próprio banco")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(str(source))) as source_conn, closing(
+        sqlite3.connect(str(destination))
+    ) as dest_conn:
+        source_conn.backup(dest_conn)
+    return destination
+
+
+__all__ = [
+    "GcReport",
+    "ReindexReport",
+    "backup_database",
+    "garbage_collect",
+    "reindex_embeddings",
+]

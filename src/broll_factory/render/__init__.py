@@ -1,21 +1,41 @@
 """Renderização determinística HTML → vídeo (Playwright)."""
 
 from broll_factory.render.renderer import (
+    HeadlineCardPayload,
+    QuoteCardPayload,
+    RenderJob,
+    RenderJobResult,
     RenderOptions,
     RenderTemplateError,
     Site3DPayload,
+    SiteCameraPreset,
+    TweetCameraPreset,
     TweetCardPayload,
+    render_batch_parallel,
+    render_headline_card,
     render_html_template,
+    render_preview_png,
+    render_quote_card,
     render_site_3d,
     render_tweet_card,
 )
 
 __all__ = [
+    "HeadlineCardPayload",
+    "QuoteCardPayload",
+    "RenderJob",
+    "RenderJobResult",
     "RenderOptions",
     "RenderTemplateError",
     "Site3DPayload",
+    "SiteCameraPreset",
+    "TweetCameraPreset",
     "TweetCardPayload",
+    "render_batch_parallel",
+    "render_headline_card",
     "render_html_template",
+    "render_preview_png",
+    "render_quote_card",
     "render_site_3d",
     "render_tweet_card",
 ]

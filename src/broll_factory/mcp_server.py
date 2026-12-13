@@ -12,6 +12,11 @@ except ImportError:  # mcp >= 2 renomeou FastMCP para MCPServer
 from broll_factory.config import Settings
 from broll_factory.db import AssetRecord, AssetRepository
 from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
+from broll_factory.pipeline.matcher import (
+    group_cues_into_windows,
+    match_cues,
+    parse_srt,
+)
 from broll_factory.search.embedder import (
     Embedder,
     SemanticSearchEngine,
@@ -134,6 +139,13 @@ def _hit_to_dict(hit: Any) -> dict[str, object] | None:
         base: dict[str, object] = {
             "id": hit.get("asset_id", hit.get("id")),
             "score": float(score_value or 0.0),
+            "base_similarity": float(
+                hit.get(
+                    "base_similarity",
+                    hit.get("cosine_similarity", score_value),
+                )
+                or 0.0
+            ),
         }
         if isinstance(asset_obj, dict):
             base.update(_asset_to_dict(asset_obj))
@@ -155,7 +167,13 @@ def _hit_to_dict(hit: Any) -> dict[str, object] | None:
     score_obj = getattr(hit, "score", None)
     if score_obj is None:
         score_obj = getattr(hit, "final_score", 0.0)
-    result: dict[str, object] = {"score": float(score_obj or 0.0)}
+    base_obj = getattr(hit, "base_similarity", None)
+    if base_obj is None:
+        base_obj = getattr(hit, "cosine_similarity", score_obj)
+    result: dict[str, object] = {
+        "score": float(score_obj or 0.0),
+        "base_similarity": float(base_obj or 0.0),
+    }
     if asset is not None:
         result.update(_asset_to_dict(asset))
         result["score"] = float(score_obj or 0.0)
@@ -207,17 +225,61 @@ mcp = FastMCP("broll-factory")
 
 @mcp.tool()  # type: ignore[untyped-decorator]
 def search_broll(
-    query: str, tags: list[str] | None = None, limit: int = 5
+    query: str,
+    tags: list[str] | None = None,
+    prefer_tags: list[str] | None = None,
+    min_score: float | None = None,
+    limit: int = 5,
 ) -> list[dict[str, object]]:
-    """Busca B-rolls aprovados por relevância semântica anti-repetição."""
+    """Busca B-rolls aprovados; lista vazia quando nada atinge ``min_score``."""
     context = _resolve_context()
-    hits = context.search_engine.search(query, tags=tags, limit=limit)
+    resolved_min_score = (
+        context.settings.min_search_score
+        if min_score is None
+        else float(min_score)
+    )
+    hits = context.search_engine.search(
+        query,
+        tags=tags,
+        prefer_tags=prefer_tags,
+        min_score=resolved_min_score,
+        limit=limit,
+    )
     results: list[dict[str, object]] = []
     for hit in list(hits):
         mapped = _hit_to_dict(hit)
         if mapped is not None:
             results.append(mapped)
     return results
+
+
+@mcp.tool()  # type: ignore[untyped-decorator]
+def match_script_brolls(
+    srt_content: str,
+    min_score: float | None = None,
+    min_window_sec: float = 2.0,
+    max_window_sec: float = 8.0,
+    allow_intra_video_reuse: bool = False,
+) -> dict[str, object]:
+    """Casa um roteiro SRT com B-rolls locais e retorna o plano (com gaps)."""
+    context = _resolve_context()
+    resolved_min_score = (
+        context.settings.min_search_score
+        if min_score is None
+        else float(min_score)
+    )
+    cues = group_cues_into_windows(
+        parse_srt(srt_content),
+        min_window_sec=float(min_window_sec),
+        max_window_sec=float(max_window_sec),
+    )
+    plan = match_cues(
+        cues,
+        context.search_engine,
+        min_score=resolved_min_score,
+        allow_intra_video_reuse=bool(allow_intra_video_reuse),
+    )
+    return plan.model_dump(mode="json")
 
 
 @mcp.tool()  # type: ignore[untyped-decorator]
@@ -274,6 +336,7 @@ __all__ = [
     "configure_mcp",
     "ingest_urls",
     "list_entities",
+    "match_script_brolls",
     "mark_broll_used",
     "mcp",
     "repo",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -12,7 +12,13 @@ import numpy as np
 from pydantic import BaseModel, model_validator
 
 from broll_factory.config import Settings
-from broll_factory.db import AssetNotFoundError, AssetRecord, AssetRepository, AssetStatus
+from broll_factory.db import (
+    AssetNotFoundError,
+    AssetRecord,
+    AssetRepository,
+    AssetStatus,
+    normalize_tag,
+)
 
 _DEFAULT_MODEL_ID = "google/siglip-base-patch16-256-multilingual"
 EmbedDeviceChoice = Literal["auto", "cuda", "cpu"]
@@ -175,6 +181,7 @@ class SearchHit(BaseModel):
     asset_id: int
     score: float = 0.0
     cosine_similarity: float = 0.0
+    base_similarity: float = 0.0
     final_score: float | None = None
     penalty: float = 0.0
     asset: AssetRecord | None = None
@@ -188,6 +195,11 @@ class SearchHit(BaseModel):
             self.score = float(self.final_score)
         if "cosine_similarity" not in fields_set and "score" in fields_set:
             self.cosine_similarity = self.score
+        if "base_similarity" not in fields_set:
+            if "cosine_similarity" in fields_set:
+                self.base_similarity = self.cosine_similarity
+            elif "score" in fields_set:
+                self.base_similarity = self.score
         return self
 
     @property
@@ -209,6 +221,14 @@ def _align_timezone(value: datetime, reference: datetime) -> datetime:
             return value.replace(tzinfo=UTC)
         return value.astimezone(UTC)
     return value
+
+
+def _latest_datetime(first: datetime | None, second: datetime | None) -> datetime | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return max(first, _align_timezone(second, first))
 
 
 class SemanticSearchEngine:
@@ -251,6 +271,10 @@ class SemanticSearchEngine:
         recency_weight: float = 0.25,
         cooldown_hours: float = 168.0,
         now: datetime | None = None,
+        prefer_tags: Sequence[str] | None = None,
+        tag_boost: float = 0.12,
+        min_score: float = 0.0,
+        virtual_used_at: Mapping[int, datetime] | None = None,
     ) -> list[SearchHit]:
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query de busca não pode ser vazia")
@@ -260,6 +284,13 @@ class SemanticSearchEngine:
             raise ValueError("cooldown_hours deve ser > 0")
         if recency_weight < 0:
             raise ValueError("recency_weight deve ser >= 0")
+        if not (0.0 <= float(tag_boost) <= 0.5):
+            raise ValueError("tag_boost deve estar entre 0.0 e 0.5")
+        if not (-1.0 <= float(min_score) <= 1.0):
+            raise ValueError("min_score deve estar entre -1.0 e 1.0")
+        preferred_set: set[str] = set()
+        if prefer_tags:
+            preferred_set = {normalize_tag(tag) for tag in prefer_tags}
         if limit == 0:
             return []
         moment = now or datetime.now(UTC)
@@ -273,7 +304,9 @@ class SemanticSearchEngine:
         if query_vector.size == 0:
             return []
 
-        scored: list[tuple[float, bool, str, int, float, float, datetime | None]] = []
+        scored: list[
+            tuple[float, bool, str, int, float, float, AssetRecord | None]
+        ] = []
         for row in rows:
             if row.model_id != self.embedder.model_id:
                 continue
@@ -283,12 +316,25 @@ class SemanticSearchEngine:
             if int(row.dim) != int(asset_vector_raw.size):
                 continue
             asset_vector = _normalize_vector(asset_vector_raw)
-            cosine_sim = float(np.dot(query_vector, asset_vector))
-            last_used = row.last_used_at
-            if last_used is None:
+            base_sim = float(np.dot(query_vector, asset_vector))
+            if base_sim < float(min_score):
+                continue
+            asset = self.repo.get_asset(int(row.asset_id))
+            db_last_used = (
+                asset.last_used_at
+                if asset is not None and asset.last_used_at is not None
+                else row.last_used_at
+            )
+            virtual_last = (
+                virtual_used_at.get(int(row.asset_id))
+                if virtual_used_at is not None
+                else None
+            )
+            effective_last_used = _latest_datetime(db_last_used, virtual_last)
+            if effective_last_used is None:
                 penalty = 0.0
             else:
-                aligned_last = _align_timezone(last_used, moment)
+                aligned_last = _align_timezone(effective_last_used, moment)
                 aligned_now = _align_timezone(moment, aligned_last)
                 hours = max(
                     0.0, (aligned_now - aligned_last).total_seconds() / 3600.0
@@ -296,31 +342,36 @@ class SemanticSearchEngine:
                 penalty = float(
                     recency_weight * math.exp(-hours / float(cooldown_hours))
                 )
-            final_score = cosine_sim - penalty
+            boost = 0.0
+            if preferred_set:
+                asset_tags = set(asset.tags) if asset is not None else set()
+                matched_ratio = len(preferred_set & asset_tags) / len(preferred_set)
+                boost = float(tag_boost) * matched_ratio
+            final_score = base_sim + boost - penalty
             scored.append(
                 (
                     -final_score,
-                    last_used is not None,
-                    _normalized_iso(last_used),
+                    effective_last_used is not None,
+                    _normalized_iso(effective_last_used),
                     int(row.asset_id),
-                    cosine_sim,
+                    base_sim,
                     penalty,
-                    last_used,
+                    asset,
                 )
             )
         scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
         hits: list[SearchHit] = []
-        for neg_final, _unused, _iso, asset_id, cosine_sim, penalty, _last in scored[
+        for neg_final, _unused, _iso, asset_id, base_sim, penalty, asset in scored[
             : int(limit)
         ]:
             final_score = -neg_final
-            asset = self.repo.get_asset(asset_id)
             hits.append(
                 SearchHit(
                     asset_id=asset_id,
                     score=float(final_score),
-                    cosine_similarity=float(cosine_sim),
+                    cosine_similarity=float(base_sim),
+                    base_similarity=float(base_sim),
                     final_score=float(final_score),
                     penalty=float(penalty),
                     asset=asset,

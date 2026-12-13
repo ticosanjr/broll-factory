@@ -348,8 +348,9 @@ def _fake_download(
     start_sec: float | None = None,
     end_sec: float | None = None,
     max_height: int = 1080,
+    **kwargs: object,
 ) -> Path:
-    _ = (start_sec, end_sec, max_height)
+    _ = (start_sec, end_sec, max_height, kwargs)
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / "downloaded.mp4"

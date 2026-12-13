@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -410,13 +411,33 @@ def test_download_video_section_failure(
 
 
 def _synthetic_cuts_video(path: Path) -> Path:
+    # Padrões nítidos e distintos (dHash) por segmento: passam no filtro de
+    # qualidade da v0.2 Fase 2 mantendo os cortes de cena detectáveis.
+    yy, xx = np.mgrid[0:1080, 0:1920]
+    checker = np.where(
+        (((xx // 20 + yy // 20) % 2) == 0)[..., None],
+        np.array([220, 30, 30], dtype=np.uint8),
+        np.array([10, 10, 10], dtype=np.uint8),
+    ).astype(np.uint8)
+    rng = np.random.default_rng(7)
+    noise = rng.integers(0, 256, (1080, 1920, 3), dtype=np.uint8)
+    stripes = np.where(
+        (((xx // 30) % 2) == 0)[..., None],
+        np.array([30, 30, 220], dtype=np.uint8),
+        np.array([230, 200, 30], dtype=np.uint8),
+    ).astype(np.uint8)
+
+    def png_bytes(array: np.ndarray) -> bytes:
+        buffer = io.BytesIO()
+        Image.fromarray(array).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    frame_bytes = [png_bytes(checker), png_bytes(noise), png_bytes(stripes)]
+
     def frames() -> Iterator[bytes]:
-        colors = [(220, 30, 30), (30, 200, 30), (30, 30, 220)]
-        for color in colors:
+        for frame in frame_bytes:
             for _index in range(30):
-                buffer = io.BytesIO()
-                Image.new("RGB", (320, 180), color).save(buffer, format="PNG")
-                yield buffer.getvalue()
+                yield frame
 
     encode_png_stream(frames(), path, fps=10, encoder="libx264")
     return path

@@ -5,12 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 VideoEncoder = Literal["auto", "h264_nvenc", "libx264"]
 TweetProviderName = Literal["auto", "syndication", "twitterapi_io", "manual"]
 EmbedDevice = Literal["auto", "cuda", "cpu"]
+AlphaFormatChoice = Literal["mov", "webm"]
 
 
 class Settings(BaseSettings):
@@ -35,6 +36,27 @@ class Settings(BaseSettings):
     embed_device: EmbedDevice = "auto"
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8765, ge=1, le=65535)
+    ytdlp_cookies_file: Path | None = None
+    ytdlp_cookies_from_browser: str | None = None
+    ytdlp_js_runtime: str | None = None
+    default_alpha_format: AlphaFormatChoice = "mov"
+    min_search_score: float = Field(default=0.22, ge=0.0, le=1.0)
+
+    @field_validator("ytdlp_cookies_file", mode="before")
+    @classmethod
+    def _empty_cookies_file_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        if isinstance(value, Path) and str(value) == ".":
+            return None
+        return value
+
+    @field_validator("ytdlp_cookies_from_browser", "ytdlp_js_runtime", mode="before")
+    @classmethod
+    def _empty_optional_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @model_validator(mode="after")
     def _fill_derived_paths(self) -> Settings:
@@ -48,6 +70,20 @@ class Settings(BaseSettings):
             self.tmp_dir = self.data_dir / "tmp"
         if self.twitterapi_io_key is not None and not self.twitterapi_io_key.strip():
             self.twitterapi_io_key = None
+        if self.ytdlp_cookies_from_browser is not None and (
+            not self.ytdlp_cookies_from_browser.strip()
+        ):
+            self.ytdlp_cookies_from_browser = None
+        if self.ytdlp_js_runtime is not None and not self.ytdlp_js_runtime.strip():
+            self.ytdlp_js_runtime = None
+        if (
+            self.ytdlp_cookies_file is not None
+            and self.ytdlp_cookies_from_browser is not None
+        ):
+            raise ValueError(
+                "ytdlp_cookies_file e ytdlp_cookies_from_browser são "
+                "mutuamente exclusivos; configure apenas um deles"
+            )
         if self.tweet_provider == "twitterapi_io" and not self.twitterapi_io_key:
             raise ValueError(
                 "twitterapi_io_key é obrigatório quando "

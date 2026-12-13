@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import shutil
 import tempfile
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
+import numpy as np
 from pydantic import BaseModel, Field
 
 from broll_factory.config import Settings
@@ -87,6 +89,13 @@ def _merged_tags(mandatory: Sequence[str], extra_tags: Sequence[str]) -> list[st
     return list(dict.fromkeys(merged))
 
 
+def _validate_max_duplicate_sim(value: float | None) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not (0.0 < float(value) <= 1.0):
+        raise ValueError("max_duplicate_sim deve estar no intervalo (0.0, 1.0]")
+
+
 class IngestPipeline:
     """Converte URLs (X, YouTube/Facebook, sites) em assets no inbox."""
 
@@ -103,6 +112,40 @@ class IngestPipeline:
 
     # -- registro ----------------------------------------------------------
 
+    def _find_visual_duplicate(
+        self, candidate: Path | np.ndarray, max_duplicate_sim: float = 0.95
+    ) -> int | None:
+        """Maior similaridade (mesmo modelo) em inbox/approved, se >= limiar."""
+        _validate_max_duplicate_sim(float(max_duplicate_sim))
+        if self.embedder is None:
+            return None
+        if isinstance(candidate, np.ndarray):
+            vector = np.asarray(candidate, dtype=np.float32).reshape(-1)
+        else:
+            vector = np.asarray(
+                self.embedder.embed_image(Path(candidate)), dtype=np.float32
+            ).reshape(-1)
+        norm = float(np.linalg.norm(vector))
+        if norm > 0:
+            vector = (vector / norm).astype(np.float32)
+        best_id: int | None = None
+        best_sim = -2.0
+        for status in ("inbox", "approved"):
+            for row in self.repo.load_embeddings(status=status):
+                if row.model_id != self.embedder.model_id:
+                    continue
+                existing = np.frombuffer(row.vector, dtype=np.float32)
+                if existing.size != vector.size or int(row.dim) != int(existing.size):
+                    continue
+                existing_norm = float(np.linalg.norm(existing))
+                if existing_norm > 0:
+                    existing = (existing / existing_norm).astype(np.float32)
+                sim = float(np.dot(vector, existing))
+                if sim >= float(max_duplicate_sim) and sim > best_sim:
+                    best_sim = sim
+                    best_id = int(row.asset_id)
+        return best_id
+
     def _register_file(
         self,
         *,
@@ -112,6 +155,7 @@ class IngestPipeline:
         source_type: str,
         title: str,
         tags: Sequence[str],
+        max_duplicate_sim: float | None = None,
     ) -> AssetRecord:
         source_temp = Path(temp_file)
         if not source_temp.exists():
@@ -135,6 +179,18 @@ class IngestPipeline:
         info = probe_media(final_path)
         thumb_path = thumb_dir / f"{stem}.png"
         extract_middle_frame(final_path, thumb_path)
+        if self.embedder is not None and max_duplicate_sim is not None:
+            duplicate_id = self._find_visual_duplicate(
+                thumb_path, float(max_duplicate_sim)
+            )
+            if duplicate_id is not None:
+                existing_record = self.repo.get_asset(duplicate_id)
+                if existing_record is not None:
+                    with contextlib.suppress(OSError):
+                        final_path.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        thumb_path.unlink(missing_ok=True)
+                    return existing_record
         payload = AssetCreate(
             file_path=final_path,
             sha256=sha256,
@@ -170,9 +226,43 @@ class IngestPipeline:
         work_dir: Path,
         extra_tags: Sequence[str],
         alpha: bool,
+        prefer_tweet_video: bool = True,
+        max_duplicate_sim: float | None = 0.95,
     ) -> list[AssetRecord]:
         provider = resolve_tweet_provider(self.settings)
         tweet: TweetData = provider.fetch(url)
+        records: list[AssetRecord] = []
+        if tweet.has_video and prefer_tweet_video:
+            download_target = tweet.video_url or url
+            downloaded = download_video_section(
+                download_target,
+                work_dir / "tweet-video-download",
+                cookies_file=self.settings.ytdlp_cookies_file,
+                cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
+                js_runtime=self.settings.ytdlp_js_runtime,
+            )
+            normalized_temp = work_dir / "tweet_video_normalized.mp4"
+            normalize_video(
+                Path(downloaded),
+                normalized_temp,
+                encoder=self.settings.video_encoder,
+            )
+            video_tags = _merged_tags(
+                ["tipo:tweet-video", "uso:fullscreen"], extra_tags
+            )
+            records.append(
+                self._register_file(
+                    temp_file=normalized_temp,
+                    stem_hint=f"tweetvideo_{tweet.tweet_id}",
+                    source_url=url,
+                    source_type="video",
+                    title=(tweet.text or "")[:80],
+                    tags=video_tags,
+                    max_duplicate_sim=max_duplicate_sim,
+                )
+            )
+            if not alpha:
+                return records
         avatar_uri = (
             download_image_as_data_uri(tweet.avatar_url)
             if tweet.avatar_url
@@ -209,8 +299,10 @@ class IngestPipeline:
             source_type="tweet",
             title=(tweet.text or "")[:80],
             tags=tags,
+            max_duplicate_sim=max_duplicate_sim,
         )
-        return [record]
+        records.append(record)
+        return records
 
     def _ingest_website(
         self,
@@ -219,6 +311,7 @@ class IngestPipeline:
         extra_tags: Sequence[str],
         alpha: bool,
         include_ken_burns: bool,
+        max_duplicate_sim: float | None = 0.95,
     ) -> list[AssetRecord]:
         capture_dir = work_dir / "capture"
         capture_dir.mkdir(parents=True, exist_ok=True)
@@ -251,6 +344,7 @@ class IngestPipeline:
                 source_type="website",
                 title=title or url,
                 tags=site_tags,
+                max_duplicate_sim=max_duplicate_sim,
             )
         ]
         if include_ken_burns:
@@ -276,6 +370,7 @@ class IngestPipeline:
                         source_type="image",
                         title=image_path.stem,
                         tags=ken_tags,
+                        max_duplicate_sim=max_duplicate_sim,
                     )
                 )
         return records
@@ -288,6 +383,7 @@ class IngestPipeline:
         alpha: bool,
         start_sec: float | None,
         end_sec: float | None,
+        max_duplicate_sim: float | None = 0.95,
     ) -> list[AssetRecord]:
         download_dir = work_dir / "download"
         downloaded = download_video_section(
@@ -295,6 +391,9 @@ class IngestPipeline:
             download_dir,
             start_sec=start_sec,
             end_sec=end_sec,
+            cookies_file=self.settings.ytdlp_cookies_file,
+            cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
+            js_runtime=self.settings.ytdlp_js_runtime,
         )
         normalized_temp = work_dir / "video_normalized.mp4"
         normalize_video(
@@ -311,6 +410,7 @@ class IngestPipeline:
             source_type="video",
             title=Path(downloaded).stem,
             tags=tags,
+            max_duplicate_sim=max_duplicate_sim,
         )
         return [record]
 
@@ -324,7 +424,10 @@ class IngestPipeline:
         start_sec: float | None = None,
         end_sec: float | None = None,
         include_ken_burns: bool = False,
+        prefer_tweet_video: bool = True,
+        max_duplicate_sim: float | None = 0.95,
     ) -> list[AssetRecord]:
+        _validate_max_duplicate_sim(max_duplicate_sim)
         kind = classify_url(url)
         # Valida tags extras antes de qualquer trabalho custoso (fail-fast).
         _merged_tags([], list(extra_tags))
@@ -332,7 +435,12 @@ class IngestPipeline:
         try:
             if kind == "tweet":
                 return self._ingest_tweet(
-                    url, work_dir, list(extra_tags), bool(alpha)
+                    url,
+                    work_dir,
+                    list(extra_tags),
+                    bool(alpha),
+                    prefer_tweet_video=bool(prefer_tweet_video),
+                    max_duplicate_sim=max_duplicate_sim,
                 )
             if kind == "website":
                 return self._ingest_website(
@@ -341,6 +449,7 @@ class IngestPipeline:
                     list(extra_tags),
                     bool(alpha),
                     bool(include_ken_burns),
+                    max_duplicate_sim=max_duplicate_sim,
                 )
             return self._ingest_video(
                 url,
@@ -349,6 +458,7 @@ class IngestPipeline:
                 bool(alpha),
                 start_sec,
                 end_sec,
+                max_duplicate_sim=max_duplicate_sim,
             )
         finally:
             self._cleanup_dir(work_dir)
@@ -360,7 +470,9 @@ class IngestPipeline:
         max_clips: int = 30,
         auto_approve: bool = False,
         extra_tags: Sequence[str] = (),
+        max_duplicate_sim: float | None = 0.95,
     ) -> list[AssetRecord]:
+        _validate_max_duplicate_sim(max_duplicate_sim)
         entity_tag = normalize_tag(f"ent:{entity_slug}")
         mandatory = [entity_tag, "tipo:footage", "uso:fullscreen"]
         tags = _merged_tags(mandatory, list(extra_tags))
@@ -378,6 +490,9 @@ class IngestPipeline:
                         download_dir,
                         start_sec=None,
                         end_sec=None,
+                        cookies_file=self.settings.ytdlp_cookies_file,
+                        cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
+                        js_runtime=self.settings.ytdlp_js_runtime,
                     )
                 )
                 source_url = str(url_or_path)
@@ -398,6 +513,7 @@ class IngestPipeline:
                     source_type="video",
                     title=f"{entity_slug} clip {index}",
                     tags=tags,
+                    max_duplicate_sim=max_duplicate_sim,
                 )
                 if auto_approve and record.status != "approved":
                     record = self.repo.set_status(record.id, "approved")
@@ -414,6 +530,8 @@ class IngestPipeline:
         start_sec: float | None = None,
         end_sec: float | None = None,
         include_ken_burns: bool = False,
+        prefer_tweet_video: bool = True,
+        max_duplicate_sim: float | None = 0.95,
     ) -> BatchIngestReport:
         report = BatchIngestReport()
         for url in list(urls):
@@ -425,6 +543,8 @@ class IngestPipeline:
                     start_sec=start_sec,
                     end_sec=end_sec,
                     include_ken_burns=bool(include_ken_burns),
+                    prefer_tweet_video=bool(prefer_tweet_video),
+                    max_duplicate_sim=max_duplicate_sim,
                 )
                 report.created.extend(records)
             except Exception as exc:

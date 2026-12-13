@@ -5,7 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Literal
 
@@ -20,6 +21,8 @@ from broll_factory.media.ffmpeg import (
 )
 
 TweetTheme = Literal["dark", "light"]
+TweetCameraPreset = Literal["center", "pan_left", "pan_right", "zoom_in", "zoom_out"]
+SiteCameraPreset = Literal["tilt_left", "tilt_right", "zoom_in", "zoom_out"]
 
 
 class RenderTemplateError(RuntimeError):
@@ -40,6 +43,7 @@ class TweetCardPayload(BaseModel):
     likes: int | None = None
     retweets: int | None = None
     theme: TweetTheme = "dark"
+    camera_preset: TweetCameraPreset = "zoom_in"
     alpha: bool = False
 
 
@@ -53,6 +57,34 @@ class Site3DPayload(BaseModel):
     scroll_end_pct: float = 0.65
     tilt_x_deg: float = 6.0
     tilt_y_deg: float = -12.0
+    camera_preset: SiteCameraPreset = "tilt_left"
+    alpha: bool = False
+
+
+class HeadlineCardPayload(BaseModel):
+    """Payload do template de manchete/artigo."""
+
+    source_name: str
+    headline: str
+    subtitle: str = ""
+    published_at: str = ""
+    highlight_phrase: str | None = None
+    image_data_uri: str | None = None
+    theme: TweetTheme = "dark"
+    camera_preset: TweetCameraPreset = "zoom_in"
+    alpha: bool = False
+
+
+class QuoteCardPayload(BaseModel):
+    """Payload do template de citação/comentário."""
+
+    quote: str
+    author: str
+    context: str = ""
+    source_label: str = ""
+    highlight_phrase: str | None = None
+    theme: TweetTheme = "dark"
+    camera_preset: TweetCameraPreset = "zoom_in"
     alpha: bool = False
 
 
@@ -71,6 +103,8 @@ class RenderOptions(BaseModel):
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
 _TWEET_TEMPLATE = _TEMPLATES_DIR / "tweet_card.html"
 _SITE_TEMPLATE = _TEMPLATES_DIR / "site_3d.html"
+_HEADLINE_TEMPLATE = _TEMPLATES_DIR / "headline_card.html"
+_QUOTE_TEMPLATE = _TEMPLATES_DIR / "quote_card.html"
 
 
 def _validate_options(options: RenderOptions) -> int:
@@ -273,19 +307,206 @@ def render_site_3d(
         "scroll_end_pct": float(payload.scroll_end_pct),
         "tilt_x_deg": float(payload.tilt_x_deg),
         "tilt_y_deg": float(payload.tilt_y_deg),
+        "camera_preset": payload.camera_preset,
         "alpha": effective_alpha,
     }
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
     return render_html_template(_SITE_TEMPLATE, data, Path(output_path), encode_options)
 
 
+def render_headline_card(
+    payload: HeadlineCardPayload,
+    output_path: Path,
+    options: RenderOptions | None = None,
+) -> MediaInfo:
+    """Renderiza um card de manchete (MP4 ou WebM/MOV com alpha)."""
+    resolved, effective_alpha = _effective_options(payload.alpha, options)
+    data: dict[str, object] = payload.model_dump(mode="json")
+    data["image_data_uri"] = _ensure_data_uri(payload.image_data_uri)
+    data["alpha"] = effective_alpha
+    encode_options = resolved.model_copy(update={"alpha": effective_alpha})
+    return render_html_template(
+        _HEADLINE_TEMPLATE, data, Path(output_path), encode_options
+    )
+
+
+def render_quote_card(
+    payload: QuoteCardPayload,
+    output_path: Path,
+    options: RenderOptions | None = None,
+) -> MediaInfo:
+    """Renderiza um card de citação (MP4 ou WebM/MOV com alpha)."""
+    resolved, effective_alpha = _effective_options(payload.alpha, options)
+    data: dict[str, object] = payload.model_dump(mode="json")
+    data["alpha"] = effective_alpha
+    encode_options = resolved.model_copy(update={"alpha": effective_alpha})
+    return render_html_template(
+        _QUOTE_TEMPLATE, data, Path(output_path), encode_options
+    )
+
+
+def render_preview_png(
+    template_path: Path,
+    payload: dict[str, object],
+    output_png: Path,
+    width: int = 1920,
+    height: int = 1080,
+    sample_t: float = 0.5,
+    alpha: bool = False,
+) -> Path:
+    """Gera um preview PNG único de um template em ``sample_t`` (barato)."""
+    if not (0.0 <= float(sample_t) <= 1.0):
+        raise ValueError("sample_t deve estar entre 0.0 e 1.0")
+    if int(width) <= 0 or int(height) <= 0:
+        raise ValueError("width e height devem ser > 0")
+    template = Path(template_path)
+    destination = Path(output_png)
+    if not template.exists():
+        raise FileNotFoundError(f"template não encontrado: {template}")
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RenderTemplateError(
+            "Playwright não instalado; instale com 'pip install playwright' "
+            "e 'playwright install chromium'"
+        ) from exc
+    payload_for_template: dict[str, object] = dict(payload)
+    payload_for_template.setdefault("alpha", bool(alpha))
+    payload_json = json.dumps(payload_for_template, ensure_ascii=False, default=str)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with sync_playwright() as driver:
+            try:
+                browser = driver.chromium.launch()
+            except Exception as exc:
+                raise RenderTemplateError(
+                    "falha ao iniciar o Chromium do Playwright; execute "
+                    "'playwright install chromium': " + str(exc)
+                ) from exc
+            try:
+                with browser.new_context(
+                    viewport={"width": int(width), "height": int(height)},
+                    device_scale_factor=1,
+                ) as context, context.new_page() as page:
+                    try:
+                        page.goto(template.resolve().as_uri(), wait_until="load")
+                        has_init = bool(
+                            page.evaluate(
+                                "typeof window.__initTemplate === 'function'"
+                            )
+                        )
+                        has_render = bool(
+                            page.evaluate(
+                                "typeof window.__renderFrame === 'function'"
+                            )
+                        )
+                        if not has_init or not has_render:
+                            raise RenderTemplateError(
+                                "template sem o contrato JS obrigatório "
+                                "(__initTemplate/__renderFrame): " + str(template)
+                            )
+                        init_result = page.evaluate(
+                            "(json) => window.__initTemplate(JSON.parse(json))",
+                            payload_json,
+                        )
+                        if init_result is not True:
+                            raise RenderTemplateError(
+                                "__initTemplate não retornou true: " + str(template)
+                            )
+                        page.evaluate(
+                            "([i, n]) => window.__renderFrame(i, n)",
+                            [int(float(sample_t) * 100), 101],
+                        )
+                        page.screenshot(
+                            path=str(destination),
+                            type="png",
+                            omit_background=bool(alpha),
+                        )
+                    except RenderTemplateError:
+                        raise
+                    except PlaywrightError as exc:
+                        raise RenderTemplateError(
+                            f"falha ao gerar preview de {template}: {exc}"
+                        ) from exc
+            finally:
+                browser.close()
+    except RenderTemplateError:
+        raise
+    return destination
+
+
+class RenderJob(BaseModel):
+    """Um job de renderização em lote."""
+
+    job_id: str
+    template_path: Path
+    payload: dict[str, object]
+    output_path: Path
+    options: RenderOptions
+
+
+class RenderJobResult(BaseModel):
+    """Resultado de um job (erro isolado por job, sem derrubar o lote)."""
+
+    job_id: str
+    output_path: Path
+    info: MediaInfo | None = None
+    error: str | None = None
+
+
+def _run_render_job(job_json: str) -> str:
+    """Executa um job serializado; top-level e picklable para spawn."""
+    job = RenderJob.model_validate_json(job_json)
+    try:
+        info = render_html_template(
+            job.template_path, job.payload, job.output_path, job.options
+        )
+        result = RenderJobResult(
+            job_id=job.job_id, output_path=job.output_path, info=info
+        )
+    except Exception as exc:
+        result = RenderJobResult(
+            job_id=job.job_id,
+            output_path=job.output_path,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+    return result.model_dump_json()
+
+
+def render_batch_parallel(
+    jobs: Sequence[RenderJob], max_workers: int = 2
+) -> list[RenderJobResult]:
+    """Renderiza jobs em paralelo por processo, preservando a ordem."""
+    if isinstance(max_workers, bool) or not (1 <= int(max_workers) <= 4):
+        raise ValueError("max_workers deve estar entre 1 e 4")
+    job_list = list(jobs)
+    job_jsons = [job.model_dump_json() for job in job_list]
+    if int(max_workers) == 1 or len(job_list) <= 1:
+        json_results = [_run_render_job(job_json) for job_json in job_jsons]
+    else:
+        with ProcessPoolExecutor(max_workers=int(max_workers)) as executor:
+            json_results = list(executor.map(_run_render_job, job_jsons))
+    return [RenderJobResult.model_validate_json(item) for item in json_results]
+
+
 __all__ = [
+    "HeadlineCardPayload",
+    "QuoteCardPayload",
+    "RenderJob",
+    "RenderJobResult",
     "RenderOptions",
     "RenderTemplateError",
     "Site3DPayload",
+    "SiteCameraPreset",
+    "TweetCameraPreset",
     "TweetCardPayload",
     "TweetTheme",
+    "render_batch_parallel",
+    "render_headline_card",
     "render_html_template",
+    "render_preview_png",
+    "render_quote_card",
     "render_site_3d",
     "render_tweet_card",
 ]

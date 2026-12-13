@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 import subprocess
 import sys
 from pathlib import Path
 from typing import cast
 
+from pydantic import BaseModel
+
 from broll_factory.media.ffmpeg import (
     MediaProcessingError,
     VideoEncoder,
+    extract_middle_frame,
     normalize_video,
     probe_media,
     require_binary,
 )
+from broll_factory.media.quality import evaluate_frame_quality, is_visual_duplicate
 
 EncoderArg = VideoEncoder
 
@@ -29,12 +34,47 @@ def _stderr_tail(text: str, limit: int = 4000) -> str:
     return cleaned[-limit:] if len(cleaned) > limit else cleaned
 
 
+class DiscoveredVideo(BaseModel):
+    """Vídeo encontrado via ``ytsearch`` (descoberta, ainda não baixado)."""
+
+    url: str
+    title: str = ""
+    duration_sec: float | None = None
+    channel: str = ""
+
+
+def _build_ytdlp_auth_args(
+    cookies_file: Path | None = None,
+    cookies_from_browser: str | None = None,
+    js_runtime: str | None = None,
+) -> list[str]:
+    """Monta as flags de cookies/JS-runtime do yt-dlp (DRY download/discover)."""
+    cookies_file_obj = Path(cookies_file) if cookies_file else None
+    browser = cookies_from_browser.strip() if cookies_from_browser else ""
+    runtime = js_runtime.strip() if js_runtime else ""
+    if cookies_file_obj is not None and browser:
+        raise ValueError(
+            "cookies_file e cookies_from_browser são mutuamente exclusivos"
+        )
+    args: list[str] = []
+    if cookies_file_obj is not None:
+        args += ["--cookies", str(cookies_file_obj)]
+    if browser:
+        args += ["--cookies-from-browser", browser]
+    if runtime:
+        args += ["--js-runtimes", runtime]
+    return args
+
+
 def download_video_section(
     url: str,
     output_dir: Path,
     start_sec: float | None = None,
     end_sec: float | None = None,
     max_height: int = 1080,
+    cookies_file: Path | None = None,
+    cookies_from_browser: str | None = None,
+    js_runtime: str | None = None,
 ) -> Path:
     """Baixa (trecho de) um vídeo com ``sys.executable -m yt_dlp``."""
     target_url = str(url).strip()
@@ -55,6 +95,16 @@ def download_video_section(
             f"intervalo inválido: start_sec={start_sec} end_sec={end_sec} "
             "(esperado 0 <= start_sec < end_sec)"
         )
+    cookies_path = Path(cookies_file) if cookies_file else None
+    if cookies_path is not None and not cookies_path.exists():
+        raise FileNotFoundError(
+            f"arquivo de cookies yt-dlp não encontrado: {cookies_path}"
+        )
+    auth_args = _build_ytdlp_auth_args(
+        cookies_path,
+        cookies_from_browser,
+        js_runtime,
+    )
     destination_dir = Path(output_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
     format_arg = (
@@ -74,6 +124,7 @@ def download_video_section(
         "--print",
         "after_move:filepath",
     ]
+    cmd += auth_args
     if start_sec is not None and end_sec is not None:
         cmd += [
             "--download-sections",
@@ -103,6 +154,112 @@ def download_video_section(
             "yt-dlp concluiu sem retornar o caminho do arquivo baixado"
         )
     return Path(lines[-1])
+
+
+def _discovered_from_entry(entry: dict[str, object]) -> DiscoveredVideo:
+    webpage_url = entry.get("webpage_url")
+    raw_url = entry.get("url")
+    entry_id = entry.get("id")
+    if isinstance(webpage_url, str) and webpage_url:
+        url = webpage_url
+    elif isinstance(raw_url, str) and raw_url.startswith(("http://", "https://")):
+        url = raw_url
+    elif isinstance(entry_id, str) and entry_id:
+        url = f"https://www.youtube.com/watch?v={entry_id}"
+    elif isinstance(raw_url, str) and raw_url:
+        url = f"https://www.youtube.com/watch?v={raw_url}"
+    else:
+        url = ""
+    duration_obj = entry.get("duration")
+    duration_sec: float | None = None
+    if isinstance(duration_obj, (int, float)) and not isinstance(duration_obj, bool):
+        duration_sec = float(duration_obj)
+    title_obj = entry.get("title")
+    channel_obj = entry.get("channel") or entry.get("uploader")
+    return DiscoveredVideo(
+        url=url,
+        title=title_obj if isinstance(title_obj, str) else "",
+        duration_sec=duration_sec,
+        channel=channel_obj if isinstance(channel_obj, str) else "",
+    )
+
+
+def search_youtube_urls(
+    query: str,
+    max_results: int = 5,
+    min_duration_sec: float | None = 120.0,
+    max_duration_sec: float | None = 7200.0,
+    cookies_file: Path | None = None,
+    js_runtime: str | None = None,
+) -> list[DiscoveredVideo]:
+    """Descobre vídeos via ``ytsearch`` (sem baixar), filtrando por duração."""
+    clean_query = str(query).strip()
+    if not clean_query:
+        raise ValueError("query de descoberta não pode ser vazia")
+    if not (1 <= int(max_results) <= 25):
+        raise ValueError("max_results deve estar entre 1 e 25")
+    if min_duration_sec is not None and min_duration_sec < 0:
+        raise ValueError("min_duration_sec deve ser >= 0")
+    if max_duration_sec is not None and max_duration_sec < 0:
+        raise ValueError("max_duration_sec deve ser >= 0")
+    if (
+        min_duration_sec is not None
+        and max_duration_sec is not None
+        and min_duration_sec > max_duration_sec
+    ):
+        raise ValueError("min_duration_sec deve ser <= max_duration_sec")
+    auth_args = _build_ytdlp_auth_args(cookies_file, None, js_runtime)
+    cmd = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "--flat-playlist",
+        "--dump-json",
+        *auth_args,
+        f"ytsearch{int(max_results)}:{clean_query}",
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VideoExtractionError(
+            f"falha ao executar yt-dlp para descoberta: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        raise VideoExtractionError(
+            f"yt-dlp falhou na descoberta (exit {result.returncode}): "
+            f"{_stderr_tail(result.stderr)}"
+        )
+    discovered: list[DiscoveredVideo] = []
+    for line_number, line in enumerate(result.stdout.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed: object = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise VideoExtractionError(
+                f"linha {line_number} do yt-dlp --dump-json não é JSON válido: {exc}"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise VideoExtractionError(
+                f"linha {line_number} do yt-dlp --dump-json não é um objeto JSON"
+            )
+        video = _discovered_from_entry(parsed)
+        if video.duration_sec is not None:
+            if min_duration_sec is not None and video.duration_sec < min_duration_sec:
+                continue
+            if max_duration_sec is not None and video.duration_sec > max_duration_sec:
+                continue
+        discovered.append(video)
+    return discovered
 
 
 def _timecode_seconds(value: object) -> float:
@@ -240,6 +397,11 @@ def slice_video_into_brolls(
     max_sec: float = 8.0,
     max_clips: int = 40,
     encoder: EncoderArg = "auto",
+    filter_quality: bool = True,
+    min_luma: float = 18.0,
+    max_luma: float = 240.0,
+    min_sharpness: float = 35.0,
+    max_dhash_distance: int = 6,
 ) -> list[Path]:
     """Fatia um vídeo em B-rolls normalizados 1920x1080/30 sem áudio."""
     source = Path(input_video)
@@ -252,6 +414,10 @@ def slice_video_into_brolls(
         raise ValueError("max_sec deve ser >= min_sec")
     if max_clips <= 0:
         raise ValueError("max_clips deve ser > 0")
+    if min_luma > max_luma:
+        raise ValueError("min_luma deve ser <= max_luma")
+    if int(max_dhash_distance) < 0:
+        raise ValueError("max_dhash_distance deve ser >= 0")
     destination_dir.mkdir(parents=True, exist_ok=True)
     info = probe_media(source)
     scenes = _detect_scene_intervals(source)
@@ -259,6 +425,7 @@ def slice_video_into_brolls(
         info.duration_sec, scenes, float(min_sec), float(max_sec), int(max_clips)
     )
     results: list[Path] = []
+    accepted_hashes: list[int] = []
     for index, (start_sec, end_sec) in enumerate(intervals, start=1):
         duration = end_sec - start_sec
         if duration <= 0:
@@ -271,12 +438,35 @@ def slice_video_into_brolls(
         finally:
             with contextlib.suppress(OSError):
                 segment_path.unlink(missing_ok=True)
+        if filter_quality:
+            thumb_path = destination_dir / f".clip_{index:03d}.quality.png"
+            try:
+                extract_middle_frame(output_path, thumb_path)
+                quality = evaluate_frame_quality(
+                    thumb_path,
+                    min_luma=float(min_luma),
+                    max_luma=float(max_luma),
+                    min_sharpness=float(min_sharpness),
+                )
+                duplicate = is_visual_duplicate(
+                    quality.dhash, accepted_hashes, int(max_dhash_distance)
+                )
+                if not quality.accepted or duplicate:
+                    with contextlib.suppress(OSError):
+                        output_path.unlink(missing_ok=True)
+                    continue
+                accepted_hashes.append(int(quality.dhash))
+            finally:
+                with contextlib.suppress(OSError):
+                    thumb_path.unlink(missing_ok=True)
         results.append(output_path)
     return results
 
 
 __all__ = [
+    "DiscoveredVideo",
     "VideoExtractionError",
     "download_video_section",
+    "search_youtube_urls",
     "slice_video_into_brolls",
 ]

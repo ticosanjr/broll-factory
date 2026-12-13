@@ -53,6 +53,8 @@ class TweetData(BaseModel):
     likes: int | None = None
     retweets: int | None = None
     source_url: str = ""
+    has_video: bool = False
+    video_url: str | None = None
 
 
 class TweetProvider(Protocol):
@@ -138,10 +140,109 @@ def _collect_media_urls(data: dict[str, object]) -> list[str]:
     entities: object = data.get("entities")
     if isinstance(entities, dict):
         collect(entities)
-    extended: object = data.get("extended_entities")
+    extended: object = data.get("extended_entities") or data.get("extendedEntities")
     if isinstance(extended, dict):
         collect(extended)
     return urls
+
+
+def _variant_candidates_from_item(item: dict[str, object]) -> list[dict[str, object]]:
+    candidates: list[dict[str, object]] = []
+    direct = item.get("video_url")
+    if isinstance(direct, str) and direct:
+        candidates.append(
+            {"url": direct, "content_type": "video/mp4", "bitrate": 0}
+        )
+    containers: list[object] = [item.get("video_info"), item.get("videoInfo"), item]
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        variants = container.get("variants")
+        if not isinstance(variants, list):
+            continue
+        for variant in variants:
+            if isinstance(variant, dict):
+                candidates.append(variant)
+    return candidates
+
+
+def _pick_best_mp4(candidates: list[dict[str, object]]) -> str | None:
+    mp4_candidates: list[tuple[int, str]] = []
+    for candidate in candidates:
+        url = candidate.get("url")
+        if not isinstance(url, str) or not url:
+            continue
+        content_type = candidate.get("content_type")
+        is_mp4_type = isinstance(content_type, str) and "mp4" in content_type.lower()
+        is_mp4_url = url.split("?")[0].lower().endswith(".mp4")
+        if is_mp4_type or is_mp4_url:
+            mp4_candidates.append((_as_int(candidate.get("bitrate")) or 0, url))
+    if not mp4_candidates:
+        return None
+    return max(mp4_candidates)[1]
+
+
+def _video_from_media_items(
+    items: list[object],
+) -> tuple[bool, str | None]:
+    has_video = False
+    candidates: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        media_type = item.get("type")
+        if media_type in ("video", "animated_gif"):
+            has_video = True
+            candidates.extend(_variant_candidates_from_item(item))
+    return has_video, _pick_best_mp4(candidates)
+
+
+def _media_items_from_container(container: object) -> list[object]:
+    if not isinstance(container, dict):
+        return []
+    media_obj = container.get("media")
+    if isinstance(media_obj, list):
+        return list(media_obj)
+    return []
+
+
+def _syndication_video_info(
+    data: dict[str, object],
+) -> tuple[bool, str | None]:
+    items: list[object] = []
+    video_obj = data.get("video")
+    if isinstance(video_obj, dict):
+        items.append({"type": "video", "video_info": video_obj})
+    media_details = data.get("mediaDetails")
+    if isinstance(media_details, list):
+        items.extend(media_details)
+    elif isinstance(media_details, dict):
+        items.append(media_details)
+    for key in ("entities", "extended_entities", "extendedEntities"):
+        items.extend(_media_items_from_container(data.get(key)))
+    top_media = data.get("media")
+    if isinstance(top_media, list):
+        items.extend(top_media)
+    return _video_from_media_items(items)
+
+
+def _twitterapi_video_info(raw: dict[str, object]) -> tuple[bool, str | None]:
+    items: list[object] = []
+    video_obj = raw.get("video")
+    if isinstance(video_obj, dict):
+        items.append({"type": "video", "video_info": video_obj})
+    direct_url = raw.get("video_url")
+    if isinstance(direct_url, str) and direct_url:
+        items.append({"type": "video", "video_url": direct_url})
+    for key in ("extendedEntities", "extended_entities", "entities"):
+        items.extend(_media_items_from_container(raw.get(key)))
+    media_details = raw.get("mediaDetails")
+    if isinstance(media_details, list):
+        items.extend(media_details)
+    top_media = raw.get("media")
+    if isinstance(top_media, list):
+        items.extend(top_media)
+    return _video_from_media_items(items)
 
 
 class SyndicationTweetProvider:
@@ -207,6 +308,7 @@ class SyndicationTweetProvider:
             )
         user = user_obj
         resolved_id = _as_str(data.get("id_str")) or tweet_id
+        has_video, video_url = _syndication_video_info(data)
         handle = _as_str(user.get("screen_name"))
         avatar = user.get("profile_image_url_https") or user.get("profile_image_url")
         return TweetData(
@@ -220,6 +322,8 @@ class SyndicationTweetProvider:
             media_urls=_collect_media_urls(data),
             likes=_as_int(data.get("favorite_count")),
             retweets=_as_int(data.get("retweet_count")),
+            has_video=has_video,
+            video_url=video_url,
             source_url=(
                 f"https://x.com/{handle}/status/{resolved_id}"
                 if handle
@@ -283,6 +387,7 @@ def _map_twitterapi_tweet(raw: dict[str, object], fallback_id: str) -> TweetData
         entities: object = raw.get("entities")
         if isinstance(entities, dict):
             media_urls = _collect_media_urls({"entities": entities})
+    has_video, video_url = _twitterapi_video_info(raw)
     source_url = _as_str(raw.get("url")) or _as_str(raw.get("source_url"))
     if not source_url:
         source_url = (
@@ -301,6 +406,8 @@ def _map_twitterapi_tweet(raw: dict[str, object], fallback_id: str) -> TweetData
         media_urls=media_urls,
         likes=likes,
         retweets=retweets,
+        has_video=has_video,
+        video_url=video_url,
         source_url=source_url,
     )
 

@@ -60,6 +60,7 @@
   var state = null;
   var cardEl = null;
   var markEl = null;
+  var cameraPreset = "zoom_in";
 
   function clamp01(value) {
     if (!isFinite(value)) { return 0; }
@@ -150,6 +151,8 @@
 
   window.__initTemplate = async function (payload) {
     state = payload || {};
+    var presets = ["center", "pan_left", "pan_right", "zoom_in", "zoom_out"];
+    cameraPreset = presets.indexOf(state.camera_preset) >= 0 ? state.camera_preset : "zoom_in";
     markEl = null;
     document.body.className = [
       state.theme === "light" ? "light" : "",
@@ -209,11 +212,25 @@
     var t = clamp01(Number(frameIndex) / Math.max(1, Number(totalFrames) - 1));
     var entry = easeOutBack(t / 0.15);
     var zoomProgress = easeInOut(clamp01((t - 0.15) / 0.85));
-    var scale = entry * (1.0 + 0.04 * zoomProgress);
+    var presetScale = 1.0;
+    var presetX = 0;
+    if (cameraPreset === "zoom_in") {
+      presetScale = 1.0 + 0.04 * zoomProgress;
+    } else if (cameraPreset === "zoom_out") {
+      presetScale = 1.06 - 0.06 * zoomProgress;
+    } else if (cameraPreset === "pan_left") {
+      presetScale = 1.04;
+      presetX = (0.5 - zoomProgress) * 96;
+    } else if (cameraPreset === "pan_right") {
+      presetScale = 1.04;
+      presetX = (zoomProgress - 0.5) * 96;
+    }
+    var scale = entry * presetScale;
     var translateY = (1 - clamp01(entry)) * 26;
     cardEl.style.opacity = String(clamp01(t / 0.1) * (t === 0 ? 0.25 : 1));
     cardEl.style.transform =
-      "translateY(" + translateY.toFixed(3) + "px) scale(" + scale.toFixed(5) + ")";
+      "translate(" + presetX.toFixed(3) + "px, " + translateY.toFixed(3) + "px)" +
+      " scale(" + scale.toFixed(5) + ")";
     if (markEl) {
       var highlightProgress = clamp01((t - 0.25) / 0.5);
       var pct = (highlightProgress * 100).toFixed(2) + "%";

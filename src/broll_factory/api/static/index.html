@@ -65,6 +65,32 @@
       <button type="button" id="tags-save">Salvar tags</button>
     </div>
 
+    <h2>Criar Manual (Tweet / Headline)</h2>
+    <input type="text" id="manual-author" placeholder="Autor do tweet">
+    <div style="height:8px"></div>
+    <input type="text" id="manual-handle" placeholder="@handle">
+    <div style="height:8px"></div>
+    <textarea id="manual-text" placeholder="Texto do tweet"></textarea>
+    <div style="height:8px"></div>
+    <input type="text" id="manual-highlight" placeholder="Trecho em destaque (highlight)">
+    <div style="height:8px"></div>
+    <input type="text" id="manual-tags" placeholder="tags: ent:exemplo, tema:tech">
+    <label class="check"><input type="checkbox" id="manual-verified" checked> Verificado</label>
+    <label class="check"><input type="checkbox" id="manual-alpha"> Alpha (fundo transparente)</label>
+    <button type="button" id="manual-preview-btn">Preview PNG</button>
+    <button type="button" id="manual-generate-btn">Gerar B-roll (tweet)</button>
+    <div style="height:10px"></div>
+    <img id="manual-preview-img" alt="Preview do tweet" style="display:none;width:100%;border-radius:12px">
+    <div style="height:14px"></div>
+    <input type="text" id="headline-source" placeholder="Fonte da manchete">
+    <div style="height:8px"></div>
+    <input type="text" id="headline-title" placeholder="Manchete">
+    <div style="height:8px"></div>
+    <input type="text" id="headline-subtitle" placeholder="Subtítulo">
+    <div style="height:8px"></div>
+    <button type="button" id="headline-generate-btn">Gerar B-roll (headline)</button>
+    <div id="manual-report"></div>
+
     <h2>Busca semântica</h2>
     <input type="text" id="search-input" placeholder="Descreva o B-roll...">
     <div style="height:10px"></div>
@@ -256,6 +282,82 @@
       render();
     } catch (error) {
       reportError(error);
+    }
+  });
+
+  function manualTweetPayload() {
+    return {
+      author_name: document.getElementById("manual-author").value,
+      author_handle: document.getElementById("manual-handle").value.replace(/^@/, ""),
+      text: document.getElementById("manual-text").value,
+      highlight_phrase: document.getElementById("manual-highlight").value || null,
+      verified: document.getElementById("manual-verified").checked,
+      alpha: document.getElementById("manual-alpha").checked
+    };
+  }
+
+  document.getElementById("manual-preview-btn").addEventListener("click", async function () {
+    var reportEl = document.getElementById("manual-report");
+    try {
+      var response = await fetch("/api/preview/tweet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(manualTweetPayload())
+      });
+      if (!response.ok) { throw new Error(await response.text()); }
+      var blob = await response.blob();
+      var img = document.getElementById("manual-preview-img");
+      img.src = URL.createObjectURL(blob);
+      img.style.display = "block";
+      reportEl.textContent = "Preview gerado.";
+    } catch (error) {
+      reportEl.textContent = "Erro no preview: " + error.message;
+    }
+  });
+
+  document.getElementById("manual-generate-btn").addEventListener("click", async function () {
+    var reportEl = document.getElementById("manual-report");
+    try {
+      var response = await fetch("/api/ingest/manual-tweet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          payload: manualTweetPayload(),
+          extra_tags: parseTags(document.getElementById("manual-tags").value),
+          duration_sec: 5.0
+        })
+      });
+      if (!response.ok) { throw new Error(await response.text()); }
+      reportEl.textContent = "Tweet criado no inbox.";
+      await loadQueue();
+    } catch (error) {
+      reportEl.textContent = "Erro ao gerar tweet: " + error.message;
+    }
+  });
+
+  document.getElementById("headline-generate-btn").addEventListener("click", async function () {
+    var reportEl = document.getElementById("manual-report");
+    try {
+      var response = await fetch("/api/ingest/headline", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          payload: {
+            source_name: document.getElementById("headline-source").value,
+            headline: document.getElementById("headline-title").value,
+            subtitle: document.getElementById("headline-subtitle").value,
+            highlight_phrase: document.getElementById("manual-highlight").value || null,
+            alpha: document.getElementById("manual-alpha").checked
+          },
+          extra_tags: parseTags(document.getElementById("manual-tags").value),
+          duration_sec: 5.0
+        })
+      });
+      if (!response.ok) { throw new Error(await response.text()); }
+      reportEl.textContent = "Headline criada no inbox.";
+      await loadQueue();
+    } catch (error) {
+      reportEl.textContent = "Erro ao gerar headline: " + error.message;
     }
   });
 
