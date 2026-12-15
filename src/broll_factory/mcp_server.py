@@ -33,6 +33,7 @@ from broll_factory.pipeline.matcher import (
 )
 from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
+from broll_factory.render.renderer import SiteRenderConfig
 from broll_factory.search.embedder import (
     BatchSearchQuery,
     Embedder,
@@ -729,11 +730,24 @@ def ingest_urls(
     urls: list[str],
     extra_tags: list[str] | None = None,
     alpha: bool = False,
+    site_config: dict[str, object] | None = None,
+    slice_long_videos: bool = False,
+    clips_per_video: int = 5,
 ) -> dict[str, object]:
     """Ingere URLs (X, YouTube/Facebook, sites) para o inbox via pipeline."""
     context = _resolve_context()
+    resolved_site_config = (
+        SiteRenderConfig.model_validate(site_config)
+        if site_config is not None
+        else None
+    )
     report = context.pipeline.ingest_urls_batch(
-        list(urls), extra_tags=list(extra_tags or []), alpha=bool(alpha)
+        list(urls),
+        extra_tags=list(extra_tags or []),
+        alpha=bool(alpha),
+        site_config=resolved_site_config,
+        slice_long_videos=bool(slice_long_videos),
+        clips_per_video=int(clips_per_video),
     )
     return _report_to_dict(report)
 

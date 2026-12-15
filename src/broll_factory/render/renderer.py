@@ -11,7 +11,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 
 from broll_factory.extractors.tweet import download_image_as_data_uri
 from broll_factory.io_utils import write_bytes_atomic
@@ -24,7 +24,43 @@ from broll_factory.media.ffmpeg import (
 
 TweetTheme = Literal["dark", "light"]
 TweetCameraPreset = Literal["center", "pan_left", "pan_right", "zoom_in", "zoom_out"]
-SiteCameraPreset = Literal["tilt_left", "tilt_right", "zoom_in", "zoom_out"]
+SiteCameraPreset = Literal[
+    "static",
+    "flat",
+    "tilt_left",
+    "tilt_right",
+    "zoom_in",
+    "zoom_out",
+    "full_turn",
+    "spin_360",
+]
+SiteScrollMode = Literal["none", "down", "up", "down_up", "up_down"]
+
+
+class SiteRenderConfig(BaseModel):
+    """Configuração reutilizável de renderização de sites (API/CLI/MCP/ingest)."""
+
+    duration_sec: float = Field(default=10.0, gt=0.0, le=60.0)
+    camera_preset: SiteCameraPreset = "full_turn"
+    scroll_mode: SiteScrollMode = "down_up"
+    animated: bool = True
+    enable_3d: bool = True
+    enable_scroll: bool = True
+    enable_highlight: bool = True
+    tilt_x_deg: float = Field(default=6.0, ge=-45.0, le=45.0)
+    tilt_y_deg: float = Field(default=-12.0, ge=-45.0, le=45.0)
+    scroll_start_pct: float | None = Field(default=None, ge=0.0, le=1.0)
+    scroll_end_pct: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_scroll_range(self) -> SiteRenderConfig:
+        if (
+            self.scroll_start_pct is not None
+            and self.scroll_end_pct is not None
+            and float(self.scroll_end_pct) < float(self.scroll_start_pct)
+        ):
+            raise ValueError("scroll_end_pct deve ser >= scroll_start_pct")
+        return self
 
 
 class RenderTemplateError(RuntimeError):
@@ -61,6 +97,10 @@ class Site3DPayload(BaseModel):
     tilt_y_deg: float = -12.0
     camera_preset: SiteCameraPreset = "tilt_left"
     alpha: bool = False
+    scroll_mode: SiteScrollMode = "down"
+    animated: bool = True
+    enable_3d: bool = True
+    enable_scroll: bool = True
 
 
 class HeadlineCardPayload(BaseModel):
@@ -327,6 +367,10 @@ def render_site_3d(
         "tilt_y_deg": float(payload.tilt_y_deg),
         "camera_preset": payload.camera_preset,
         "alpha": effective_alpha,
+        "scroll_mode": payload.scroll_mode,
+        "animated": bool(payload.animated),
+        "enable_3d": bool(payload.enable_3d),
+        "enable_scroll": bool(payload.enable_scroll),
     }
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
     return render_html_template(_SITE_TEMPLATE, data, Path(output_path), encode_options)
@@ -604,6 +648,8 @@ __all__ = [
     "RenderTemplateError",
     "Site3DPayload",
     "SiteCameraPreset",
+    "SiteRenderConfig",
+    "SiteScrollMode",
     "TweetCameraPreset",
     "TweetCardPayload",
     "TweetTheme",

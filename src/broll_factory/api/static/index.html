@@ -201,6 +201,47 @@
             <label class="check"><input type="checkbox" id="ingest-alpha"> Fundo transparente (alpha)</label>
             <label class="check"><input type="checkbox" id="ingest-ken-burns" data-tooltip="Converte imagens de sites em clipes com movimento de câmera"> Ken Burns em imagens</label>
           </div>
+          <div class="surface" aria-label="Opções de Sites e Vídeos">
+            <h4 style="margin-top:0">Opções de Sites &amp; Vídeos</h4>
+            <div class="row">
+              <span class="badge web-session-badge" id="web-session-badge" data-tooltip="Status da sessão web salva (perfil/CDP/storage_state) usada em sites com login ou Cloudflare">sessão web: verificando…</span>
+            </div>
+            <div class="row">
+              <label class="field-label" for="ingest-site-duration">Duração do site (s)
+                <input type="number" id="ingest-site-duration" value="10" min="1" max="60" step="0.5" data-tooltip="Quanto tempo dura cada B-roll gerado a partir de uma página">
+              </label>
+              <label class="field-label" for="ingest-site-camera">Câmera do site
+                <select id="ingest-site-camera" data-tooltip="full_turn gira e volta; spin_360 dá a volta completa; flat é plano 2D; static fica parado">
+                  <option value="full_turn">Giro completo 3D</option>
+                  <option value="spin_360">Giro 360°</option>
+                  <option value="tilt_left">Inclinação esquerda</option>
+                  <option value="tilt_right">Inclinação direita</option>
+                  <option value="zoom_in">Zoom in</option>
+                  <option value="zoom_out">Zoom out</option>
+                  <option value="static">Parado (3D fixo)</option>
+                  <option value="flat">Parado (Plano 2D)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-site-scroll">Scroll da página
+                <select id="ingest-site-scroll" data-tooltip="Desce e sobe percorre a página e volta; none mantém a página parada">
+                  <option value="down_up">Desce e sobe</option>
+                  <option value="up_down">Sobe e desce</option>
+                  <option value="down">Só para baixo</option>
+                  <option value="up">Só para cima</option>
+                  <option value="none">Sem scroll (parado)</option>
+                </select>
+              </label>
+            </div>
+            <div class="row">
+              <label class="check"><input type="checkbox" id="ingest-site-animated" checked data-tooltip="Desmarque para gerar o site totalmente parado"> Animação</label>
+              <label class="check"><input type="checkbox" id="ingest-site-3d" checked data-tooltip="Desmarque para renderizar a janela em plano 2D"> 3D</label>
+              <label class="check"><input type="checkbox" id="ingest-site-highlight" checked data-tooltip="Destaca visualmente o trecho do fragmento #:~:text= na captura"> Destaque da passagem</label>
+              <label class="check"><input type="checkbox" id="ingest-slice-long" data-tooltip="Fatia vídeos longos em vários B-rolls em vez de normalizar um clipe só"> Fatiar vídeos longos</label>
+              <label class="field-label" for="ingest-clips-per-video">Clipes por vídeo
+                <input type="number" id="ingest-clips-per-video" value="5" min="1" max="40" data-tooltip="Quantidade máxima de clipes gerados por vídeo longo">
+              </label>
+            </div>
+          </div>
           <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest" data-tooltip="Enfileira a ingestão em segundo plano e mostra o progresso">Ingerir em lote</button>
           <div id="job-progress-wrap" style="display:none">
             <div id="job-progress-bar"></div>
@@ -517,6 +558,9 @@
       <div class="surface">
         <h3>Integração MCP &amp; Segurança LAN</h3>
         <p class="muted">Cole no seu cliente MCP (Cursor, Claude, etc.). O token abaixo protege a API quando exposta na rede local/Docker.</p>
+        <div class="row">
+          <span class="badge web-session-badge" id="web-session-badge-system" data-tooltip="Status da sessão web salva (perfil/CDP/storage_state) usada em sites com login ou Cloudflare">sessão web: verificando…</span>
+        </div>
         <pre id="mcp-config-code" class="code-box">Carregando configuração MCP…</pre>
         <div class="row">
           <button type="button" id="mcp-config-copy-btn" class="secondary" data-tooltip="Copia o JSON de configuração MCP para a área de transferência">Copiar JSON MCP</button>

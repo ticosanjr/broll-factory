@@ -386,8 +386,9 @@ def _fake_capture(
     min_image_width: int = 800,
     max_images: int = 5,
     timeout_ms: int = 25000,
+    **kwargs: object,
 ) -> WebCaptureResult:
-    _ = (min_image_width, max_images, timeout_ms)
+    _ = (min_image_width, max_images, timeout_ms, kwargs)
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     screenshot = target_dir / "screenshot.png"

@@ -7,6 +7,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
 from pydantic import ValidationError
 
@@ -15,9 +16,20 @@ from broll_factory.db import AssetRepository, normalize_tag
 from broll_factory.doctor import run_doctor
 from broll_factory.extractors.tweet import TweetData, download_image_as_data_uri
 from broll_factory.extractors.video import search_youtube_urls
+from broll_factory.extractors.web import (
+    WebBrowserChannel,
+    WebSessionConfig,
+    _validate_http_url,
+    capture_website_passages,
+    open_interactive_login_session,
+)
+from broll_factory.extractors.web_utils import (
+    infer_locale_from_url,
+    parse_text_fragment,
+)
 from broll_factory.io_utils import read_text_utf8
 from broll_factory.pipeline.export import export_match_plan_fcpxml
-from broll_factory.pipeline.ingest import IngestPipeline
+from broll_factory.pipeline.ingest import IngestPipeline, classify_url
 from broll_factory.pipeline.maintenance import (
     backfill_dhashes,
     backup_database,
@@ -38,6 +50,7 @@ from broll_factory.render.renderer import (
     QuoteCardPayload,
     RenderOptions,
     Site3DPayload,
+    SiteRenderConfig,
     TweetCardPayload,
     render_headline_card,
     render_quote_card,
@@ -108,10 +121,46 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_url_file(path: Path) -> list[str]:
+    lines = read_text_utf8(Path(path)).splitlines()
+    return [
+        line.strip()
+        for line in lines
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+def _site_config_from_args(args: argparse.Namespace, settings: Settings) -> SiteRenderConfig:
+    duration = getattr(args, "site_duration", None)
+    return SiteRenderConfig(
+        duration_sec=(
+            float(duration)
+            if duration is not None
+            else float(settings.site_default_duration_sec)
+        ),
+        camera_preset=getattr(args, "site_camera", "full_turn") or "full_turn",
+        scroll_mode=getattr(args, "site_scroll", "down_up") or "down_up",
+        animated=not bool(getattr(args, "site_static", False)),
+        enable_3d=not bool(getattr(args, "site_flat", False)),
+        enable_scroll=not bool(getattr(args, "no_site_scroll", False)),
+        enable_highlight=not bool(getattr(args, "no_site_highlight", False)),
+    )
+
+
 def _cmd_ingest(args: argparse.Namespace) -> int:
-    urls = [str(url) for url in args.urls]
+    urls = [str(url) for url in (getattr(args, "urls", None) or [])]
+    urls_file = getattr(args, "urls_file", None)
+    if urls_file:
+        try:
+            urls.extend(_read_url_file(Path(urls_file)))
+        except OSError as exc:
+            print(f"erro ao ler --urls-file: {exc}", file=sys.stderr)
+            return 2
     if not urls:
-        print("nenhuma URL informada", file=sys.stderr)
+        print(
+            "nenhuma URL informada (passe URLs ou --urls-file <arquivo.txt>)",
+            file=sys.stderr,
+        )
         return 2
     try:
         tags = _validate_tags(list(args.tag or []))
@@ -122,12 +171,20 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
     repo = _build_repo(settings)
     pipeline = _build_pipeline(settings, repo, no_embed=bool(args.no_embed))
     try:
+        site_config = _site_config_from_args(args, settings)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    try:
         report = pipeline.ingest_urls_batch(
             urls,
             extra_tags=tags,
             alpha=bool(args.alpha),
             include_ken_burns=bool(args.ken_burns),
             fit_mode=getattr(args, "fit_mode", "auto") or "auto",
+            site_config=site_config,
+            slice_long_videos=bool(getattr(args, "slice_long", False)),
+            clips_per_video=int(getattr(args, "clips_per_video", 5) or 5),
         )
     except Exception as exc:
         print(f"erro ao ingerir URLs: {exc}", file=sys.stderr)
@@ -755,6 +812,183 @@ def _cmd_mcp_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_web_login(args: argparse.Namespace) -> int:
+    try:
+        _validate_http_url(str(args.url))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    settings = _settings_from_args(args)
+    storage_arg = getattr(args, "storage_state", None)
+    storage_path = (
+        Path(storage_arg)
+        if storage_arg
+        else (
+            settings.web_storage_state_path
+            or (settings.data_dir / "web_session.json")
+        )
+    )
+    user_data_dir = getattr(args, "user_data_dir", None)
+    try:
+        saved = open_interactive_login_session(
+            str(args.url),
+            storage_state_path=storage_path,
+            user_data_dir=Path(user_data_dir) if user_data_dir else None,
+            browser_channel=cast(
+                WebBrowserChannel, str(getattr(args, "channel", "") or "")
+            ),
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"erro na sessão web interativa: {exc}", file=sys.stderr)
+        return 1
+    print(f"sessão salva em: {saved}")
+    print("configure no .env: WEB_STORAGE_STATE_PATH=" + str(saved))
+    return 0
+
+
+def _verify_live_video(url: str) -> tuple[bool, str]:
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "yt_dlp", "--simulate", "--no-warnings", url],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return (False, str(exc))
+    if result.returncode != 0:
+        return (False, (result.stderr or "").strip()[-300:])
+    return (True, "")
+
+
+def _cmd_verify_urls(args: argparse.Namespace) -> int:
+    urls: list[str] = [str(url) for url in (getattr(args, "urls", None) or [])]
+    urls_file = getattr(args, "urls_file", None)
+    if urls_file:
+        try:
+            urls.extend(_read_url_file(Path(urls_file)))
+        except OSError as exc:
+            print(f"erro ao ler --urls-file: {exc}", file=sys.stderr)
+            return 2
+    if not urls:
+        print(
+            "nenhuma URL informada (passe URLs ou --urls-file <arquivo.txt>)",
+            file=sys.stderr,
+        )
+        return 2
+    settings = _settings_from_args(args)
+    results: list[dict[str, object]] = []
+    invalid: list[str] = []
+    web_bases: dict[str, list[str]] = {}
+    video_urls: list[str] = []
+    for url in urls:
+        try:
+            kind = classify_url(url)
+        except ValueError:
+            invalid.append(url)
+            results.append(
+                {"url": url, "valid": False, "error": "URL/data URI inválida"}
+            )
+            continue
+        base_url, highlight_text = parse_text_fragment(url)
+        entry: dict[str, object] = {
+            "url": url,
+            "valid": True,
+            "kind": kind,
+            "base_url": base_url,
+            "highlight_text": highlight_text,
+            "locale": infer_locale_from_url(url, settings.web_default_locale),
+        }
+        results.append(entry)
+        if kind == "website":
+            web_bases.setdefault(base_url, []).append(url)
+        elif kind == "video":
+            video_urls.append(url)
+
+    live_failures = 0
+    if bool(getattr(args, "live", False)):
+        session = WebSessionConfig.from_settings(settings)
+        tmp_root = settings.data_dir / "tmp"
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        for base_url, originals in web_bases.items():
+            passages = [parse_text_fragment(url)[1] for url in originals]
+            try:
+                captured = capture_website_passages(
+                    base_url,
+                    passages,
+                    tmp_root / "verify-urls",
+                    session=session,
+                )
+                for result in captured:
+                    entry = next(
+                        item
+                        for item in results
+                        if item.get("url") == base_url
+                        and item.get("highlight_text") == result.highlight_text
+                    )
+                    entry["highlight_found"] = bool(result.highlight_found)
+                    if not result.highlight_found:
+                        entry["live_ok"] = False
+                        live_failures += 1
+                    else:
+                        entry["live_ok"] = True
+            except Exception as exc:
+                live_failures += len(originals)
+                for original in originals:
+                    for entry in results:
+                        if entry.get("url") == original:
+                            entry["live_ok"] = False
+                            entry["live_error"] = f"{type(exc).__name__}: {exc}"
+        for video_url in video_urls:
+            ok, detail = _verify_live_video(video_url)
+            for entry in results:
+                if entry.get("url") == video_url:
+                    entry["live_ok"] = ok
+                    if not ok:
+                        entry["live_error"] = detail
+                        live_failures += 1
+
+    unique_bases = sorted(web_bases)
+    payload: dict[str, object] = {
+        "results": results,
+        "total": len(urls),
+        "valid": len(urls) - len(invalid),
+        "invalid": invalid,
+        "unique_base_urls": unique_bases,
+        "unique_base_url_count": len(unique_bases),
+        "youtube_count": len(video_urls),
+        "live": bool(getattr(args, "live", False)),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        for entry in results:
+            if not entry.get("valid"):
+                print(f"INVALID {entry['url']}")
+            elif entry.get("live_ok") is False:
+                print(f"FAIL {entry['url']} ({entry.get('live_error', '')})")
+            else:
+                print(
+                    f"OK {entry.get('kind')} {entry.get('base_url')} "
+                    f"locale={entry.get('locale')}"
+                )
+        print(
+            f"total={len(urls)} valid={len(urls) - len(invalid)} "
+            f"invalid={len(invalid)} bases={len(unique_bases)} videos={len(video_urls)}"
+        )
+    if invalid or live_failures:
+        return 2
+    return 0
+
+
 def _build_music_pipeline(
     settings: Settings, repo: AssetRepository, no_embed: bool = False
 ) -> MusicIngestPipeline:
@@ -967,13 +1201,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(handler=_cmd_init)
 
     p_ingest = subparsers.add_parser("ingest", parents=[common], help="ingerir URLs")
-    p_ingest.add_argument("urls", nargs="+")
+    p_ingest.add_argument("urls", nargs="*")
+    p_ingest.add_argument("--urls-file", default=None)
     p_ingest.add_argument("--tag", action="append", default=[])
     p_ingest.add_argument("--alpha", action="store_true")
     p_ingest.add_argument("--ken-burns", action="store_true")
     p_ingest.add_argument(
         "--fit-mode", choices=["auto", "cover", "blur_bg", "pad"], default="auto"
     )
+    p_ingest.add_argument("--site-duration", type=float, default=None)
+    p_ingest.add_argument(
+        "--site-camera",
+        choices=[
+            "static",
+            "flat",
+            "tilt_left",
+            "tilt_right",
+            "zoom_in",
+            "zoom_out",
+            "full_turn",
+            "spin_360",
+        ],
+        default="full_turn",
+    )
+    p_ingest.add_argument(
+        "--site-scroll",
+        choices=["none", "down", "up", "down_up", "up_down"],
+        default="down_up",
+    )
+    p_ingest.add_argument("--site-static", action="store_true")
+    p_ingest.add_argument("--site-flat", action="store_true")
+    p_ingest.add_argument("--no-site-scroll", action="store_true")
+    p_ingest.add_argument("--no-site-highlight", action="store_true")
+    p_ingest.add_argument("--slice-long", action="store_true")
+    p_ingest.add_argument("--clips-per-video", type=int, default=5)
     p_ingest.add_argument("--no-embed", action="store_true")
     p_ingest.add_argument("--json", action="store_true")
     p_ingest.set_defaults(handler=_cmd_ingest)
@@ -1149,6 +1410,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp_config.add_argument("--project-dir", type=Path, default=None)
     p_mcp_config.add_argument("--use-python", action="store_true")
     p_mcp_config.set_defaults(handler=_cmd_mcp_config)
+
+    p_web_login = subparsers.add_parser(
+        "web-login",
+        parents=[common],
+        help="abrir janela para login manual e salvar a sessão web",
+    )
+    p_web_login.add_argument("url")
+    p_web_login.add_argument("--storage-state", default=None)
+    p_web_login.add_argument("--user-data-dir", default=None)
+    p_web_login.add_argument(
+        "--channel", choices=["chrome", "msedge", "chromium"], default=None
+    )
+    p_web_login.set_defaults(handler=_cmd_web_login)
+
+    p_verify_urls = subparsers.add_parser(
+        "verify-urls",
+        parents=[common],
+        help="auditar classificação/locale de URLs (offline ou --live)",
+    )
+    p_verify_urls.add_argument("urls", nargs="*")
+    p_verify_urls.add_argument("--urls-file", default=None)
+    p_verify_urls.add_argument("--live", action="store_true")
+    p_verify_urls.add_argument("--json", action="store_true")
+    p_verify_urls.set_defaults(handler=_cmd_verify_urls)
 
     p_seed_music = subparsers.add_parser(
         "seed-music", parents=[common], help="gerar pack inicial de 4 beds de música"

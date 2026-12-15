@@ -21,14 +21,31 @@
     width: min(1520px, 88vw);
     height: min(920px, 86vh);
     border-radius: 20px;
-    overflow: hidden;
-    background: #0d1117;
     box-shadow: 0 40px 100px rgba(0,0,0,0.6), 0 6px 22px rgba(0,0,0,0.4);
     transform: rotateY(var(--tilt-y, -12deg)) rotateX(var(--tilt-x, 6deg));
     transform-style: preserve-3d;
     position: relative;
-    display: flex; flex-direction: column;
   }
+  .card-front {
+    position: absolute; inset: 0;
+    display: flex; flex-direction: column;
+    background: #0d1117;
+    border-radius: 20px;
+    overflow: hidden;
+    backface-visibility: hidden;
+  }
+  .card-back {
+    position: absolute; inset: 0;
+    transform: rotateY(180deg);
+    backface-visibility: hidden;
+    display: grid; place-items: center;
+    border-radius: 20px;
+    background: radial-gradient(800px 500px at 30% 20%, #2b4a73 0%, #101a2c 70%);
+    color: #e8edf7;
+    font-size: 34px; font-weight: 700; letter-spacing: .02em;
+    padding: 24px; text-align: center;
+  }
+  #back-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .chrome {
     height: 52px; flex: none;
     display: flex; align-items: center; gap: 16px;
@@ -59,15 +76,18 @@
 <body>
 <div id="scene">
   <div id="window">
-    <div class="chrome">
-      <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
-      <div id="url-label"></div>
-      <div id="page-title"></div>
+    <div class="card-front">
+      <div class="chrome">
+        <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+        <div id="url-label"></div>
+        <div id="page-title"></div>
+      </div>
+      <div id="viewport">
+        <img id="shot" alt="">
+        <div id="shine"></div>
+      </div>
     </div>
-    <div id="viewport">
-      <img id="shot" alt="">
-      <div id="shine"></div>
-    </div>
+    <div class="card-back"><div id="back-label"></div></div>
   </div>
 </div>
 <script src="_common.js"></script>
@@ -80,6 +100,10 @@
   var shineEl = null;
   var windowEl = null;
   var cameraPreset = "tilt_left";
+  var scrollMode = "down";
+  var animated = true;
+  var enable3d = true;
+  var enableScroll = true;
   var Common = window.__BrollCommon;
   var clamp01 = Common.clamp01;
   var easeInOut = Common.easeInOut;
@@ -95,8 +119,16 @@
 
   window.__initTemplate = async function (payload) {
     state = payload || {};
-    var presets = ["tilt_left", "tilt_right", "zoom_in", "zoom_out"];
+    var presets = [
+      "static", "flat", "tilt_left", "tilt_right",
+      "zoom_in", "zoom_out", "full_turn", "spin_360"
+    ];
     cameraPreset = Common.resolveCameraPreset(state.camera_preset, presets, "tilt_left");
+    var scrollModes = ["none", "down", "up", "down_up", "up_down"];
+    scrollMode = Common.resolveCameraPreset(state.scroll_mode, scrollModes, "down");
+    animated = state.animated !== false;
+    enable3d = state.enable_3d !== false;
+    enableScroll = state.enable_scroll !== false;
     document.body.className = state.alpha === true ? "alpha" : "";
     windowEl = document.getElementById("window");
     viewportEl = document.getElementById("viewport");
@@ -112,6 +144,8 @@
       ? state.url_label
       : (typeof state.title === "string" ? state.title : "");
     document.getElementById("url-label").textContent = label;
+    var backLabelEl = document.getElementById("back-label");
+    if (backLabelEl) { backLabelEl.textContent = label; }
     document.getElementById("page-title").textContent =
       typeof state.title === "string" ? state.title : "";
 
@@ -129,7 +163,22 @@
     var startPct = clamp01(finiteNumber(state.scroll_start_pct, 0.0));
     var endPct = clamp01(finiteNumber(state.scroll_end_pct, 0.65));
     var eased = easeInOut(t);
-    var pct = startPct + (endPct - startPct) * eased;
+    var pct;
+    if (!animated || !enableScroll || scrollMode === "none") {
+      pct = startPct;
+    } else if (scrollMode === "up") {
+      pct = endPct - (endPct - startPct) * eased;
+    } else if (scrollMode === "down_up") {
+      pct = t <= 0.5
+        ? startPct + (endPct - startPct) * easeInOut(t * 2)
+        : endPct - (endPct - startPct) * easeInOut((t - 0.5) * 2);
+    } else if (scrollMode === "up_down") {
+      pct = t <= 0.5
+        ? endPct - (endPct - startPct) * easeInOut(t * 2)
+        : startPct + (endPct - startPct) * easeInOut((t - 0.5) * 2);
+    } else {
+      pct = startPct + (endPct - startPct) * eased;
+    }
     var imageHeight = shotEl.offsetHeight || 0;
     var viewportHeight = viewportEl.clientHeight || 0;
     var scrollable = Math.max(0, imageHeight - viewportHeight);
@@ -137,9 +186,24 @@
     shotEl.style.transform = "translateY(" + (-offset).toFixed(2) + "px)";
     var baseTiltY = finiteNumber(state.tilt_y_deg, -12.0);
     var baseTiltX = finiteNumber(state.tilt_x_deg, 6.0);
+    var tiltX = baseTiltX;
     var tiltY = baseTiltY;
     var scale = 1.0;
-    if (cameraPreset === "tilt_left") {
+    if (!enable3d || cameraPreset === "flat") {
+      tiltX = 0;
+      tiltY = 0;
+      if (!animated || cameraPreset === "flat" || cameraPreset === "static") {
+        scale = 1.0;
+      } else if (cameraPreset === "zoom_in") {
+        scale = 1.0 + 0.06 * eased;
+      } else if (cameraPreset === "zoom_out") {
+        scale = 1.06 - 0.06 * eased;
+      }
+    } else if (!animated || cameraPreset === "static") {
+      tiltX = baseTiltX;
+      tiltY = baseTiltY;
+      scale = 1.0;
+    } else if (cameraPreset === "tilt_left") {
       tiltY = baseTiltY - 6 + 12 * eased;
     } else if (cameraPreset === "tilt_right") {
       tiltY = baseTiltY + 6 - 12 * eased;
@@ -147,14 +211,22 @@
       scale = 1.0 + 0.06 * eased;
     } else if (cameraPreset === "zoom_out") {
       scale = 1.06 - 0.06 * eased;
+    } else if (cameraPreset === "full_turn") {
+      tiltY = Math.sin(t * Math.PI * 2) * 20.0;
+      tiltX = baseTiltX + Math.cos(t * Math.PI * 2) * 3.0;
+      scale = 0.96 + 0.06 * Math.sin(t * Math.PI);
+    } else if (cameraPreset === "spin_360") {
+      tiltY = baseTiltY + 360.0 * eased;
+      tiltX = baseTiltX * Math.cos(t * Math.PI * 2);
+      scale = 1.0;
     }
     if (windowEl) {
       windowEl.style.transform =
-        "rotateY(" + tiltY.toFixed(3) + "deg) rotateX(" + baseTiltX.toFixed(3) + "deg)" +
+        "rotateY(" + tiltY.toFixed(3) + "deg) rotateX(" + tiltX.toFixed(3) + "deg)" +
         " scale(" + scale.toFixed(5) + ")";
     }
     if (shineEl) {
-      var shineX = -60 + 120 * eased;
+      var shineX = animated ? -60 + 120 * eased : -60;
       shineEl.style.transform = "translateX(" + shineX.toFixed(2) + "%)";
     }
     return true;

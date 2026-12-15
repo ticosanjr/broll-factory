@@ -18,7 +18,7 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.7.0-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.8.0-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -64,6 +64,9 @@ cp .env.example .env          # Windows: copy .env.example .env
 broll-factory init
 broll-factory doctor
 broll-factory ingest "https://x.com/user/status/123" --tag ent:exemplo
+broll-factory ingest --urls-file links.txt --site-duration 12 --site-camera full_turn --site-scroll down_up --slice-long
+broll-factory web-login "https://example.com/login"   # salva sessão real (cookies) p/ sites com login/Cloudflare
+broll-factory verify-urls --urls-file links.txt        # audita classificação/locale (offline); --live testa acesso real
 broll-factory discover "broll cinematic" --max-results 5
 broll-factory slice-entity "https://youtube.com/watch?v=..." --entity exemplo
 broll-factory render-tweet --json tweet.json --out tweet.mp4
@@ -123,11 +126,13 @@ ruff check . && mypy src tests && pytest -q
 npx -y repomix --style markdown -o repomix-output.md
 ```
 
-Release atual: `v0.7.0` (reformulação completa da WebUI: endpoints novos de
-preview/quote/manutenção/MCP, design system com tooltips/sub-abas/Drawer/
-Dock de jobs e E2E real em Playwright). Porta padrão da UI web `64011`
-(configurável via `API_PORT` no `.env` ou `serve --port`). Antes:
-instalador/atualizador acelerado com `uv` + fallback `pip`, skips
-idempotentes e `--dev` opcional. Veja `PLANO_V8.md` e `PLANO_V7.md`
+Release atual: `v0.8.0` (fontes multi-formato confiáveis: sessões reais de
+navegador com `web-login`/CDP/`WEB_USER_DATA_DIR` e bypass fail-closed de
+bloqueios, destaque `#:~:text=`, agrupamento por `base_url`, imagens e
+`data:` URIs, sites com giro completo/scroll configurável e `verify-urls`).
+Antes: reformulação completa da WebUI na `v0.7.0`. Porta padrão da UI web `64011`
+(configurável via `API_PORT` no `.env` ou `serve --port`). Na `v0.6.2`, o
+instalador/atualizador foi acelerado com `uv` + fallback `pip`, skips
+idempotentes e `--dev` opcional. Veja `PLANO_V9.md`/`PLANO_V8.md` e `PLANO_V7.md`
 para o plano de correções P0/P1 da auditoria da v0.6.0 e o histórico em
 `PLANO.md`/`PLANO_V2.md`/`PLANO_V3.md`/`PLANO_V4.md`/`PLANO_V5.md`/`PLANO_V6.md`.

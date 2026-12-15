@@ -72,6 +72,7 @@ from broll_factory.render.renderer import (
     HeadlineCardPayload,
     QuoteCardPayload,
     RenderOptions,
+    SiteRenderConfig,
     TweetCardPayload,
     render_headline_card,
     render_preview_png,
@@ -183,6 +184,9 @@ class JobsIngestRequest(BaseModel):
     alpha: bool = False
     include_ken_burns: bool = False
     fit_mode: FitMode = "auto"
+    site_config: SiteRenderConfig | None = None
+    slice_long_videos: bool = False
+    clips_per_video: int = Field(default=5, ge=1, le=40)
 
 
 class JobSliceRequest(BaseModel):
@@ -297,6 +301,9 @@ class IngestRequest(BaseModel):
     urls: list[str] = Field(default_factory=list)
     extra_tags: list[str] | None = None
     alpha: bool = False
+    site_config: SiteRenderConfig | None = None
+    slice_long_videos: bool = False
+    clips_per_video: int = Field(default=5, ge=1, le=40)
 
 
 def _not_found(asset_id: int) -> HTTPException:
@@ -935,6 +942,9 @@ def create_app(
             list(body.urls),
             extra_tags=extra_tags,
             alpha=bool(body.alpha),
+            site_config=body.site_config,
+            slice_long_videos=bool(body.slice_long_videos),
+            clips_per_video=int(body.clips_per_video),
         )
 
     @app.post("/api/jobs/ingest", status_code=202, response_model=JobRecord)
@@ -946,9 +956,37 @@ def create_app(
                 alpha=bool(body.alpha),
                 include_ken_burns=bool(body.include_ken_burns),
                 fit_mode=body.fit_mode,
+                site_config=body.site_config,
+                slice_long_videos=bool(body.slice_long_videos),
+                clips_per_video=int(body.clips_per_video),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/web/session-status")
+    async def web_session_status() -> dict[str, object]:
+        storage_path = resolved_settings.web_storage_state_path
+        user_data_dir = resolved_settings.web_user_data_dir
+        return {
+            "browser_channel": resolved_settings.web_browser_channel,
+            "cdp_configured": bool(resolved_settings.web_cdp_url),
+            "user_data_dir_exists": bool(
+                user_data_dir is not None and Path(user_data_dir).exists()
+            ),
+            "storage_state_exists": bool(
+                storage_path is not None and Path(storage_path).exists()
+            ),
+            "headless": bool(resolved_settings.web_headless),
+            "default_locale": resolved_settings.web_default_locale,
+            "site_default_duration_sec": float(
+                resolved_settings.site_default_duration_sec
+            ),
+            "hint": (
+                "Sem sessão salva, sites com login/Cloudflare podem bloquear; "
+                "rode 'broll-factory web-login <url>' ou configure "
+                "WEB_CDP_URL/WEB_USER_DATA_DIR/WEB_STORAGE_STATE_PATH no .env."
+            ),
+        }
 
     @app.post("/api/jobs/slice-entity", status_code=202, response_model=JobRecord)
     async def submit_slice_job(body: JobSliceRequest) -> JobRecord:

@@ -1,30 +1,43 @@
-"""Captura limpa de sites e imagens grandes via Playwright."""
+"""Captura limpa de sites e imagens grandes via Playwright (com sessão real)."""
 
 from __future__ import annotations
 
 import base64
 import contextlib
 import io
+import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
+from broll_factory.config import Settings
+from broll_factory.extractors.web_utils import (
+    detect_block_reason,
+    infer_locale_from_url,
+    parse_text_fragment,
+)
 from broll_factory.http_utils import build_http_client, request_with_retry
 
 _MAX_HEIGHT_PX = 8000
 _VIEWPORT_WIDTH = 1920
 _VIEWPORT_HEIGHT = 1080
+_DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
 _HIDE_CSS = """
 html, body { overflow: auto !important; overflow-y: auto !important; height: auto !important; }
 [id*="cookie"], [class*="cookie"], [id*="consent"], [class*="consent"],
 [aria-label*="cookie" i], [id*="onetrust"], [class*="onetrust"],
-[id*="didomi"], [class*="didomi"], [id*="cmp"], [class*="modal-backdrop"] {
+[id*="didomi"], [class*="didomi"], [id*="cmp"], [class*="modal-backdrop"],
+[id*="locale-modal"], [class*="region-banner"],
+.intercom-lightweight-app, #intercom-container {
   display: none !important;
 }
 """
@@ -40,6 +53,46 @@ class WebCaptureError(RuntimeError):
     """Falha ao capturar um site com o Playwright."""
 
 
+class WebBlockedError(WebCaptureError):
+    """Página bloqueada (Cloudflare/CAPTCHA/HTTP) após a espera de challenge."""
+
+    def __init__(self, url: str, reason: str) -> None:
+        self.url = url
+        self.reason = reason
+        super().__init__(
+            f"página bloqueada ({reason}) ao capturar {url}; "
+            f"faça login com 'broll-factory web-login {url}' ou configure "
+            "WEB_CDP_URL/WEB_USER_DATA_DIR com uma sessão real"
+        )
+
+
+WebBrowserChannel = Literal["", "chrome", "msedge", "chromium"]
+
+
+class WebSessionConfig(BaseModel):
+    """Sessão de navegador para capturas (real/CDP/perfil salvo ou padrão)."""
+
+    browser_channel: WebBrowserChannel = ""
+    user_data_dir: Path | None = None
+    storage_state_path: Path | None = None
+    cdp_url: str | None = None
+    headless: bool = True
+    challenge_wait_sec: float = 12.0
+    locale: str = "auto"
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> WebSessionConfig:
+        return cls(
+            browser_channel=settings.web_browser_channel,
+            user_data_dir=settings.web_user_data_dir,
+            storage_state_path=settings.web_storage_state_path,
+            cdp_url=settings.web_cdp_url,
+            headless=settings.web_headless,
+            challenge_wait_sec=settings.web_challenge_wait_sec,
+            locale=settings.web_default_locale,
+        )
+
+
 class WebCaptureResult(BaseModel):
     """Resultado de uma captura de site."""
 
@@ -47,6 +100,11 @@ class WebCaptureResult(BaseModel):
     title: str
     screenshot_path: Path
     extracted_images: list[Path] = Field(default_factory=list)
+    highlight_text: str | None = None
+    highlight_found: bool = False
+    recommended_scroll_start_pct: float = 0.0
+    recommended_scroll_end_pct: float = 0.65
+    matched_excerpt: str = ""
 
 
 def _validate_http_url(url: str) -> str:
@@ -170,6 +228,373 @@ def _warmup_lazy_images(page: Any) -> None:
         return
 
 
+def _validated_storage_state(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    candidate = Path(path)
+    if not candidate.exists():
+        return None
+    try:
+        json.loads(candidate.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise WebCaptureError(
+            f"storage_state inválido em {candidate}: {exc}"
+        ) from exc
+    return str(candidate)
+
+
+StealthScript = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+Object.defineProperty(navigator, 'languages', { get: () => __LANGUAGES__ });
+"""
+
+
+@contextlib.contextmanager
+def _open_web_page(
+    driver: Any, session: WebSessionConfig, locale: str
+) -> Iterator[Any]:
+    """Abre uma página com a sessão configurada (CDP/perfil persistente/padrão)."""
+    channel = session.browser_channel or None
+    stealth_args = ["--disable-blink-features=AutomationControlled"]
+    languages_json = json.dumps([locale, "en"])
+    browser: Any = None
+    context: Any = None
+    page: Any = None
+    owns_browser = False
+    owns_context = False
+    is_cdp = False
+    try:
+        if session.cdp_url:
+            is_cdp = True
+            try:
+                browser = driver.chromium.connect_over_cdp(session.cdp_url)
+            except Exception as exc:
+                raise WebCaptureError(
+                    "falha ao conectar via CDP em "
+                    f"{session.cdp_url}; abra o Chrome/Edge com "
+                    "--remote-debugging-port=9222 e tente novamente: " + str(exc)
+                ) from exc
+            contexts = list(getattr(browser, "contexts", []) or [])
+            if contexts:
+                context = contexts[0]
+            else:
+                context = browser.new_context(
+                    viewport={"width": _VIEWPORT_WIDTH, "height": _VIEWPORT_HEIGHT},
+                    device_scale_factor=1,
+                    locale=locale,
+                )
+                owns_context = True
+            page = context.new_page()
+        elif session.user_data_dir is not None:
+            user_data_dir = Path(session.user_data_dir)
+            user_data_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                context = driver.chromium.launch_persistent_context(
+                    str(user_data_dir),
+                    headless=bool(session.headless),
+                    channel=channel,
+                    viewport={"width": _VIEWPORT_WIDTH, "height": _VIEWPORT_HEIGHT},
+                    device_scale_factor=1,
+                    locale=locale,
+                    args=stealth_args,
+                )
+            except Exception as exc:
+                raise WebCaptureError(
+                    f"falha ao abrir perfil persistente {user_data_dir}: {exc}"
+                ) from exc
+            owns_context = True
+            page = context.new_page()
+        else:
+            storage_state = _validated_storage_state(session.storage_state_path)
+            try:
+                browser = driver.chromium.launch(
+                    headless=bool(session.headless),
+                    channel=channel,
+                    args=stealth_args,
+                )
+            except Exception as exc:
+                raise WebCaptureError(
+                    "falha ao iniciar o Chromium; execute "
+                    "'playwright install chromium': " + str(exc)
+                ) from exc
+            owns_browser = True
+            context = browser.new_context(
+                viewport={"width": _VIEWPORT_WIDTH, "height": _VIEWPORT_HEIGHT},
+                device_scale_factor=1,
+                locale=locale,
+                storage_state=storage_state,
+                user_agent=_DESKTOP_UA,
+                extra_http_headers={"Accept-Language": f"{locale},en;q=0.9"},
+            )
+            owns_context = True
+            page = context.new_page()
+        with contextlib.suppress(Exception):
+            context.add_init_script(
+                StealthScript.replace("__LANGUAGES__", languages_json)
+            )
+        yield page
+    finally:
+        if page is not None:
+            with contextlib.suppress(Exception):
+                page.close()
+        if owns_context and context is not None and not is_cdp:
+            with contextlib.suppress(Exception):
+                context.close()
+        if owns_browser and browser is not None:
+            with contextlib.suppress(Exception):
+                browser.close()
+
+
+def _detect_block_on_page(page: Any, status_code: int | None) -> str | None:
+    try:
+        title = str(page.title() or "")
+    except Exception:
+        title = ""
+    try:
+        body_text = page.evaluate(
+            "() => (document.body ? document.body.innerText : '')"
+        )
+    except Exception:
+        body_text = ""
+    return detect_block_reason(status_code, title, str(body_text or ""))
+
+
+def _navigate_and_verify(
+    page: Any, url: str, timeout_ms: int, challenge_wait_sec: float
+) -> int | None:
+    response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+    status_code = int(response.status) if response is not None else None
+    with contextlib.suppress(Exception):
+        page.wait_for_load_state("networkidle", timeout=4000)
+    reason = _detect_block_on_page(page, status_code)
+    waited = 0.0
+    while reason is not None and waited < float(challenge_wait_sec):
+        page.wait_for_timeout(1000)
+        waited += 1.0
+        reason = _detect_block_on_page(page, status_code)
+    if reason is not None:
+        raise WebBlockedError(url, reason)
+    return status_code
+
+
+_HIGHLIGHT_SCRIPT = """
+(needleRaw) => {
+  const MARK_STYLE =
+    "background:rgba(255,213,79,.55);color:inherit;border-radius:3px;padding:0 2px;";
+  document.querySelectorAll('mark[data-broll-hl="1"]').forEach((mark) => {
+    const parent = mark.parentNode;
+    if (!parent) { return; }
+    while (mark.firstChild) { parent.insertBefore(mark.firstChild, mark); }
+    parent.removeChild(mark);
+    parent.normalize();
+  });
+  const pageHeight = document.documentElement.scrollHeight || 0;
+  const notFound = { found: false, top: 0, height: 0, pageHeight: pageHeight, excerpt: "" };
+  function mapChar(ch) {
+    if (ch === "×" || ch === "✕" || ch === "✖") { return "x"; }
+    if (ch === "‘" || ch === "’" || ch === "‚") { return "'"; }
+    if (ch === "“" || ch === "”" || ch === "„") { return '"'; }
+    return ch;
+  }
+  function buildNorm(text) {
+    const src = String(text || "");
+    let norm = "";
+    const map = [];
+    for (let i = 0; i < src.length; i++) {
+      let ch = mapChar(src[i]);
+      if (/\\s/.test(ch)) {
+        if (norm && !norm.endsWith(" ")) { norm += " "; map.push(i); }
+        continue;
+      }
+      ch = ch.toLowerCase();
+      norm += ch;
+      map.push(i);
+    }
+    while (norm.endsWith(" ")) { norm = norm.slice(0, -1); map.pop(); }
+    return { norm: norm, map: map };
+  }
+  const needle = buildNorm(needleRaw).norm;
+  if (!needle || !document.body) { return notFound; }
+  function markRange(node, start, end) {
+    const mark = document.createElement("mark");
+    mark.setAttribute("data-broll-hl", "1");
+    mark.setAttribute("style", MARK_STYLE);
+    const range = document.createRange();
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    range.surroundContents(mark);
+    return mark;
+  }
+  function collectTextNodes(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    const nodes = [];
+    let current = walker.nextNode();
+    while (current) {
+      if (current.textContent && current.textContent.trim()) { nodes.push(current); }
+      current = walker.nextNode();
+    }
+    return nodes;
+  }
+  function resultFor(element, excerptText) {
+    const rect = element.getBoundingClientRect();
+    return {
+      found: true,
+      top: rect.top + window.scrollY,
+      height: rect.height || 0,
+      pageHeight: pageHeight,
+      excerpt: String(excerptText || "").slice(0, 240),
+    };
+  }
+  // Passo A: ocorrência em um único nó de texto.
+  const allNodes = collectTextNodes(document.body);
+  for (const node of allNodes) {
+    const built = buildNorm(node.textContent);
+    const idx = built.norm.indexOf(needle);
+    if (idx >= 0) {
+      const origStart = built.map[idx];
+      const origEnd = built.map[idx + needle.length - 1] + 1;
+      try {
+        const mark = markRange(node, origStart, origEnd);
+        return resultFor(mark, node.textContent);
+      } catch (e) { /* tenta o fallback cross-node */ }
+    }
+  }
+  // Passo B: cross-node dentro do menor bloco semântico que contém o trecho.
+  const blocks = Array.from(
+    document.querySelectorAll(
+      "p, li, td, th, tr, table, section, article, h1, h2, h3, h4, blockquote, dd, dt, div"
+    )
+  ).filter((block) => block.innerText && block.innerText.trim());
+  blocks.sort((a, b) => (a.innerText || "").length - (b.innerText || "").length);
+  for (const block of blocks) {
+    const blockNodes = collectTextNodes(block);
+    const parts = [];
+    let combined = "";
+    let combinedMap = [];
+    blockNodes.forEach((node, partIndex) => {
+      const built = buildNorm(node.textContent);
+      if (partIndex > 0) {
+        combined += " ";
+        combinedMap.push(null);
+      }
+      const base = combined.length;
+      combined += built.norm;
+      built.map.forEach((origIndex, localIndex) => {
+        combinedMap.push({ part: partIndex, local: localIndex, base: base });
+      });
+      parts.push({ node: node, built: built, base: base });
+    });
+    const idx = combined.indexOf(needle);
+    if (idx < 0) { continue; }
+    const matchEnd = idx + needle.length;
+    const segments = [];
+    parts.forEach((part, partIndex) => {
+      const segStart = Math.max(idx, part.base);
+      const segEnd = Math.min(matchEnd, part.base + part.built.norm.length);
+      if (segEnd <= segStart) { return; }
+      const localStart = segStart - part.base;
+      const localEnd = segEnd - part.base;
+      segments.push({
+        partIndex: partIndex,
+        node: part.node,
+        built: part.built,
+        origStart: part.built.map[localStart],
+        origEnd: part.built.map[localEnd - 1] + 1,
+      });
+    });
+    const excerptStart = Math.max(0, idx - 40);
+    const excerptEnd = Math.min(combined.length, matchEnd + 80);
+    const excerpt = combined.slice(excerptStart, excerptEnd);
+    let firstMark = null;
+    try {
+      for (let s = segments.length - 1; s >= 0; s--) {
+        const segment = segments[s];
+        const mark = markRange(segment.node, segment.origStart, segment.origEnd);
+        if (s === 0) { firstMark = mark; }
+      }
+    } catch (e) { firstMark = null; }
+    if (firstMark) { return resultFor(firstMark, excerpt); }
+    block.setAttribute("data-broll-hl", "1");
+    block.setAttribute("style", MARK_STYLE);
+    return resultFor(block, excerpt);
+  }
+  return notFound;
+}
+"""
+
+
+def _apply_passage_highlight(page: Any, highlight_text: str) -> dict[str, Any]:
+    try:
+        result = page.evaluate(_HIGHLIGHT_SCRIPT, highlight_text)
+    except Exception:
+        return {"found": False, "top": 0, "height": 0, "pageHeight": 0, "excerpt": ""}
+    return result if isinstance(result, dict) else {}
+
+
+def _recommended_window(info: dict[str, Any]) -> tuple[float, float]:
+    if not info.get("found"):
+        return (0.0, 0.65)
+    page_height = float(info.get("pageHeight") or 0)
+    if page_height <= 0:
+        return (0.0, 0.65)
+    center = (float(info.get("top") or 0) + float(info.get("height") or 0) / 2.0) / page_height
+    span = 0.3
+    start = min(max(center - span / 2.0, 0.0), 1.0 - span)
+    return (round(start, 4), round(start + span, 4))
+
+
+def _take_screenshot(page: Any, path: Path, page_height: int, clip_y: int = 0) -> None:
+    if page_height > _MAX_HEIGHT_PX:
+        start_y = max(0, min(int(clip_y), page_height - _MAX_HEIGHT_PX))
+        page.screenshot(
+            path=str(path),
+            full_page=True,
+            clip={
+                "x": 0,
+                "y": start_y,
+                "width": _VIEWPORT_WIDTH,
+                "height": min(_MAX_HEIGHT_PX, page_height - start_y),
+            },
+        )
+    else:
+        page.screenshot(path=str(path), full_page=True)
+
+
+def _resolve_session_and_locale(
+    url: str, locale: str | None, session: WebSessionConfig | None
+) -> tuple[WebSessionConfig, str]:
+    resolved_session = session or WebSessionConfig.from_settings(Settings())
+    requested = locale if locale is not None else resolved_session.locale
+    resolved_locale = infer_locale_from_url(url, requested or "auto")
+    return resolved_session, resolved_locale
+
+
+def _collect_page_image_infos(page: Any) -> list[Mapping[str, object]]:
+    infos: list[Mapping[str, object]] = []
+    try:
+        raw_images = page.evaluate(
+            """() => Array.from(document.images).map((img) => ({
+                src: img.currentSrc || img.src,
+                naturalWidth: img.naturalWidth
+            }))"""
+        )
+    except Exception:
+        return infos
+    if isinstance(raw_images, list):
+        for entry in raw_images:
+            if isinstance(entry, dict):
+                infos.append({str(k): v for k, v in entry.items()})
+    return infos
+
+
+def _page_height(page: Any) -> int:
+    try:
+        value = page.evaluate("document.documentElement.scrollHeight")
+    except Exception:
+        return 0
+    return int(value) if isinstance(value, (int, float)) else 0
+
+
 def capture_website(
     url: str,
     output_dir: Path,
@@ -177,16 +602,25 @@ def capture_website(
     min_image_width: int = 800,
     max_images: int = 5,
     timeout_ms: int = 25000,
+    *,
+    highlight_text: str | None = None,
+    locale: str | None = None,
+    session: WebSessionConfig | None = None,
 ) -> WebCaptureResult:
-    """Captura um site em tela cheia (Playwright), ocultando banners de cookie."""
+    """Captura um site (tela cheia ou janela do destaque), ocultando banners."""
     target_url = _validate_http_url(url)
     if timeout_ms <= 0:
         raise ValueError("timeout_ms deve ser > 0")
     if max_images < 0 or min_image_width < 0:
         raise ValueError("max_images e min_image_width devem ser >= 0")
+    base_url, fragment_text = parse_text_fragment(target_url)
+    effective_highlight = highlight_text if highlight_text is not None else fragment_text
+    resolved_session, resolved_locale = _resolve_session_and_locale(
+        target_url, locale, session
+    )
     destination_dir = Path(output_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
-    screenshot_path = destination_dir / f"{_slug_for_url(target_url)}.png"
+    screenshot_path = destination_dir / f"{_slug_for_url(base_url)}.png"
 
     try:
         from playwright.sync_api import Error as PlaywrightError
@@ -197,60 +631,35 @@ def capture_website(
             "'playwright install chromium'"
         ) from exc
 
+    title = ""
+    page_image_infos: list[Mapping[str, object]] = []
+    highlight_info: dict[str, Any] = {}
     try:
-        with sync_playwright() as driver:
-            try:
-                browser = driver.chromium.launch()
-            except Exception as exc:
-                raise WebCaptureError(
-                    "falha ao iniciar o Chromium; execute "
-                    "'playwright install chromium': " + str(exc)
-                ) from exc
-            try:
-                with browser.new_context(
-                    viewport={"width": _VIEWPORT_WIDTH, "height": _VIEWPORT_HEIGHT},
-                    device_scale_factor=1,
-                ) as context, context.new_page() as page:
-                    page.goto(target_url, wait_until="load", timeout=timeout_ms)
-                    page.add_style_tag(content=_HIDE_CSS)
-                    _warmup_lazy_images(page)
-                    title = str(page.title() or "")
-                    page_image_infos: list[Mapping[str, object]] = []
-                    if extract_images:
-                        raw_images = page.evaluate(
-                            """() => Array.from(document.images).map((img) => ({
-                                src: img.currentSrc || img.src,
-                                naturalWidth: img.naturalWidth
-                            }))"""
-                        )
-                        if isinstance(raw_images, list):
-                            for entry in raw_images:
-                                if isinstance(entry, dict):
-                                    page_image_infos.append(
-                                        {str(k): v for k, v in entry.items()}
-                                    )
-                    try:
-                        page_height = int(
-                            page.evaluate(
-                                "document.documentElement.scrollHeight"
-                            )
-                        )
-                    except Exception:
-                        page_height = 0
-                    if page_height > _MAX_HEIGHT_PX:
-                        page.screenshot(
-                            path=str(screenshot_path),
-                            clip={
-                                "x": 0,
-                                "y": 0,
-                                "width": _VIEWPORT_WIDTH,
-                                "height": _MAX_HEIGHT_PX,
-                            },
-                        )
-                    else:
-                        page.screenshot(path=str(screenshot_path), full_page=True)
-            finally:
-                browser.close()
+        with sync_playwright() as driver, _open_web_page(
+            driver, resolved_session, resolved_locale
+        ) as page:
+                _navigate_and_verify(
+                    page,
+                    base_url,
+                    timeout_ms,
+                    resolved_session.challenge_wait_sec,
+                )
+                page.add_style_tag(content=_HIDE_CSS)
+                _warmup_lazy_images(page)
+                title = str(page.title() or "")
+                if extract_images:
+                    page_image_infos = _collect_page_image_infos(page)
+                if effective_highlight:
+                    highlight_info = _apply_passage_highlight(
+                        page, effective_highlight
+                    )
+                page_height = _page_height(page)
+                clip_y = 0
+                if page_height > _MAX_HEIGHT_PX and highlight_info.get("found"):
+                    clip_y = int(
+                        float(highlight_info.get("top") or 0) - _VIEWPORT_HEIGHT * 0.25
+                    )
+                _take_screenshot(page, screenshot_path, page_height, clip_y)
     except WebCaptureError:
         raise
     except PlaywrightError as exc:
@@ -264,12 +673,177 @@ def capture_website(
             min_image_width=min_image_width,
             max_images=max_images,
         )
+    start_pct, end_pct = _recommended_window(highlight_info)
     return WebCaptureResult(
         url=target_url,
         title=title,
         screenshot_path=screenshot_path,
         extracted_images=extracted,
+        highlight_text=effective_highlight,
+        highlight_found=bool(highlight_info.get("found")),
+        recommended_scroll_start_pct=start_pct,
+        recommended_scroll_end_pct=end_pct,
+        matched_excerpt=str(highlight_info.get("excerpt") or ""),
     )
+
+
+def capture_website_passages(
+    url: str,
+    passages: Sequence[str | None],
+    output_dir: Path,
+    *,
+    timeout_ms: int = 25000,
+    locale: str | None = None,
+    session: WebSessionConfig | None = None,
+) -> list[WebCaptureResult]:
+    """Abre ``base_url`` uma vez e gera 1 screenshot por passagem, na ordem."""
+    target_url = _validate_http_url(url)
+    if timeout_ms <= 0:
+        raise ValueError("timeout_ms deve ser > 0")
+    base_url, fragment_text = parse_text_fragment(target_url)
+    resolved_session, resolved_locale = _resolve_session_and_locale(
+        target_url, locale, session
+    )
+    destination_dir = Path(output_dir)
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    slug = _slug_for_url(base_url)
+
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise WebCaptureError(
+            "Playwright não instalado; execute 'pip install playwright' e "
+            "'playwright install chromium'"
+        ) from exc
+
+    results: list[WebCaptureResult] = []
+    try:
+        with sync_playwright() as driver, _open_web_page(
+            driver, resolved_session, resolved_locale
+        ) as page:
+                _navigate_and_verify(
+                    page,
+                    base_url,
+                    timeout_ms,
+                    resolved_session.challenge_wait_sec,
+                )
+                page.add_style_tag(content=_HIDE_CSS)
+                _warmup_lazy_images(page)
+                title = str(page.title() or "")
+                page_height = _page_height(page)
+                for index, passage in enumerate(passages, start=1):
+                    effective_highlight = (
+                        passage if passage is not None else fragment_text
+                    )
+                    highlight_info: dict[str, Any] = {}
+                    if effective_highlight:
+                        highlight_info = _apply_passage_highlight(
+                            page, effective_highlight
+                        )
+                    clip_y = 0
+                    if page_height > _MAX_HEIGHT_PX and highlight_info.get("found"):
+                        clip_y = int(
+                            float(highlight_info.get("top") or 0)
+                            - _VIEWPORT_HEIGHT * 0.25
+                        )
+                    shot_path = destination_dir / f"{slug}-{index:02d}.png"
+                    _take_screenshot(page, shot_path, page_height, clip_y)
+                    start_pct, end_pct = _recommended_window(highlight_info)
+                    results.append(
+                        WebCaptureResult(
+                            url=base_url,
+                            title=title,
+                            screenshot_path=shot_path,
+                            extracted_images=[],
+                            highlight_text=effective_highlight,
+                            highlight_found=bool(highlight_info.get("found")),
+                            recommended_scroll_start_pct=start_pct,
+                            recommended_scroll_end_pct=end_pct,
+                            matched_excerpt=str(
+                                highlight_info.get("excerpt") or ""
+                            ),
+                        )
+                    )
+    except WebCaptureError:
+        raise
+    except PlaywrightError as exc:
+        raise WebCaptureError(f"falha ao capturar {target_url}: {exc}") from exc
+    return results
+
+
+def open_interactive_login_session(
+    url: str,
+    *,
+    storage_state_path: Path | None = None,
+    user_data_dir: Path | None = None,
+    browser_channel: WebBrowserChannel = "",
+    wait_for_enter: Callable[[], None] | None = None,
+) -> Path:
+    """Abre janela visível para login manual e salva a sessão (state ou perfil)."""
+    target_url = _validate_http_url(url)
+    if storage_state_path is None and user_data_dir is None:
+        raise ValueError(
+            "informe storage_state_path ou user_data_dir para salvar a sessão"
+        )
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise WebCaptureError(
+            "Playwright não instalado; execute 'pip install playwright' e "
+            "'playwright install chromium'"
+        ) from exc
+    channel = browser_channel or None
+    saved_path: Path | None = None
+    with sync_playwright() as driver:
+        browser: Any = None
+        context: Any = None
+        page: Any = None
+        try:
+            if user_data_dir is not None:
+                profile_dir = Path(user_data_dir)
+                profile_dir.mkdir(parents=True, exist_ok=True)
+                context = driver.chromium.launch_persistent_context(
+                    str(profile_dir),
+                    headless=False,
+                    channel=channel,
+                    viewport={"width": _VIEWPORT_WIDTH, "height": _VIEWPORT_HEIGHT},
+                    locale="pt-BR",
+                )
+                page = context.new_page()
+                saved_path = profile_dir
+            else:
+                browser = driver.chromium.launch(headless=False, channel=channel)
+                context = browser.new_context(
+                    viewport={"width": _VIEWPORT_WIDTH, "height": _VIEWPORT_HEIGHT},
+                    locale="pt-BR",
+                )
+                page = context.new_page()
+            with contextlib.suppress(Exception):
+                page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            if wait_for_enter is not None:
+                wait_for_enter()
+            else:
+                input(
+                    "Conclua o login/verificação na janela aberta e pressione Enter aqui..."
+                )
+            if storage_state_path is not None:
+                dest = Path(storage_state_path)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                context.storage_state(path=str(dest))
+                saved_path = dest
+        finally:
+            if page is not None:
+                with contextlib.suppress(Exception):
+                    page.close()
+            if context is not None:
+                with contextlib.suppress(Exception):
+                    context.close()
+            if browser is not None:
+                with contextlib.suppress(Exception):
+                    browser.close()
+    assert saved_path is not None
+    return saved_path
 
 
 # Alias usado em descrições anteriores do plano.
@@ -277,9 +851,13 @@ capture_website_fullpage = capture_website
 
 
 __all__ = [
+    "WebBlockedError",
     "WebCaptureError",
     "WebCaptureResult",
+    "WebSessionConfig",
     "capture_website",
     "capture_website_fullpage",
+    "capture_website_passages",
     "extract_large_images",
+    "open_interactive_login_session",
 ]

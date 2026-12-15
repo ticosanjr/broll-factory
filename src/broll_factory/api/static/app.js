@@ -503,6 +503,19 @@
       }
       var fitSelect = $("ingest-fit-mode");
       var kenBurnsInput = $("ingest-ken-burns");
+      var durationInput = $("ingest-site-duration");
+      var clipsInput = $("ingest-clips-per-video");
+      var siteConfig = {
+        duration_sec: Number(durationInput && durationInput.value ? durationInput.value : 10),
+        camera_preset: ($("ingest-site-camera") || {}).value || "full_turn",
+        scroll_mode: ($("ingest-site-scroll") || {}).value || "down_up",
+        animated: Boolean($("ingest-site-animated") && $("ingest-site-animated").checked),
+        enable_3d: Boolean($("ingest-site-3d") && $("ingest-site-3d").checked),
+        enable_scroll: true,
+        enable_highlight: Boolean(
+          $("ingest-site-highlight") && $("ingest-site-highlight").checked
+        ),
+      };
       UI.withLoading(ingestBtn, async function () {
         try {
           var response = await apiFetch("/api/jobs/ingest", {
@@ -513,7 +526,12 @@
               extra_tags: tagCheck.valid,
               alpha: $("ingest-alpha").checked,
               include_ken_burns: Boolean(kenBurnsInput && kenBurnsInput.checked),
-              fit_mode: fitSelect && fitSelect.value ? fitSelect.value : "auto"
+              fit_mode: fitSelect && fitSelect.value ? fitSelect.value : "auto",
+              site_config: siteConfig,
+              slice_long_videos: Boolean(
+                $("ingest-slice-long") && $("ingest-slice-long").checked
+              ),
+              clips_per_video: Number(clipsInput && clipsInput.value ? clipsInput.value : 5),
             })
           });
           var job = await response.json();
@@ -1574,6 +1592,24 @@
     if (out) { out.textContent = JSON.stringify(payload, null, 2); }
   }
 
+  async function refreshWebSessionBadge() {
+    var badges = document.querySelectorAll(".web-session-badge");
+    if (!badges.length) { return; }
+    try {
+      var response = await apiFetch("/api/web/session-status");
+      var status = await response.json();
+      var label = "sessão web: sem sessão salva";
+      if (status.cdp_configured) { label = "sessão web: CDP conectado"; }
+      else if (status.user_data_dir_exists) { label = "sessão web: perfil salvo"; }
+      else if (status.storage_state_exists) { label = "sessão web: sessão salva"; }
+      badges.forEach(function (badge) { badge.textContent = label; });
+    } catch (e) {
+      badges.forEach(function (badge) {
+        badge.textContent = "sessão web: indisponível";
+      });
+    }
+  }
+
   async function loadSystem() {
     var statsBox = $("stats-cards");
     var doctorBox = $("doctor-list");
@@ -1633,6 +1669,7 @@
       }
     });
     UI.refreshBadges();
+    await refreshWebSessionBadge();
   }
 
   var systemRefresh = $("system-refresh");
@@ -1824,4 +1861,5 @@
   });
 
   loadQueue().catch(function (e) { toast(e.message); });
+  refreshWebSessionBadge();
 })();

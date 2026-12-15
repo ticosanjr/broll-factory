@@ -12,6 +12,7 @@ VideoEncoder = Literal["auto", "h264_nvenc", "libx264"]
 TweetProviderName = Literal["auto", "syndication", "twitterapi_io", "manual"]
 EmbedDevice = Literal["auto", "cuda", "cpu"]
 AlphaFormatChoice = Literal["mov", "webm"]
+WebBrowserChannel = Literal["", "chrome", "msedge", "chromium"]
 
 
 class Settings(BaseSettings):
@@ -50,14 +51,32 @@ class Settings(BaseSettings):
     music_max_duration_sec: float = Field(default=600.0, gt=0.0)
     api_token: str | None = None
     cors_origins: str = ""
+    web_browser_channel: WebBrowserChannel = ""
+    web_user_data_dir: Path | None = None
+    web_storage_state_path: Path | None = None
+    web_cdp_url: str | None = None
+    web_headless: bool = True
+    web_challenge_wait_sec: float = Field(default=12.0, ge=0.0, le=120.0)
+    web_default_locale: str = "auto"
+    site_default_duration_sec: float = Field(default=10.0, gt=0.0, le=60.0)
 
-    @field_validator("ytdlp_cookies_file", mode="before")
+    @field_validator(
+        "ytdlp_cookies_file", "web_user_data_dir", "web_storage_state_path", mode="before"
+    )
     @classmethod
     def _empty_cookies_file_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         if isinstance(value, Path) and str(value) == ".":
             return None
+        return value
+
+    @field_validator("web_cdp_url", mode="before")
+    @classmethod
+    def _empty_cdp_url_to_none(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
         return value
 
     @field_validator(
@@ -99,6 +118,18 @@ class Settings(BaseSettings):
                 "ytdlp_cookies_file e ytdlp_cookies_from_browser são "
                 "mutuamente exclusivos; configure apenas um deles"
             )
+        if self.web_cdp_url:
+            if not self.web_cdp_url.startswith(
+                ("http://", "https://", "ws://", "wss://")
+            ):
+                raise ValueError(
+                    "web_cdp_url deve começar com http://, https://, ws:// ou wss://"
+                )
+            if self.web_user_data_dir is not None:
+                raise ValueError(
+                    "web_cdp_url e web_user_data_dir são mutuamente exclusivos; "
+                    "configure apenas um deles"
+                )
         if self.tweet_provider == "twitterapi_io" and not self.twitterapi_io_key:
             raise ValueError(
                 "twitterapi_io_key é obrigatório quando "

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import tempfile
 import threading
 import uuid
 from collections.abc import Sequence
@@ -13,9 +15,11 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from broll_factory.db import normalize_tag
+from broll_factory.extractors.web import WebCaptureResult, WebSessionConfig
 from broll_factory.media.ffmpeg import FitMode
-from broll_factory.pipeline.ingest import IngestPipeline
+from broll_factory.pipeline.ingest import IngestPipeline, classify_url
 from broll_factory.pipeline.sfx import SfxIngestPipeline
+from broll_factory.render.renderer import SiteRenderConfig
 
 JobStatus = Literal["queued", "running", "completed", "failed"]
 JobKind = Literal["ingest_urls", "slice_entity", "ingest_sfx_folder"]
@@ -145,6 +149,9 @@ class JobManager:
         alpha: bool = False,
         include_ken_burns: bool = False,
         fit_mode: FitMode = "auto",
+        site_config: SiteRenderConfig | None = None,
+        slice_long_videos: bool = False,
+        clips_per_video: int = 5,
     ) -> JobRecord:
         url_list = [str(url) for url in urls]
         if not url_list:
@@ -159,6 +166,9 @@ class JobManager:
             bool(alpha),
             bool(include_ken_burns),
             fit_mode,
+            site_config,
+            bool(slice_long_videos),
+            int(clips_per_video),
         )
         return self._snapshot(record)
 
@@ -170,17 +180,71 @@ class JobManager:
         alpha: bool,
         include_ken_burns: bool,
         fit_mode: FitMode = "auto",
+        site_config: SiteRenderConfig | None = None,
+        slice_long_videos: bool = False,
+        clips_per_video: int = 5,
     ) -> None:
         self._set_running(job_id)
+        resolved_site_config: SiteRenderConfig = (
+            site_config
+            if site_config is not None
+            else SiteRenderConfig(
+                duration_sec=float(
+                    getattr(
+                        getattr(self.pipeline, "settings", None),
+                        "site_default_duration_sec",
+                        10.0,
+                    )
+                )
+            )
+        )
+        pipeline_settings = getattr(self.pipeline, "settings", None)
+        resolved_session = (
+            WebSessionConfig.from_settings(pipeline_settings)
+            if pipeline_settings is not None
+            else WebSessionConfig()
+        )
+        precapture_dir: Path | None = None
+        precaptured: dict[str, WebCaptureResult | Exception] = {}
+        try:
+            tmp_root = Path(
+                getattr(self.pipeline.settings, "tmp_dir", None)
+                or (self.pipeline.settings.data_dir / "tmp")
+            )
+            tmp_root.mkdir(parents=True, exist_ok=True)
+            precapture_dir = Path(
+                tempfile.mkdtemp(prefix="jobs-precapture-", dir=str(tmp_root))
+            )
+            pre_capture_fn = getattr(self.pipeline, "pre_capture_websites", None)
+            if callable(pre_capture_fn):
+                precaptured = pre_capture_fn(
+                    urls,
+                    precapture_dir,
+                    site_config=resolved_site_config,
+                    web_session=resolved_session,
+                )
+        except Exception:
+            precaptured = {}
         try:
             for url in urls:
                 try:
+                    precaptured_for_url: WebCaptureResult | Exception | None = None
+                    try:
+                        if classify_url(url) == "website":
+                            precaptured_for_url = precaptured.get(url)
+                    except ValueError:
+                        precaptured_for_url = None
                     records = self.pipeline.ingest_url(
                         url,
                         extra_tags=extra_tags,
                         alpha=alpha,
                         include_ken_burns=include_ken_burns,
                         fit_mode=fit_mode,
+                        site_config=resolved_site_config,
+                        web_session=resolved_session,
+                        slice_long_videos=bool(slice_long_videos),
+                        clips_per_video=int(clips_per_video),
+                        _precaptured=precaptured_for_url,
                     )
                     self._advance(
                         job_id,
@@ -193,6 +257,9 @@ class JobManager:
         except Exception:
             self._finish(job_id, "failed")
             return
+        finally:
+            if precapture_dir is not None:
+                shutil.rmtree(precapture_dir, ignore_errors=True)
         self._finish(job_id, "completed")
 
     def submit_slice_entity(

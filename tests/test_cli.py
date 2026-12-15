@@ -159,10 +159,13 @@ def test_ingest_invalid_tag_returns_2(
     assert capsys.readouterr().err
 
 
-def test_ingest_without_urls_argparse_exits_2(tmp_path: Path) -> None:
-    with pytest.raises(SystemExit) as exc_info:
-        main(["ingest", "--data-dir", str(tmp_path / "data")])
-    assert exc_info.value.code == 2
+def test_ingest_without_urls_argparse_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # URLs são opcionais no parser (existe --urls-file); o handler retorna 2.
+    code = main(["ingest", "--data-dir", str(tmp_path / "data")])
+    assert code == 2
+    assert "--urls-file" in capsys.readouterr().err
 
 
 def test_slice_entity_invalid_slug_returns_2(
