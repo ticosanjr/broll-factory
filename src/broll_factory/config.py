@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     embed_model_id: str = "google/siglip-base-patch16-256-multilingual"
     embed_device: EmbedDevice = "auto"
     api_host: str = "127.0.0.1"
-    api_port: int = Field(default=8765, ge=1, le=65535)
+    api_port: int = Field(default=64011, ge=1, le=65535)
     ytdlp_cookies_file: Path | None = None
     ytdlp_cookies_from_browser: str | None = None
     ytdlp_js_runtime: str | None = None

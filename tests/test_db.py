@@ -52,7 +52,7 @@ def test_settings_defaults_derived_from_data_dir(tmp_path: Path) -> None:
     assert settings.tweet_provider == "auto"
     assert settings.embed_model_id == "google/siglip-base-patch16-256-multilingual"
     assert settings.api_host == "127.0.0.1"
-    assert settings.api_port == 8765
+    assert settings.api_port == 64011
 
 
 def test_settings_fail_closed_without_key() -> None:

@@ -168,8 +168,8 @@ set "VENV_EXE=.venv\Scripts\broll-factory.exe"
 set "VENV_PY=.venv\Scripts\python.exe"
 if not exist "%VENV_EXE%" goto :missing_exe
 set "API_HOST=127.0.0.1"
-set "API_PORT=8765"
-if exist ".env" for /f "usebackq tokens=1,2 delims=|" %%a in (`"%VENV_PY%" -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore') if pathlib.Path('.env').exists() else ''; d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('API_HOST', '127.0.0.1') + '|' + d.get('API_PORT', '8765'))"`) do (
+set "API_PORT=64011"
+if exist ".env" for /f "usebackq tokens=1,2 delims=|" %%a in (`"%VENV_PY%" -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore') if pathlib.Path('.env').exists() else ''; d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('API_HOST', '127.0.0.1') + '|' + d.get('API_PORT', '64011'))"`) do (
   set "API_HOST=%%a"
   set "API_PORT=%%b"
 )

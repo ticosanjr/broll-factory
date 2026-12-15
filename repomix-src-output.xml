@@ -7922,7 +7922,7 @@ class Settings(BaseSettings):
     embed_model_id: str = "google/siglip-base-patch16-256-multilingual"
     embed_device: EmbedDevice = "auto"
     api_host: str = "127.0.0.1"
-    api_port: int = Field(default=8765, ge=1, le=65535)
+    api_port: int = Field(default=64011, ge=1, le=65535)
     ytdlp_cookies_file: Path | None = None
     ytdlp_cookies_from_browser: str | None = None
     ytdlp_js_runtime: str | None = None
@@ -14770,14 +14770,6 @@ __all__ = [
 ]
 </file>
 
-<file path="src/broll_factory/__init__.py">
-"""broll-factory: biblioteca local de B-rolls com busca semântica."""
-
-__version__ = "0.6.2"
-
-__all__ = ["__version__"]
-</file>
-
 <file path="src/broll_factory/cli.py">
 """CLI unificada ``broll-factory`` (argparse)."""
 
@@ -15999,6 +15991,14 @@ if __name__ == "__main__":
     raise SystemExit(main())
 </file>
 
+<file path="src/broll_factory/__init__.py">
+"""broll-factory: biblioteca local de B-rolls com busca semântica."""
+
+__version__ = "0.6.3"
+
+__all__ = ["__version__"]
+</file>
+
 <file path="pyproject.toml">
 [build-system]
 requires = ["hatchling>=1.24"]
@@ -16006,7 +16006,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "broll-factory"
-version = "0.6.2"
+version = "0.6.3"
 description = "Plataforma local custo 0 para biblioteca de B-rolls: SQLite + busca semântica SigLIP, motor HTML determinístico para vídeo, extratores yt-dlp/PySceneDetect, UI de aprovação, API FastAPI e servidor MCP"
 readme = "README.md"
 requires-python = ">=3.11"

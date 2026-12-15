@@ -18,7 +18,7 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.6.2-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.6.3-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -84,7 +84,7 @@ broll-factory export-fcpxml --srt roteiro.srt --out timeline.fcpxml --include-mu
 broll-factory reindex
 broll-factory gc            # dry-run seguro; --apply para limpar de verdade
 broll-factory backup --out backup.db
-broll-factory serve            # UI em http://127.0.0.1:8765
+broll-factory serve            # UI em http://127.0.0.1:64011 (troque com API_PORT no .env ou --port)
 broll-factory mcp              # servidor MCP em stdio
 broll-factory mcp-config       # JSON pronto para clientes MCP
 ```
@@ -117,7 +117,8 @@ ruff check . && mypy src tests && pytest -q
 npx -y repomix --style markdown -o repomix-output.md
 ```
 
-Release atual: `v0.6.2` (instalador/atualizador acelerado com `uv` +
+Release atual: `v0.6.3` (porta padrão da UI web `64011`, configurável via
+`API_PORT` no `.env` ou `serve --port`). Antes: instalador/atualizador acelerado com `uv` +
 fallback `pip`, skips idempotentes e `--dev` opcional). Veja `PLANO_V7.md`
 para o plano de correções P0/P1 da auditoria da v0.6.0 e o histórico em
 `PLANO.md`/`PLANO_V2.md`/`PLANO_V3.md`/`PLANO_V4.md`/`PLANO_V5.md`/`PLANO_V6.md`.
