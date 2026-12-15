@@ -8,7 +8,8 @@ import hmac
 import mimetypes
 import shutil
 import tempfile
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qs
@@ -49,6 +50,13 @@ from broll_factory.media.ffmpeg import (
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
 from broll_factory.pipeline.jobs import JobManager, JobRecord
+from broll_factory.pipeline.maintenance import (
+    GcReport,
+    backfill_dhashes,
+    backup_database,
+    garbage_collect,
+    reindex_embeddings,
+)
 from broll_factory.pipeline.matcher import (
     MatchPlan,
     ScriptCue,
@@ -62,10 +70,12 @@ from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.renderer import (
     HeadlineCardPayload,
+    QuoteCardPayload,
     RenderOptions,
     TweetCardPayload,
     render_headline_card,
     render_preview_png,
+    render_quote_card,
     render_tweet_card,
 )
 from broll_factory.search.embedder import (
@@ -86,6 +96,12 @@ _STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
 _STATIC_DIR = Path(__file__).parent / "static"
 _TWEET_TEMPLATE = (
     Path(__file__).resolve().parent.parent / "render" / "templates" / "tweet_card.html"
+)
+_HEADLINE_TEMPLATE = (
+    Path(__file__).resolve().parent.parent / "render" / "templates" / "headline_card.html"
+)
+_QUOTE_TEMPLATE = (
+    Path(__file__).resolve().parent.parent / "render" / "templates" / "quote_card.html"
 )
 
 
@@ -257,6 +273,24 @@ class ManualHeadlineRequest(BaseModel):
     payload: HeadlineCardPayload
     extra_tags: list[str] = Field(default_factory=list)
     duration_sec: float = 5.0
+
+
+class ManualQuoteRequest(BaseModel):
+    payload: QuoteCardPayload
+    extra_tags: list[str] = Field(default_factory=list)
+    duration_sec: float = 5.0
+
+
+class AssetStatusUpdate(BaseModel):
+    status: AssetStatus
+
+
+class MaintenanceReindexRequest(BaseModel):
+    force: bool = False
+
+
+class MaintenanceGcRequest(BaseModel):
+    dry_run: bool = True
 
 
 class IngestRequest(BaseModel):
@@ -454,71 +488,120 @@ def create_app(
             tags=list(tags),
         )
 
-    def _render_manual_tweet(
-        body: ManualTweetRequest, validated_tags: list[str]
+    def _render_preview_bytes(
+        template_path: Path,
+        payload_dict: dict[str, object],
+        alpha: bool,
+        tmp_dir: Path,
+    ) -> bytes:
+        """Renderiza preview PNG em temporário (limpo em ``finally``) e lê os bytes."""
+        with tempfile.NamedTemporaryFile(
+            prefix="preview-",
+            suffix=".png",
+            dir=str(tmp_dir),
+            delete=False,
+        ) as tmp_handle:
+            temp_path = Path(tmp_handle.name)
+        try:
+            render_preview_png(
+                template_path, payload_dict, temp_path, alpha=bool(alpha)
+            )
+            return temp_path.read_bytes()
+        finally:
+            with contextlib.suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+    def _register_rendered_card(
+        *,
+        render_fn: Callable[..., Any],
+        payload: Any,
+        duration_sec: float,
+        alpha: bool,
+        file_stem: str,
+        stem_hint: str,
+        source_type: str,
+        title: str,
+        tipo_tag: str,
+        validated_tags: list[str],
     ) -> AssetRecord:
-        work_dir = Path(tempfile.mkdtemp(prefix="manual-tweet-", dir=str(_tmp_dir())))
+        """Renderiza um card manual e o registra (thumbnail/dhash/embedding inclusos)."""
+        work_dir = Path(
+            tempfile.mkdtemp(prefix=f"{file_stem}-", dir=str(_tmp_dir()))
+        )
         try:
             suffix = (
-                f".{resolved_settings.default_alpha_format}"
-                if body.payload.alpha
-                else ".mp4"
+                f".{resolved_settings.default_alpha_format}" if alpha else ".mp4"
             )
-            temp_output = work_dir / f"manual-tweet{suffix}"
-            render_tweet_card(
-                body.payload,
+            temp_output = work_dir / f"{file_stem}{suffix}"
+            render_fn(
+                payload,
                 temp_output,
                 RenderOptions(
-                    duration_sec=float(body.duration_sec),
-                    alpha=bool(body.payload.alpha),
+                    duration_sec=float(duration_sec),
+                    alpha=bool(alpha),
                     alpha_format=resolved_settings.default_alpha_format,
                     encoder=resolved_settings.video_encoder,
                 ),
             )
-            uso_tag = "uso:alpha" if body.payload.alpha else "uso:fullscreen"
-            tags = list(dict.fromkeys(["tipo:tweet", uso_tag, *validated_tags]))
+            uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
+            tags = list(dict.fromkeys([tipo_tag, uso_tag, *validated_tags]))
             return _register_manual_file(
                 temp_output,
-                f"manual-tweet_{body.payload.author_handle}",
-                "tweet",
-                (body.payload.text or "")[:80],
+                stem_hint,
+                source_type,
+                title,
                 tags,
             )
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
+    def _render_manual_tweet(
+        body: ManualTweetRequest, validated_tags: list[str]
+    ) -> AssetRecord:
+        return _register_rendered_card(
+            render_fn=render_tweet_card,
+            payload=body.payload,
+            duration_sec=float(body.duration_sec),
+            alpha=bool(body.payload.alpha),
+            file_stem="manual-tweet",
+            stem_hint=f"manual-tweet_{body.payload.author_handle}",
+            source_type="tweet",
+            title=(body.payload.text or "")[:80],
+            tipo_tag="tipo:tweet",
+            validated_tags=validated_tags,
+        )
+
     def _render_manual_headline(
         body: ManualHeadlineRequest, validated_tags: list[str]
     ) -> AssetRecord:
-        work_dir = Path(tempfile.mkdtemp(prefix="manual-headline-", dir=str(_tmp_dir())))
-        try:
-            suffix = (
-                f".{resolved_settings.default_alpha_format}"
-                if body.payload.alpha
-                else ".mp4"
-            )
-            temp_output = work_dir / f"manual-headline{suffix}"
-            render_headline_card(
-                body.payload,
-                temp_output,
-                RenderOptions(
-                    duration_sec=float(body.duration_sec),
-                    alpha=bool(body.payload.alpha),
-                    alpha_format=resolved_settings.default_alpha_format,
-                    encoder=resolved_settings.video_encoder,
-                ),
-            )
-            uso_tag = "uso:alpha" if body.payload.alpha else "uso:fullscreen"
-            tags = list(dict.fromkeys(["tipo:headline", uso_tag, *validated_tags]))
-            return _register_manual_file(
-                temp_output,
-                f"manual-headline_{body.payload.source_name}",
-                "headline",
-                (body.payload.headline or "")[:80],
-                tags,
-            )
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+        return _register_rendered_card(
+            render_fn=render_headline_card,
+            payload=body.payload,
+            duration_sec=float(body.duration_sec),
+            alpha=bool(body.payload.alpha),
+            file_stem="manual-headline",
+            stem_hint=f"manual-headline_{body.payload.source_name}",
+            source_type="headline",
+            title=(body.payload.headline or "")[:80],
+            tipo_tag="tipo:headline",
+            validated_tags=validated_tags,
+        )
+
+    def _render_manual_quote(
+        body: ManualQuoteRequest, validated_tags: list[str]
+    ) -> AssetRecord:
+        return _register_rendered_card(
+            render_fn=render_quote_card,
+            payload=body.payload,
+            duration_sec=float(body.duration_sec),
+            alpha=bool(body.payload.alpha),
+            file_stem="manual-quote",
+            stem_hint=f"manual-quote_{body.payload.author}",
+            source_type="quote",
+            title=(body.payload.quote or "")[:80],
+            tipo_tag="tipo:quote",
+            validated_tags=validated_tags,
+        )
 
     @app.get("/", include_in_schema=False)
     async def root() -> FileResponse:
@@ -531,6 +614,95 @@ def create_app(
     @app.get("/api/doctor", response_model=DoctorReport)
     async def doctor() -> DoctorReport:
         return await asyncio.to_thread(run_doctor, resolved_settings)
+
+    @app.get("/api/mcp-config")
+    async def mcp_config() -> dict[str, object]:
+        project_dir = Path.cwd().resolve()
+        return {
+            "mcpServers": {
+                "broll-factory": {
+                    "command": str(project_dir / "broll-factory.bat"),
+                    "args": ["mcp"],
+                    "cwd": str(project_dir),
+                }
+            }
+        }
+
+    @app.post("/api/maintenance/reindex")
+    async def maintenance_reindex(
+        body: MaintenanceReindexRequest | None = None,
+    ) -> dict[str, object]:
+        force = bool(body.force) if body is not None else False
+
+        def _run_reindex() -> dict[str, object]:
+            dhash_report = backfill_dhashes(resolved_repo)
+            engine_obj: Any = resolved_engine
+            if engine_obj is None:
+                return {
+                    "dhashes_updated": int(dhash_report.updated),
+                    "indexed": 0,
+                    "skipped": 0,
+                    "errors": [list(error) for error in dhash_report.errors],
+                    "embeddings_skipped_reason": "search_engine não configurado",
+                }
+            report = reindex_embeddings(
+                resolved_repo,
+                resolved_engine,
+                force=force,
+                run_backfill=False,
+            )
+            return {
+                "dhashes_updated": int(dhash_report.updated),
+                "indexed": int(report.indexed),
+                "skipped": int(report.skipped),
+                "errors": [
+                    list(error)
+                    for error in [*dhash_report.errors, *report.errors]
+                ],
+            }
+
+        try:
+            return await asyncio.to_thread(_run_reindex)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/maintenance/gc", response_model=GcReport)
+    async def maintenance_gc(
+        body: MaintenanceGcRequest | None = None,
+    ) -> GcReport:
+        dry_run = bool(body.dry_run) if body is not None else True
+        try:
+            return await asyncio.to_thread(
+                garbage_collect, resolved_settings, resolved_repo, dry_run
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/maintenance/backup")
+    async def maintenance_backup() -> dict[str, object]:
+        db_path = resolved_settings.db_path
+        if db_path is None or not Path(db_path).exists():
+            raise HTTPException(status_code=404, detail="banco de dados não encontrado")
+        timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        dest = resolved_settings.data_dir / "backups" / f"broll-{timestamp}.db"
+        try:
+            backup_path = await asyncio.to_thread(
+                backup_database, Path(db_path), dest
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {
+            "backup_path": str(backup_path),
+            "size_bytes": int(Path(backup_path).stat().st_size),
+        }
 
     @app.get("/api/assets", response_model=list[AssetRecord])
     async def list_assets(
@@ -850,6 +1022,38 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/assets/{asset_id}/status", response_model=AssetRecord)
+    async def set_asset_status(
+        asset_id: int, body: AssetStatusUpdate
+    ) -> AssetRecord:
+        try:
+            return resolved_repo.set_status(asset_id, body.status)
+        except AssetNotFoundError as exc:
+            raise _not_found(asset_id) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/assets/{asset_id}")
+    async def delete_asset(asset_id: int, delete_file: bool = True) -> dict[str, object]:
+        record = _get_asset_or_404(asset_id)
+        files_removed = False
+        if delete_file:
+            targets = [Path(record.file_path)]
+            if record.thumb_path is not None:
+                targets.append(Path(record.thumb_path))
+            for target in targets:
+                existed = target.exists()
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
+                if existed:
+                    files_removed = True
+        resolved_repo.delete_asset(asset_id)
+        return {
+            "deleted": True,
+            "asset_id": int(asset_id),
+            "files_removed": bool(files_removed),
+        }
+
     @app.post("/api/assets/batch-tags", response_model=BatchTagsResult)
     async def batch_tags(body: BatchTagsRequest) -> BatchTagsResult:
         if not body.asset_ids:
@@ -1125,30 +1329,51 @@ def create_app(
 
     @app.post("/api/preview/tweet")
     async def preview_tweet(body: TweetCardPayload) -> Response:
-        with tempfile.NamedTemporaryFile(
-            prefix="preview-tweet-",
-            suffix=".png",
-            dir=str(_tmp_dir()),
-            delete=False,
-        ) as tmp_handle:
-            temp_path = Path(tmp_handle.name)
         try:
-            await asyncio.to_thread(
-                render_preview_png,
+            content = await asyncio.to_thread(
+                _render_preview_bytes,
                 _TWEET_TEMPLATE,
                 body.model_dump(mode="json"),
-                temp_path,
-                alpha=bool(body.alpha),
+                bool(body.alpha),
+                _tmp_dir(),
             )
-            content = temp_path.read_bytes()
             return Response(content=content, media_type="image/png")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        finally:
-            with contextlib.suppress(OSError):
-                temp_path.unlink(missing_ok=True)
+
+    @app.post("/api/preview/headline")
+    async def preview_headline(body: HeadlineCardPayload) -> Response:
+        try:
+            content = await asyncio.to_thread(
+                _render_preview_bytes,
+                _HEADLINE_TEMPLATE,
+                body.model_dump(mode="json"),
+                bool(body.alpha),
+                _tmp_dir(),
+            )
+            return Response(content=content, media_type="image/png")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/preview/quote")
+    async def preview_quote(body: QuoteCardPayload) -> Response:
+        try:
+            content = await asyncio.to_thread(
+                _render_preview_bytes,
+                _QUOTE_TEMPLATE,
+                body.model_dump(mode="json"),
+                bool(body.alpha),
+                _tmp_dir(),
+            )
+            return Response(content=content, media_type="image/png")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/api/ingest/manual-tweet", status_code=201, response_model=AssetRecord)
     async def ingest_manual_tweet(body: ManualTweetRequest) -> AssetRecord:
@@ -1168,6 +1393,20 @@ def create_app(
         try:
             return await asyncio.to_thread(
                 _render_manual_headline, body, validated_tags
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/ingest/quote", status_code=201, response_model=AssetRecord)
+    async def ingest_quote(body: ManualQuoteRequest) -> AssetRecord:
+        validated_tags = _validate_extra_tags(body.extra_tags)
+        if float(body.duration_sec) <= 0:
+            raise HTTPException(status_code=400, detail="duration_sec deve ser > 0")
+        try:
+            return await asyncio.to_thread(
+                _render_manual_quote, body, validated_tags
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1462,6 +1701,7 @@ def create_app(
 
 __all__ = [
     "AssetMetadataUpdate",
+    "AssetStatusUpdate",
     "BatchStatusRequest",
     "BatchStatusResult",
     "BatchTagsRequest",
@@ -1474,7 +1714,10 @@ __all__ = [
     "MusicSearchRequest",
     "MusicUrlRequest",
     "StatsResponse",
+    "MaintenanceGcRequest",
+    "MaintenanceReindexRequest",
     "ManualHeadlineRequest",
+    "ManualQuoteRequest",
     "ManualTweetRequest",
     "MatchScriptRequest",
     "SearchRequest",

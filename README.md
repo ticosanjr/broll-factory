@@ -18,7 +18,7 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.6.3-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.7.0-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -91,9 +91,15 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
 
 ## API, UI e MCP
 
-- `broll-factory serve` sobe a API FastAPI + UI web modular em 6 abas
-  (Inbox, Acervo paginado com edição inline/lote, Ingestão & Criação,
-  Entidades & Descoberta YouTube, Roteiro & FCPXML, Diagnóstico & Sistema).
+- `broll-factory serve` sobe a API FastAPI + WebUI v0.7 em 6 abas: Inbox em
+  2 colunas (fila + inspetor fixo de tags com chips removíveis e navegação
+  `J`/`K`), Acervo/Galeria com cards limpos e Drawer lateral de edição
+  completa, Ingestão & Criação com sub-abas (URLs em lote, Upload com
+  Dropzone drag-and-drop e Estúdio de Cards Tweet/Manchete/Citação com
+  Preview PNG lado a lado), Entidades & Descoberta YouTube, Roteiro &
+  FCPXML com barra de cobertura, e Diagnóstico & Sistema com manutenção
+  do banco (reindex/GC/backup) e configuração MCP na própria UI — tudo com
+  tooltips, dock global de jobs, toasts por severidade e confirmações.
 - Endpoints em destaque: `/api/assets` (paginado/ordenado com
   `X-Total-Count`), `/api/assets/batch-status`, `/api/assets/batch-tags`,
   `/api/jobs/ingest`, `/api/jobs/slice-entity`, `/api/sfx/*`, `/api/music/*`,
@@ -117,8 +123,11 @@ ruff check . && mypy src tests && pytest -q
 npx -y repomix --style markdown -o repomix-output.md
 ```
 
-Release atual: `v0.6.3` (porta padrão da UI web `64011`, configurável via
-`API_PORT` no `.env` ou `serve --port`). Antes: instalador/atualizador acelerado com `uv` +
-fallback `pip`, skips idempotentes e `--dev` opcional). Veja `PLANO_V7.md`
+Release atual: `v0.7.0` (reformulação completa da WebUI: endpoints novos de
+preview/quote/manutenção/MCP, design system com tooltips/sub-abas/Drawer/
+Dock de jobs e E2E real em Playwright). Porta padrão da UI web `64011`
+(configurável via `API_PORT` no `.env` ou `serve --port`). Antes:
+instalador/atualizador acelerado com `uv` + fallback `pip`, skips
+idempotentes e `--dev` opcional. Veja `PLANO_V8.md` e `PLANO_V7.md`
 para o plano de correções P0/P1 da auditoria da v0.6.0 e o histórico em
 `PLANO.md`/`PLANO_V2.md`/`PLANO_V3.md`/`PLANO_V4.md`/`PLANO_V5.md`/`PLANO_V6.md`.

@@ -13,58 +13,14 @@
     systemLoaded: false
   };
 
-  function $(id) { return document.getElementById(id); }
-
-  function el(tag, className, text) {
-    var node = document.createElement(tag);
-    if (className) { node.className = className; }
-    if (typeof text === "string" && text.length > 0) { node.textContent = text; }
-    return node;
-  }
-
-  var toastTimer = null;
-  function toast(message) {
-    var box = $("toast");
-    box.textContent = String(message);
-    box.classList.add("show");
-    if (toastTimer) { clearTimeout(toastTimer); }
-    toastTimer = setTimeout(function () { box.classList.remove("show"); }, 4200);
-  }
-
-  function getToken() {
-    try { return localStorage.getItem("broll_api_token") || ""; } catch (e) { return ""; }
-  }
-
-  async function apiFetch(path, options) {
-    var opts = options || {};
-    var headers = Object.assign({}, opts.headers || {});
-    var token = getToken();
-    if (token) { headers["X-API-Key"] = token; }
-    opts.headers = headers;
-    var response = await fetch(path, opts);
-    if (!response.ok) {
-      var detail = "";
-      try { detail = await response.text(); } catch (e) { detail = ""; }
-      if (response.status === 401) {
-        toast("401: informe o API Token na aba Diagnóstico & Sistema.");
-      }
-      throw new Error(detail || ("HTTP " + response.status));
-    }
-    return response;
-  }
-
-  function mediaUrl(kind, assetId) {
-    var base = "/" + kind + "/" + assetId;
-    var token = getToken();
-    return token ? base + "?token=" + encodeURIComponent(token) : base;
-  }
-
-  function parseTags(text) {
-    return String(text || "")
-      .split(/[\s,]+/)
-      .map(function (part) { return part.trim(); })
-      .filter(function (part) { return part.length > 0; });
-  }
+  var UI = window.__BrollUI;
+  var $ = UI.$;
+  var el = UI.el;
+  var toast = UI.toast;
+  var getToken = UI.getToken;
+  var apiFetch = UI.apiFetch;
+  var mediaUrl = UI.mediaUrl;
+  var parseTags = UI.parseTags;
 
   function formatBadge(asset) {
     var bits = [];
@@ -118,6 +74,41 @@
     });
   });
 
+  /* ---------------- sub-abas (ingestão e roteiro) ---------------- */
+
+  document.querySelectorAll('#tab-ingest .subtab-btn').forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var name = btn.getAttribute("data-subtab") || "urls";
+      document.querySelectorAll('#tab-ingest .subtab-btn').forEach(function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+      document.querySelectorAll('#tab-ingest .subtab-panel').forEach(function (panel) {
+        panel.classList.toggle("active", panel.id === "subtab-" + name);
+      });
+    });
+  });
+
+  function switchScriptTab(name) {
+    document.querySelectorAll(".script-subtab-btn").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-script-tab") === name);
+    });
+    ["matched", "gaps", "sfx", "music"].forEach(function (tabName) {
+      var panel = $("script-panel-" + tabName);
+      if (!panel) { return; }
+      if (tabName === "matched") {
+        panel.style.display = name === "matched" ? "" : "none";
+      } else {
+        panel.classList.toggle("active", tabName === name);
+      }
+    });
+  }
+
+  document.querySelectorAll(".script-subtab-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      switchScriptTab(btn.getAttribute("data-script-tab") || "matched");
+    });
+  });
+
   /* ---------------- inbox ---------------- */
 
   var queueEl = $("queue");
@@ -134,6 +125,68 @@
     });
     var asset = activeAsset();
     if (asset && asset.id !== previousId) { tagsInput.value = (asset.tags || []).join(", "); }
+    renderInspector(asset);
+  }
+
+  function renderInspector(asset) {
+    var titleEl = $("inspector-title");
+    var metaEl = $("inspector-meta");
+    var chipsEl = $("inspector-chips");
+    if (!titleEl || !metaEl || !chipsEl) { return; }
+    chipsEl.replaceChildren();
+    if (!asset) {
+      titleEl.textContent = "Nenhum item selecionado";
+      metaEl.textContent = "Passe o mouse ou use J/K para trocar de item.";
+      return;
+    }
+    titleEl.textContent = "#" + asset.id + " " + (asset.title || asset.source_type || "");
+    var bits = [asset.media_type || "video"];
+    if (asset.width && asset.height) { bits.push(asset.width + "x" + asset.height); }
+    if (asset.duration_sec) { bits.push(Number(asset.duration_sec).toFixed(1) + "s"); }
+    if (typeof asset.bpm === "number") { bits.push(Math.round(asset.bpm) + " BPM"); }
+    if (typeof asset.lufs === "number") { bits.push(asset.lufs.toFixed(1) + " LUFS"); }
+    bits.push(asset.status || "");
+    metaEl.textContent = bits.filter(Boolean).join(" · ");
+    (asset.tags || []).forEach(function (tag) {
+      var chip = el("span", null, tag);
+      var removeBtn = el("button", "chip-remove", "×");
+      removeBtn.type = "button";
+      removeBtn.setAttribute("aria-label", "Remover tag " + tag);
+      removeBtn.addEventListener("click", async function () {
+        try {
+          var remaining = (asset.tags || []).filter(function (t) { return t !== tag; });
+          var response = await apiFetch("/api/assets/" + asset.id + "/tags", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tags: remaining }),
+          });
+          var updated = await response.json();
+          asset.tags = updated.tags || remaining;
+          tagsInput.value = (asset.tags || []).join(", ");
+          renderInspector(asset);
+          toast("Tag removida.", "success");
+        } catch (e) { toast(e.message, "error"); }
+      });
+      chip.appendChild(removeBtn);
+      chipsEl.appendChild(chip);
+    });
+  }
+
+  function refreshInboxSelectedCount() {
+    var label = $("inbox-selected-count");
+    if (!label) { return; }
+    var count = queueEl.querySelectorAll(".batch-select:checked").length;
+    label.textContent = count + " selecionado(s)";
+  }
+
+  function moveActive(delta) {
+    var next = Math.max(
+      0,
+      Math.min(state.activeIndex + delta, Math.max(0, state.assets.length - 1))
+    );
+    setActive(next);
+    var node = queueEl.querySelectorAll(".card")[next];
+    if (node && node.scrollIntoView) { node.scrollIntoView({ block: "nearest" }); }
   }
 
   async function act(assetId, action, query, method) {
@@ -145,11 +198,15 @@
   async function approve(asset) {
     await act(asset.id, "approve");
     removeActive();
+    toast("Asset aprovado.", "success");
+    UI.refreshBadges();
   }
 
   async function reject(asset, deleteFile) {
     await act(asset.id, "reject", deleteFile ? "?delete_file=true" : "");
     removeActive();
+    toast(deleteFile ? "Asset rejeitado e apagado." : "Asset rejeitado.", "success");
+    UI.refreshBadges();
   }
 
   function removeActive() {
@@ -234,6 +291,7 @@
     selectBox.className = "batch-select";
     selectBox.value = String(asset.id);
     selectBox.setAttribute("aria-label", "Selecionar para lote");
+    selectBox.addEventListener("change", refreshInboxSelectedCount);
     actions.appendChild(selectBox);
 
     var approveBtn = el("button", null, "Aprovar (A)");
@@ -244,7 +302,16 @@
     rejectBtn.addEventListener("click", function () { reject(asset, false).catch(function (e) { toast(e.message); }); });
     var deleteBtn = el("button", "secondary", "Rejeitar e apagar");
     deleteBtn.type = "button";
-    deleteBtn.addEventListener("click", function () { reject(asset, true).catch(function (e) { toast(e.message); }); });
+    deleteBtn.addEventListener("click", async function () {
+      var confirmed = await UI.confirmDialog({
+        title: "Rejeitar e apagar",
+        message: "Rejeitar o asset #" + asset.id + " e apagar os arquivos do disco?",
+        confirmLabel: "Apagar",
+        danger: true,
+      });
+      if (!confirmed) { return; }
+      reject(asset, true).catch(function (e) { toast(e.message, "error"); });
+    });
     actions.appendChild(approveBtn);
     actions.appendChild(rejectBtn);
     actions.appendChild(deleteBtn);
@@ -255,12 +322,22 @@
   function renderQueue() {
     queueEl.replaceChildren();
     if (!state.assets.length) {
-      queueEl.appendChild(el("div", "empty", "Inbox vazio. Ingira URLs na aba Ingestão & Criação."));
+      var emptyBox = el("div", "empty");
+      emptyBox.appendChild(el("div", null, "Inbox vazio. Ingira URLs na aba Ingestão & Criação."));
+      var gotoIngestBtn = el("button", null, "Ir para Ingestão & Criação");
+      gotoIngestBtn.type = "button";
+      gotoIngestBtn.addEventListener("click", function () { activateTab("ingest"); });
+      emptyBox.appendChild(gotoIngestBtn);
+      queueEl.appendChild(emptyBox);
+      renderInspector(null);
+      refreshInboxSelectedCount();
       return;
     }
     state.assets.forEach(function (asset, index) {
       queueEl.appendChild(cardFor(asset, index));
     });
+    renderInspector(activeAsset());
+    refreshInboxSelectedCount();
   }
 
   async function loadQueue() {
@@ -272,6 +349,7 @@
     renderQueue();
     var asset = activeAsset();
     if (asset) { tagsInput.value = (asset.tags || []).join(", "); }
+    UI.refreshBadges();
   }
 
   document.querySelectorAll(".mode-btn").forEach(function (button) {
@@ -292,6 +370,7 @@
       queueEl.querySelectorAll(".batch-select").forEach(function (box) {
         box.checked = selectAll.checked;
       });
+      refreshInboxSelectedCount();
     });
   }
 
@@ -304,22 +383,53 @@
     });
   });
 
+  function showTagsError(message) {
+    var errorEl = $("tags-error");
+    if (errorEl) { errorEl.textContent = message || ""; }
+  }
+
+  if (tagsInput) {
+    tagsInput.addEventListener("input", function () {
+      var parsed = parseTags(tagsInput.value);
+      var check = UI.validateTags(parsed);
+      if (check.invalid.length) {
+        showTagsError(
+          "Tags inválidas: " + check.invalid.join(", ") +
+          " — use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood)."
+        );
+      } else {
+        showTagsError("");
+      }
+    });
+  }
+
   var tagsSave = $("tags-save");
   if (tagsSave) {
     tagsSave.addEventListener("click", async function () {
       var asset = activeAsset();
       if (!asset) { return; }
+      var parsedTags = parseTags(tagsInput.value);
+      var check = UI.validateTags(parsedTags);
+      if (check.invalid.length) {
+        showTagsError(
+          "Tags inválidas: " + check.invalid.join(", ") +
+          " — use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood)."
+        );
+        toast("Corrija as tags inválidas antes de salvar.", "warn");
+        return;
+      }
+      showTagsError("");
       try {
         var response = await apiFetch("/api/assets/" + asset.id + "/tags", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tags: parseTags(tagsInput.value) })
+          body: JSON.stringify({ tags: check.valid })
         });
         var updated = await response.json();
         asset.tags = updated.tags;
         renderQueue();
-        toast("Tags salvas.");
-      } catch (e) { toast(e.message); }
+        toast("Tags salvas.", "success");
+      } catch (e) { toast(e.message, "error"); }
     });
   }
 
@@ -347,78 +457,136 @@
   var batchRejectBtn = $("batch-reject-btn");
   if (batchRejectBtn) {
     batchRejectBtn.addEventListener("click", function () {
-      batchStatus("rejected", false).catch(function (e) { toast(e.message); });
+      batchStatus("rejected", false).catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+  var batchDeleteBtn = $("batch-delete-btn");
+  if (batchDeleteBtn) {
+    batchDeleteBtn.addEventListener("click", async function () {
+      var selectedCount = queueEl.querySelectorAll(".batch-select:checked").length;
+      if (!selectedCount) { toast("Nenhum item selecionado", "warn"); return; }
+      var confirmed = await UI.confirmDialog({
+        title: "Rejeitar e apagar selecionados",
+        message:
+          "Rejeitar " + selectedCount + " item(ns) e apagar os arquivos do disco?",
+        confirmLabel: "Apagar",
+        danger: true,
+      });
+      if (!confirmed) { return; }
+      batchStatus("rejected", true).catch(function (e) { toast(e.message, "error"); });
     });
   }
 
   /* ---------------- jobs (polling compartilhado) ---------------- */
 
   function pollJob(jobId, ui, onDone) {
-    function update(job) {
-      if (ui.wrap) { ui.wrap.style.display = "block"; }
-      if (ui.bar) { ui.bar.style.width = Number(job.progress_pct || 0) + "%"; }
-      if (ui.label) {
-        ui.label.textContent =
-          "Job " + String(job.job_id).slice(0, 8) + " · " + job.status + " · " +
-          job.completed + "/" + job.total + " (" + Number(job.progress_pct || 0) + "%)";
-      }
-    }
-    update({ job_id: jobId, status: "queued", completed: 0, total: 0, progress_pct: 0 });
-    var timer = setInterval(async function () {
-      try {
-        var response = await apiFetch("/api/jobs/" + jobId);
-        var current = await response.json();
-        update(current);
-        if (current.status === "completed" || current.status === "failed") {
-          clearInterval(timer);
-          onDone(current);
-        }
-      } catch (e) {
-        clearInterval(timer);
-        toast("Erro no polling do job: " + e.message);
-      }
-    }, 500);
-    return timer;
+    return UI.JobsDock.track(jobId, "Job", ui, onDone);
   }
 
   /* ---------------- ingestão & criação ---------------- */
 
   var ingestBtn = $("ingest-btn");
   if (ingestBtn) {
-    ingestBtn.addEventListener("click", async function () {
+    ingestBtn.addEventListener("click", function () {
       var reportEl = $("ingest-report");
       var urls = $("ingest-urls").value.split(/\s+/).filter(Boolean);
-      try {
-        var response = await apiFetch("/api/jobs/ingest", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            urls: urls,
-            extra_tags: parseTags($("ingest-tags").value),
-            alpha: $("ingest-alpha").checked
-          })
-        });
-        var job = await response.json();
-        pollJob(job.job_id, { wrap: $("job-progress-wrap"), bar: $("job-progress-bar"), label: $("job-progress-label") }, async function (current) {
-          reportEl.textContent =
-            "Criados: " + (current.created_ids || []).length +
-            " · Erros: " + (current.errors || []).length;
-          await loadQueue();
-        });
-      } catch (e) {
-        reportEl.textContent = "Erro ao enfileirar ingestão: " + e.message;
+      if (!urls.length) {
+        reportEl.textContent = "Cole ao menos uma URL.";
+        toast("Cole ao menos uma URL para ingerir.", "warn");
+        return;
       }
+      var tagCheck = UI.validateTags(parseTags($("ingest-tags").value));
+      if (tagCheck.invalid.length) {
+        reportEl.textContent = "Tags inválidas: " + tagCheck.invalid.join(", ");
+        toast("Corrija as tags inválidas antes de ingerir.", "error");
+        return;
+      }
+      var fitSelect = $("ingest-fit-mode");
+      var kenBurnsInput = $("ingest-ken-burns");
+      UI.withLoading(ingestBtn, async function () {
+        try {
+          var response = await apiFetch("/api/jobs/ingest", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              urls: urls,
+              extra_tags: tagCheck.valid,
+              alpha: $("ingest-alpha").checked,
+              include_ken_burns: Boolean(kenBurnsInput && kenBurnsInput.checked),
+              fit_mode: fitSelect && fitSelect.value ? fitSelect.value : "auto"
+            })
+          });
+          var job = await response.json();
+          pollJob(job.job_id, { wrap: $("job-progress-wrap"), bar: $("job-progress-bar"), label: $("job-progress-label") }, async function (current) {
+            var errors = current.errors || [];
+            var text =
+              "Criados: " + (current.created_ids || []).length +
+              " · Erros: " + errors.length;
+            if (errors.length) {
+              text += " · Primeiro erro: " + String(errors[0]);
+              toast("Ingestão concluída com erros: " + String(errors[0]), "warn");
+            } else {
+              toast("Ingestão concluída.", "success");
+            }
+            reportEl.textContent = text;
+            await loadQueue();
+            await UI.refreshBadges();
+          });
+        } catch (e) {
+          reportEl.textContent = "Erro ao enfileirar ingestão: " + e.message;
+          toast(e.message, "error");
+        }
+      });
     });
   }
 
-  async function uploadFileTo(endpoint) {
-    var reportEl = $("upload-report");
+  var AUDIO_EXTS = [".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac"];
+  var MEDIA_EXTS = [".mp4", ".mov", ".mkv", ".webm", ".png", ".jpg", ".jpeg", ".webp"];
+
+  function detectUploadKind(file) {
+    var name = String(file && file.name ? file.name : "").toLowerCase();
+    for (var i = 0; i < AUDIO_EXTS.length; i++) {
+      if (name.endsWith(AUDIO_EXTS[i])) { return "áudio"; }
+    }
+    for (var j = 0; j < MEDIA_EXTS.length; j++) {
+      if (name.endsWith(MEDIA_EXTS[j])) { return "vídeo/imagem"; }
+    }
+    return "tipo não detectado";
+  }
+
+  function formatFileSize(bytes) {
+    var value = Number(bytes || 0);
+    if (value < 1024) { return value + " B"; }
+    if (value < 1024 * 1024) { return (value / 1024).toFixed(1) + " KB"; }
+    return (value / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  function selectedUploadFiles() {
     var fileInput = $("upload-file");
-    var file = fileInput.files && fileInput.files[0];
-    if (!file) { reportEl.textContent = "Selecione um arquivo."; return; }
+    return fileInput && fileInput.files ? Array.from(fileInput.files) : [];
+  }
+
+  function updateUploadFileInfo() {
+    var info = $("upload-file-info");
+    if (!info) { return; }
+    var files = selectedUploadFiles();
+    if (!files.length) { info.textContent = ""; return; }
+    if (files.length === 1) {
+      var only = files[0];
+      info.textContent =
+        only.name + " · " + formatFileSize(only.size) + " · " + detectUploadKind(only);
+      return;
+    }
+    var total = files.reduce(function (sum, file) { return sum + Number(file.size || 0); }, 0);
+    info.textContent = files.length + " arquivos · " + formatFileSize(total);
+  }
+
+  async function uploadSingleFile(endpoint, file) {
     var form = new FormData();
     form.append("file", file);
     form.append("tags", $("upload-tags").value);
+    var autoApprove = $("upload-auto-approve");
+    if (autoApprove && autoApprove.checked) { form.append("auto_approve", "true"); }
     if (endpoint === "/api/upload/media") {
       form.append("ken_burns", "true");
       var fitSelect = $("upload-fit-mode");
@@ -430,44 +598,217 @@
       var bpmVal = $("upload-music-bpm").value || "";
       if (bpmVal.trim() !== "") { form.append("bpm", bpmVal); }
     }
+    var response = await apiFetch(endpoint, { method: "POST", body: form });
+    return response.json();
+  }
+
+  async function uploadSelectedFiles(endpoint) {
+    var reportEl = $("upload-report");
+    var files = selectedUploadFiles();
+    if (!files.length) {
+      reportEl.textContent = "Selecione um arquivo.";
+      toast("Selecione um arquivo para enviar.", "warn");
+      return;
+    }
+    for (var i = 0; i < files.length; i++) {
+      reportEl.textContent = "Enviando " + (i + 1) + "/" + files.length + "...";
+      await uploadSingleFile(endpoint, files[i]);
+    }
+    reportEl.textContent = "Upload criado no inbox.";
+    toast("Upload concluído.", "success");
+    await loadQueue();
+    await UI.refreshBadges();
+  }
+
+  async function uploadFileTo(endpoint) {
+    var reportEl = $("upload-report");
     try {
-      var response = await apiFetch(endpoint, { method: "POST", body: form });
-      await response.json();
-      reportEl.textContent = "Upload criado no inbox.";
-      await loadQueue();
+      await uploadSelectedFiles(endpoint);
     } catch (e) {
       reportEl.textContent = "Erro no upload: " + e.message;
+      toast(e.message, "error");
     }
+  }
+
+  var uploadDropzone = $("upload-dropzone");
+  var uploadFileInput = $("upload-file");
+  if (uploadDropzone && uploadFileInput) {
+    uploadDropzone.addEventListener("click", function () { uploadFileInput.click(); });
+    uploadDropzone.addEventListener("dragover", function (event) {
+      event.preventDefault();
+      uploadDropzone.classList.add("dragover");
+    });
+    uploadDropzone.addEventListener("dragleave", function () {
+      uploadDropzone.classList.remove("dragover");
+    });
+    uploadDropzone.addEventListener("drop", function (event) {
+      event.preventDefault();
+      uploadDropzone.classList.remove("dragover");
+      if (event.dataTransfer && event.dataTransfer.files) {
+        uploadFileInput.files = event.dataTransfer.files;
+        updateUploadFileInfo();
+      }
+    });
+  }
+  if (uploadFileInput) {
+    uploadFileInput.addEventListener("change", updateUploadFileInfo);
   }
 
   ["upload-media-btn", "upload-sfx-btn", "upload-music-btn"].forEach(function (id) {
     var btn = $(id);
     if (btn) {
       btn.addEventListener("click", function () {
-        uploadFileTo(btn.getAttribute("data-endpoint") || "/api/upload/media");
+        var endpoint = btn.getAttribute("data-endpoint") || "/api/upload/media";
+        UI.withLoading(btn, async function () { await uploadFileTo(endpoint); });
       });
     }
   });
 
+  var audioFolderBtn = $("audio-folder-btn");
+  if (audioFolderBtn) {
+    audioFolderBtn.addEventListener("click", function () {
+      var kindSelect = $("audio-import-kind");
+      var kind = kindSelect && kindSelect.value ? kindSelect.value : "sfx";
+      var folderPath = $("audio-folder-path") ? $("audio-folder-path").value.trim() : "";
+      var reportEl = $("audio-import-report");
+      if (!folderPath) {
+        if (reportEl) { reportEl.textContent = "Informe a pasta local."; }
+        toast("Informe a pasta local de áudio.", "warn");
+        return;
+      }
+      var endpoint = kind === "music" ? "/api/music/ingest-folder" : "/api/sfx/ingest-folder";
+      var autoApproveInput = $("upload-auto-approve");
+      UI.withLoading(audioFolderBtn, async function () {
+        try {
+          var response = await apiFetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              folder_path: folderPath,
+              extra_tags: parseTags($("upload-tags").value),
+              auto_approve: Boolean(autoApproveInput && autoApproveInput.checked),
+              recursive: true,
+            }),
+          });
+          var report = await response.json();
+          var createdCount = (report.created || []).length;
+          var errorCount = (report.errors || []).length;
+          if (reportEl) {
+            reportEl.textContent =
+              "Criados: " + createdCount + " · Erros: " + errorCount;
+          }
+          toast(
+            "Pasta importada: " + createdCount + " criado(s).",
+            errorCount ? "warn" : "success"
+          );
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          if (reportEl) { reportEl.textContent = "Erro ao importar pasta: " + e.message; }
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var audioUrlBtn = $("audio-url-btn");
+  if (audioUrlBtn) {
+    audioUrlBtn.addEventListener("click", function () {
+      var kindSelect = $("audio-import-kind");
+      var kind = kindSelect && kindSelect.value ? kindSelect.value : "sfx";
+      var url = $("audio-url-input") ? $("audio-url-input").value.trim() : "";
+      var reportEl = $("audio-import-report");
+      if (!url) {
+        if (reportEl) { reportEl.textContent = "Informe a URL do áudio."; }
+        toast("Informe a URL do áudio.", "warn");
+        return;
+      }
+      var endpoint = kind === "music" ? "/api/music/ingest-url" : "/api/sfx/ingest-url";
+      var autoApproveInput = $("upload-auto-approve");
+      UI.withLoading(audioUrlBtn, async function () {
+        try {
+          await apiFetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url: url,
+              extra_tags: parseTags($("upload-tags").value),
+              auto_approve: Boolean(autoApproveInput && autoApproveInput.checked),
+            }),
+          });
+          if (reportEl) { reportEl.textContent = "Áudio importado da URL."; }
+          toast("Áudio importado da URL.", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          if (reportEl) { reportEl.textContent = "Erro ao importar URL: " + e.message; }
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
   var seedSfxBtn = $("seed-sfx-btn");
   if (seedSfxBtn) {
-    seedSfxBtn.addEventListener("click", async function () {
-      try {
-        await apiFetch("/api/sfx/seed?auto_approve=true", { method: "POST" });
-        toast("Pack SFX inicial gerado (8 efeitos).");
-        await loadQueue();
-      } catch (e) { toast(e.message); }
+    seedSfxBtn.addEventListener("click", function () {
+      UI.withLoading(seedSfxBtn, async function () {
+        try {
+          await apiFetch("/api/sfx/seed?auto_approve=true", { method: "POST" });
+          toast("Pack SFX inicial gerado (8 efeitos).", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
   var seedMusicBtn = $("seed-music-btn");
   if (seedMusicBtn) {
-    seedMusicBtn.addEventListener("click", async function () {
-      try {
-        await apiFetch("/api/music/seed?auto_approve=true", { method: "POST" });
-        toast("Pack de músicas inicial gerado (4 beds).");
-        await loadQueue();
-      } catch (e) { toast(e.message); }
+    seedMusicBtn.addEventListener("click", function () {
+      UI.withLoading(seedMusicBtn, async function () {
+        try {
+          await apiFetch("/api/music/seed?auto_approve=true", { method: "POST" });
+          toast("Pack de músicas inicial gerado (4 beds).", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
+  }
+
+  var lastPreviewObjectUrl = null;
+
+  function studioFieldValue(id, fallback) {
+    var node = $(id);
+    return node && node.value ? node.value : fallback;
+  }
+
+  function studioMode() {
+    var select = $("studio-mode");
+    return select && select.value ? select.value : "tweet";
+  }
+
+  function studioDuration() {
+    var node = $("studio-duration");
+    var value = node ? Number(node.value) : 5.0;
+    return value > 0 ? value : 5.0;
+  }
+
+  function applyStudioMode() {
+    var mode = studioMode();
+    var groups = {
+      tweet: $("studio-fields-tweet"),
+      headline: $("studio-fields-headline"),
+      quote: $("studio-fields-quote"),
+    };
+    Object.keys(groups).forEach(function (name) {
+      if (groups[name]) { groups[name].style.display = name === mode ? "" : "none"; }
+    });
+  }
+
+  var studioModeSelect = $("studio-mode");
+  if (studioModeSelect) {
+    studioModeSelect.addEventListener("change", applyStudioMode);
+    applyStudioMode();
   }
 
   function manualTweetPayload() {
@@ -477,78 +818,182 @@
       text: $("manual-text").value,
       highlight_phrase: $("manual-highlight").value || null,
       verified: $("manual-verified").checked,
+      theme: studioFieldValue("studio-theme", "dark"),
+      camera_preset: studioFieldValue("studio-camera", "zoom_in"),
       alpha: $("manual-alpha").checked
     };
   }
 
-  var lastPreviewObjectUrl = null;
+  function manualHeadlinePayload() {
+    return {
+      source_name: $("headline-source").value,
+      headline: $("headline-title").value,
+      subtitle: $("headline-subtitle").value,
+      highlight_phrase: $("manual-highlight").value || null,
+      theme: studioFieldValue("studio-theme", "dark"),
+      camera_preset: studioFieldValue("studio-camera", "zoom_in"),
+      alpha: $("manual-alpha").checked
+    };
+  }
+
+  function manualQuotePayload() {
+    return {
+      quote: $("quote-text") ? $("quote-text").value : "",
+      author: $("quote-author") ? $("quote-author").value : "",
+      context: $("quote-context") ? $("quote-context").value : "",
+      source_label: $("quote-source") ? $("quote-source").value : "",
+      highlight_phrase: $("manual-highlight").value || null,
+      theme: studioFieldValue("studio-theme", "dark"),
+      camera_preset: studioFieldValue("studio-camera", "zoom_in"),
+      alpha: $("manual-alpha").checked
+    };
+  }
+
+  function studioPreviewRequest() {
+    var mode = studioMode();
+    if (mode === "headline") {
+      return { endpoint: "/api/preview/headline", payload: manualHeadlinePayload() };
+    }
+    if (mode === "quote") {
+      return { endpoint: "/api/preview/quote", payload: manualQuotePayload() };
+    }
+    return { endpoint: "/api/preview/tweet", payload: manualTweetPayload() };
+  }
+
+  function validatedStudioTags() {
+    var parsed = parseTags($("manual-tags").value);
+    var check = UI.validateTags(parsed);
+    if (check.invalid.length) {
+      toast(
+        "Tags inválidas: " + check.invalid.join(", ") +
+        " — use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood).",
+        "error"
+      );
+      return null;
+    }
+    return check.valid;
+  }
 
   var manualPreviewBtn = $("manual-preview-btn");
   if (manualPreviewBtn) {
-    manualPreviewBtn.addEventListener("click", async function () {
+    manualPreviewBtn.addEventListener("click", function () {
       var reportEl = $("manual-report");
-      try {
-        var response = await apiFetch("/api/preview/tweet", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(manualTweetPayload())
-        });
-        var blob = await response.blob();
-        var img = $("manual-preview-img");
-        if (lastPreviewObjectUrl) { URL.revokeObjectURL(lastPreviewObjectUrl); }
-        lastPreviewObjectUrl = URL.createObjectURL(blob);
-        img.src = lastPreviewObjectUrl;
-        img.style.display = "block";
-        reportEl.textContent = "Preview gerado.";
-      } catch (e) { reportEl.textContent = "Erro no preview: " + e.message; }
+      UI.withLoading(manualPreviewBtn, async function () {
+        try {
+          var request = studioPreviewRequest();
+          var response = await apiFetch(request.endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(request.payload)
+          });
+          var blob = await response.blob();
+          var img = $("manual-preview-img");
+          if (lastPreviewObjectUrl) { URL.revokeObjectURL(lastPreviewObjectUrl); }
+          lastPreviewObjectUrl = URL.createObjectURL(blob);
+          img.src = lastPreviewObjectUrl;
+          img.style.display = "block";
+          reportEl.textContent = "Preview gerado.";
+        } catch (e) {
+          reportEl.textContent = "Erro no preview: " + e.message;
+          toast(e.message, "error");
+        }
+      });
     });
   }
 
   var manualGenerateBtn = $("manual-generate-btn");
   if (manualGenerateBtn) {
-    manualGenerateBtn.addEventListener("click", async function () {
+    manualGenerateBtn.addEventListener("click", function () {
       var reportEl = $("manual-report");
-      try {
-        var response = await apiFetch("/api/ingest/manual-tweet", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            payload: manualTweetPayload(),
-            extra_tags: parseTags($("manual-tags").value),
-            duration_sec: 5.0
-          })
-        });
-        await response.json();
-        reportEl.textContent = "Tweet criado no inbox.";
-        await loadQueue();
-      } catch (e) { reportEl.textContent = "Erro ao gerar tweet: " + e.message; }
+      var tags = validatedStudioTags();
+      if (tags === null) { return; }
+      UI.withLoading(manualGenerateBtn, async function () {
+        try {
+          var response = await apiFetch("/api/ingest/manual-tweet", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              payload: manualTweetPayload(),
+              extra_tags: tags,
+              duration_sec: studioDuration()
+            })
+          });
+          await response.json();
+          reportEl.textContent = "Tweet criado no inbox.";
+          toast("Tweet criado no inbox.", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          reportEl.textContent = "Erro ao gerar tweet: " + e.message;
+          toast(e.message, "error");
+        }
+      });
     });
   }
 
   var headlineGenerateBtn = $("headline-generate-btn");
   if (headlineGenerateBtn) {
-    headlineGenerateBtn.addEventListener("click", async function () {
+    headlineGenerateBtn.addEventListener("click", function () {
       var reportEl = $("manual-report");
-      try {
-        var response = await apiFetch("/api/ingest/headline", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            payload: {
-              source_name: $("headline-source").value,
-              headline: $("headline-title").value,
-              subtitle: $("headline-subtitle").value,
-              highlight_phrase: $("manual-highlight").value || null,
-              alpha: $("manual-alpha").checked
-            },
-            extra_tags: parseTags($("manual-tags").value),
-            duration_sec: 5.0
-          })
-        });
-        await response.json();
-        reportEl.textContent = "Headline criada no inbox.";
-        await loadQueue();
-      } catch (e) { reportEl.textContent = "Erro ao gerar headline: " + e.message; }
+      var tags = validatedStudioTags();
+      if (tags === null) { return; }
+      UI.withLoading(headlineGenerateBtn, async function () {
+        try {
+          var response = await apiFetch("/api/ingest/headline", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              payload: manualHeadlinePayload(),
+              extra_tags: tags,
+              duration_sec: studioDuration()
+            })
+          });
+          await response.json();
+          reportEl.textContent = "Headline criada no inbox.";
+          toast("Headline criada no inbox.", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          reportEl.textContent = "Erro ao gerar headline: " + e.message;
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var quoteGenerateBtn = $("quote-generate-btn");
+  if (quoteGenerateBtn) {
+    quoteGenerateBtn.addEventListener("click", function () {
+      var reportEl = $("manual-report");
+      var quotePayload = manualQuotePayload();
+      if (!quotePayload.quote.trim() || !quotePayload.author.trim()) {
+        reportEl.textContent = "Preencha a citação e o autor.";
+        toast("Preencha a citação e o autor.", "warn");
+        return;
+      }
+      var tags = validatedStudioTags();
+      if (tags === null) { return; }
+      UI.withLoading(quoteGenerateBtn, async function () {
+        try {
+          var response = await apiFetch("/api/ingest/quote", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              payload: quotePayload,
+              extra_tags: tags,
+              duration_sec: studioDuration()
+            })
+          });
+          await response.json();
+          reportEl.textContent = "Citação criada no inbox.";
+          toast("Citação criada no inbox.", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          reportEl.textContent = "Erro ao gerar citação: " + e.message;
+          toast(e.message, "error");
+        }
+      });
     });
   }
 
@@ -556,12 +1001,20 @@
 
   var galleryGrid = $("gallery-grid");
 
+  function refreshGallerySelectedCount() {
+    var label = $("gallery-selected-count");
+    if (!label || !galleryGrid) { return; }
+    var count = galleryGrid.querySelectorAll(".batch-select:checked").length;
+    label.textContent = count + " selecionado(s)";
+  }
+
   function galleryCard(asset) {
     var card = el("div", "gallery-card");
     var selectBox = document.createElement("input");
     selectBox.type = "checkbox";
     selectBox.className = "batch-select";
     selectBox.value = String(asset.id);
+    selectBox.addEventListener("change", refreshGallerySelectedCount);
     card.appendChild(selectBox);
 
     if (asset.media_type === "video") {
@@ -583,67 +1036,27 @@
       card.appendChild(audio);
     }
 
-    var titleInput = document.createElement("input");
-    titleInput.type = "text";
-    titleInput.value = asset.title || "";
-    titleInput.placeholder = "Título";
-    card.appendChild(titleInput);
-
-    var descInput = document.createElement("input");
-    descInput.type = "text";
-    descInput.value = asset.description || "";
-    descInput.placeholder = "Descrição";
-    card.appendChild(descInput);
-
-    var bpmInput = document.createElement("input");
-    bpmInput.type = "number";
-    bpmInput.step = "0.1";
-    bpmInput.value = asset.bpm == null ? "" : String(asset.bpm);
-    bpmInput.placeholder = "BPM";
-    card.appendChild(bpmInput);
-
-    var keyInput = document.createElement("input");
-    keyInput.type = "text";
-    keyInput.value = asset.musical_key || "";
-    keyInput.placeholder = "Tom (ex.: Am)";
-    card.appendChild(keyInput);
-
-    var creatorInput = document.createElement("input");
-    creatorInput.type = "text";
-    creatorInput.value = asset.creator || "";
-    creatorInput.placeholder = "Creator (@handle)";
-    card.appendChild(creatorInput);
-
-    var licenseInput = document.createElement("input");
-    licenseInput.type = "text";
-    licenseInput.value = asset.license || "";
-    licenseInput.placeholder = "Licença (ex.: cc-by)";
-    card.appendChild(licenseInput);
-
+    card.appendChild(el("div", "title", asset.title || ("#" + asset.id)));
+    if (asset.status) { card.appendChild(el("span", "badge", asset.status)); }
+    if (asset.media_type) { card.appendChild(el("span", "badge", asset.media_type)); }
+    if (asset.width && asset.height) {
+      card.appendChild(el("span", "badge", asset.width + "x" + asset.height));
+    }
     addBadges(card, asset);
-    tagChips(card, asset.tags);
+    var chipsBox = el("div", "chips");
+    var allTags = asset.tags || [];
+    allTags.slice(0, 4).forEach(function (tag) { chipsBox.appendChild(el("span", null, tag)); });
+    if (allTags.length > 4) { chipsBox.appendChild(el("span", null, "+" + (allTags.length - 4))); }
+    card.appendChild(chipsBox);
 
     var actions = el("div", "card-actions");
-    var saveBtn = el("button", "secondary", "Salvar metadados");
-    saveBtn.type = "button";
-    saveBtn.addEventListener("click", async function () {
-      try {
-        var body = {
-          title: titleInput.value,
-          description: descInput.value,
-          musical_key: keyInput.value,
-          creator: creatorInput.value,
-          license: licenseInput.value
-        };
-        if (bpmInput.value !== "") { body.bpm = Number(bpmInput.value); }
-        await apiFetch("/api/assets/" + asset.id, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body)
-        });
-        toast("Metadados salvos.");
+    var detailsBtn = el("button", "secondary", "Detalhes / Editar");
+    detailsBtn.type = "button";
+    detailsBtn.addEventListener("click", function () {
+      UI.openAssetDrawer(asset, async function () {
         await loadGallery(state.galleryPage);
-      } catch (e) { toast(e.message); }
+        UI.refreshBadges();
+      });
     });
     var copyBtn = el("button", "secondary", "Copiar caminho");
     copyBtn.type = "button";
@@ -661,7 +1074,7 @@
       anchor.download = "";
       anchor.click();
     });
-    actions.appendChild(saveBtn);
+    actions.appendChild(detailsBtn);
     actions.appendChild(copyBtn);
     actions.appendChild(downloadBtn);
     card.appendChild(actions);
@@ -697,6 +1110,9 @@
       galleryGrid.appendChild(el("div", "empty", "Nenhum asset neste filtro."));
     }
     assets.forEach(function (asset) { galleryGrid.appendChild(galleryCard(asset)); });
+    var selectPageInput = $("gallery-select-page");
+    if (selectPageInput) { selectPageInput.checked = false; }
+    refreshGallerySelectedCount();
     $("gallery-page-info").textContent =
       "Página " + (state.galleryPage + 1) + " · " + total + " itens";
     $("gallery-prev").disabled = state.galleryPage <= 0;
@@ -721,26 +1137,107 @@
       loadGallery(0).catch(function (e) { toast(e.message); });
     });
   }
+  function gallerySelectedIds() {
+    return Array.from(galleryGrid.querySelectorAll(".batch-select:checked")).map(
+      function (input) { return Number(input.value); }
+    );
+  }
+
+  async function galleryBatchTags(mode) {
+    var ids = gallerySelectedIds();
+    if (!ids.length) { throw new Error("Nenhum item selecionado na galeria"); }
+    var parsed = parseTags($("gallery-batch-tags").value);
+    var check = UI.validateTags(parsed);
+    if (check.invalid.length) {
+      throw new Error(
+        "Tags inválidas: " + check.invalid.join(", ") +
+        " — use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood)."
+      );
+    }
+    await apiFetch("/api/assets/batch-tags", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        asset_ids: ids,
+        add_tags: mode === "add" ? check.valid : [],
+        remove_tags: mode === "remove" ? check.valid : [],
+      }),
+    });
+    toast(mode === "add" ? "Tags adicionadas." : "Tags removidas.", "success");
+    await loadGallery(state.galleryPage);
+  }
+
+  async function galleryBatchStatus(status) {
+    var ids = gallerySelectedIds();
+    if (!ids.length) { throw new Error("Nenhum item selecionado na galeria"); }
+    var response = await apiFetch("/api/assets/batch-status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ asset_ids: ids, status: status, delete_files: false }),
+    });
+    var result = await response.json();
+    toast(
+      "Atualizados: " + result.updated.length + " · Ausentes: " + result.missing.length,
+      "success"
+    );
+    await loadGallery(state.galleryPage);
+    UI.refreshBadges();
+  }
+
+  var galleryClearBtn = $("gallery-clear-btn");
+  if (galleryClearBtn) {
+    galleryClearBtn.addEventListener("click", async function () {
+      var mediaTypeEl = $("gallery-media-type");
+      var statusEl = $("gallery-status");
+      var orientationEl = $("gallery-orientation");
+      var tagEl = $("gallery-tag");
+      var qEl = $("gallery-q");
+      var sortEl = $("gallery-sort");
+      if (mediaTypeEl) { mediaTypeEl.value = ""; }
+      if (statusEl) { statusEl.value = ""; }
+      if (orientationEl) { orientationEl.value = "any"; }
+      if (tagEl) { tagEl.value = ""; }
+      if (qEl) { qEl.value = ""; }
+      if (sortEl) { sortEl.value = "newest"; }
+      var resultsEl = $("gallery-results");
+      if (resultsEl) { resultsEl.replaceChildren(); }
+      loadGallery(0).catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+
+  var gallerySelectPage = $("gallery-select-page");
+  if (gallerySelectPage && galleryGrid) {
+    gallerySelectPage.addEventListener("change", function () {
+      galleryGrid.querySelectorAll(".batch-select").forEach(function (box) {
+        box.checked = gallerySelectPage.checked;
+      });
+      refreshGallerySelectedCount();
+    });
+  }
+
+  var galleryBatchApproveBtn = $("gallery-batch-approve-btn");
+  if (galleryBatchApproveBtn) {
+    galleryBatchApproveBtn.addEventListener("click", function () {
+      galleryBatchStatus("approved").catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+  var galleryBatchRejectBtn = $("gallery-batch-reject-btn");
+  if (galleryBatchRejectBtn) {
+    galleryBatchRejectBtn.addEventListener("click", function () {
+      galleryBatchStatus("rejected").catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+
   var galleryApplyTagsBtn = $("gallery-apply-tags-btn");
   if (galleryApplyTagsBtn) {
-    galleryApplyTagsBtn.addEventListener("click", async function () {
-      try {
-        var ids = Array.from(galleryGrid.querySelectorAll(".batch-select:checked")).map(
-          function (input) { return Number(input.value); }
-        );
-        if (!ids.length) { throw new Error("Nenhum item selecionado na galeria"); }
-        await apiFetch("/api/assets/batch-tags", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            asset_ids: ids,
-            add_tags: parseTags($("gallery-batch-tags").value),
-            remove_tags: []
-          })
-        });
-        toast("Tags aplicadas.");
-        await loadGallery(state.galleryPage);
-      } catch (e) { toast(e.message); }
+    galleryApplyTagsBtn.addEventListener("click", function () {
+      galleryBatchTags("add").catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+  var galleryRemoveTagsBtn = $("gallery-remove-tags-btn");
+  if (galleryRemoveTagsBtn) {
+    galleryRemoveTagsBtn.addEventListener("click", function () {
+      galleryBatchTags("remove").catch(function (e) { toast(e.message, "error"); });
     });
   }
   var gallerySemanticBtn = $("gallery-semantic-btn");
@@ -796,68 +1293,132 @@
 
   /* ---------------- entidades & YouTube ---------------- */
 
+  function formatDurationMmSs(seconds) {
+    if (seconds == null) { return "?"; }
+    var total = Math.max(0, Math.round(Number(seconds)));
+    var minutes = Math.floor(total / 60);
+    var remainder = total % 60;
+    return minutes + ":" + String(remainder).padStart(2, "0");
+  }
+
   var discoverBtn = $("discover-btn");
   if (discoverBtn) {
-    discoverBtn.addEventListener("click", async function () {
+    discoverBtn.addEventListener("click", function () {
       var resultsEl = $("discover-results");
       resultsEl.replaceChildren();
-      var query = $("discover-query").value;
-      try {
-        var params = new URLSearchParams({ query: query, max_results: "5" });
-        var response = await apiFetch("/api/discover?" + params.toString());
-        var videos = await response.json();
-        if (!videos.length) {
-          resultsEl.appendChild(el("div", "empty", "Nenhum vídeo encontrado."));
-          return;
-        }
-        videos.forEach(function (video) {
-          var item = el("div", "discover-item");
-          var duration = video.duration_sec == null ? "?" : Math.round(video.duration_sec) + "s";
-          item.appendChild(el("div", null, video.title + " · " + duration + " · " + (video.channel || "")));
-          var sliceBtn = el("button", "secondary", "Fatiar para Entidade");
-          sliceBtn.type = "button";
-          sliceBtn.addEventListener("click", function () {
-            $("slice-url").value = video.url;
-            $("slice-entity").focus();
-            toast("URL preenchida no formulário de fatiamento.");
+      var query = $("discover-query").value.trim();
+      if (!query) {
+        toast("Digite um termo para buscar no YouTube.", "warn");
+        return;
+      }
+      UI.withLoading(discoverBtn, async function () {
+        try {
+          var maxResultsInput = $("discover-max-results");
+          var minSecInput = $("discover-min-sec");
+          var maxSecInput = $("discover-max-sec");
+          var params = new URLSearchParams({
+            query: query,
+            max_results: maxResultsInput && maxResultsInput.value ? maxResultsInput.value : "5",
+            min_sec: minSecInput && minSecInput.value ? minSecInput.value : "120",
+            max_sec: maxSecInput && maxSecInput.value ? maxSecInput.value : "7200",
           });
-          item.appendChild(sliceBtn);
-          resultsEl.appendChild(item);
-        });
-      } catch (e) { toast(e.message); }
+          var response = await apiFetch("/api/discover?" + params.toString());
+          var videos = await response.json();
+          if (!videos.length) {
+            resultsEl.appendChild(el("div", "empty", "Nenhum vídeo encontrado."));
+            return;
+          }
+          videos.forEach(function (video) {
+            var item = el("div", "discover-item surface");
+            var duration = formatDurationMmSs(video.duration_sec);
+            item.appendChild(el("div", null, video.title + " · " + duration + " · " + (video.channel || "")));
+            var sliceBtn = el("button", "secondary", "Fatiar para Entidade");
+            sliceBtn.type = "button";
+            sliceBtn.addEventListener("click", function () {
+              $("slice-url").value = video.url;
+              $("slice-entity").focus();
+              toast("URL preenchida no formulário de fatiamento.", "success");
+            });
+            item.appendChild(sliceBtn);
+            resultsEl.appendChild(item);
+          });
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
 
+  var sliceEntityInput = $("slice-entity");
+  if (sliceEntityInput) {
+    sliceEntityInput.addEventListener("input", function () {
+      var preview = $("slice-entity-preview");
+      if (preview) {
+        var slug = sliceEntityInput.value.trim().toLowerCase()
+          .replace(/[\s_]+/g, "-")
+          .replace(/[^a-z0-9-]/g, "")
+          .replace(/-+/g, "-")
+          .replace(/^-|-$/g, "");
+        preview.textContent = slug ? "ent:" + slug : "ent:…";
+      }
+    });
+  }
+
+  var SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   var sliceBtn = $("slice-submit-btn");
   if (sliceBtn) {
-    sliceBtn.addEventListener("click", async function () {
-      try {
-        var response = await apiFetch("/api/jobs/slice-entity", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            url_or_path: $("slice-url").value,
-            entity_slug: $("slice-entity").value,
-            max_clips: Number($("slice-max-clips").value || 30),
-            auto_approve: $("slice-approve").checked
-          })
-        });
-        var job = await response.json();
-        pollJob(job.job_id, { wrap: $("slice-progress-wrap"), bar: $("slice-progress-bar"), label: $("slice-progress-label") }, async function (current) {
-          var jobErrors = current.errors || [];
-          if (current.status === "failed" || jobErrors.length > 0) {
-            var firstError = jobErrors.length ? String(jobErrors[0]) : "erro desconhecido";
-            var message = "Fatiamento falhou (" + jobErrors.length + " erro(s)): " + firstError;
-            toast(message);
-            var label = $("slice-progress-label");
-            if (label) { label.textContent = message; }
+    sliceBtn.addEventListener("click", function () {
+      var urlValue = $("slice-url").value.trim();
+      var slugValue = $("slice-entity").value.trim();
+      var labelEl = $("slice-progress-label");
+      if (!urlValue) {
+        if (labelEl) { labelEl.textContent = "Informe a URL ou caminho do vídeo."; }
+        toast("Informe a URL ou caminho do vídeo.", "warn");
+        return;
+      }
+      if (!SLUG_PATTERN.test(slugValue)) {
+        var suggestion = slugValue.toLowerCase()
+          .replace(/[\s_]+/g, "-")
+          .replace(/[^a-z0-9-]/g, "")
+          .replace(/-+/g, "-")
+          .replace(/^-|-$/g, "");
+        var warning =
+          "Slug inválido: use minúsculas, números e hífens" +
+          (suggestion ? " (ex.: \"" + suggestion + "\")." : ".");
+        if (labelEl) { labelEl.textContent = warning; }
+        toast(warning, "warn");
+        return;
+      }
+      var fitSelect = $("slice-fit-mode");
+      UI.withLoading(sliceBtn, async function () {
+        try {
+          var response = await apiFetch("/api/jobs/slice-entity", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url_or_path: urlValue,
+              entity_slug: slugValue,
+              max_clips: Number($("slice-max-clips").value || 30),
+              auto_approve: $("slice-approve").checked,
+              fit_mode: fitSelect && fitSelect.value ? fitSelect.value : "auto"
+            })
+          });
+          var job = await response.json();
+          pollJob(job.job_id, { wrap: $("slice-progress-wrap"), bar: $("slice-progress-bar"), label: $("slice-progress-label") }, async function (current) {
+            var jobErrors = current.errors || [];
+            if (current.status === "failed" || jobErrors.length > 0) {
+              var firstError = jobErrors.length ? String(jobErrors[0]) : "erro desconhecido";
+              var message = "Fatiamento falhou (" + jobErrors.length + " erro(s)): " + firstError;
+              toast(message, "error");
+              var label = $("slice-progress-label");
+              if (label) { label.textContent = message; }
+              await loadQueue();
+              return;
+            }
+            toast("Fatiamento concluído: " + (current.created_ids || []).length + " clipes.", "success");
             await loadQueue();
-            return;
-          }
-          toast("Fatiamento concluído: " + (current.created_ids || []).length + " clipes.");
-          await loadQueue();
-        });
-      } catch (e) { toast(e.message); }
+            await UI.refreshBadges();
+          });
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
 
@@ -871,6 +1432,17 @@
       $("script-srt").value = await file.text();
     });
   }
+  var scriptSrtBox = $("script-srt");
+  if (scriptSrtBox) {
+    scriptSrtBox.addEventListener("dragover", function (event) { event.preventDefault(); });
+    scriptSrtBox.addEventListener("drop", async function (event) {
+      event.preventDefault();
+      var dropped = event.dataTransfer && event.dataTransfer.files
+        ? event.dataTransfer.files[0]
+        : null;
+      if (dropped) { scriptSrtBox.value = await dropped.text(); }
+    });
+  }
 
   function renderPlanLines(containerId, lines) {
     var box = $(containerId);
@@ -880,70 +1452,134 @@
 
   var scriptMatchBtn = $("script-match-btn");
   if (scriptMatchBtn) {
-    scriptMatchBtn.addEventListener("click", async function () {
-      try {
-        var response = await apiFetch("/api/match-script", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            srt_content: $("script-srt").value,
-            min_score: Number($("script-min-score").value || 0.22),
-            include_sfx: $("script-include-sfx").checked,
-            include_music: $("script-include-music").checked,
-            music_query: $("script-music-query").value
-          })
-        });
-        var plan = await response.json();
-        state.lastPlan = plan;
-        $("script-summary").textContent =
-          "Cobertura: " + plan.matched_count + "/" + plan.total_cues +
-          " (" + Number(plan.coverage_ratio || 0).toFixed(2) + ") · gaps: " + plan.gap_count +
-          " · SFX: " + (plan.sfx_suggestions || []).length +
-          " · Música: " + (plan.music_tracks || []).length;
-        renderPlanLines("script-matched-list", (plan.matched || []).map(function (s) {
-          return "#" + s.asset_id + " [" + s.start_sec + "s] " + s.query;
-        }));
-        renderPlanLines("script-gaps-list", (plan.gaps || []).map(function (s) {
-          return "GAP #" + s.cue_index + ": " + s.query;
-        }));
-        renderPlanLines("script-sfx-list", (plan.sfx_suggestions || []).map(function (s) {
-          return "#" + s.asset_id + " @" + s.start_sec + "s · " + s.trigger_reason;
-        }));
-        renderPlanLines("script-music-list", (plan.music_tracks || []).map(function (s) {
-          return "#" + s.asset_id + " " + s.start_sec + "-" + s.end_sec + "s · " + s.title;
-        }));
-      } catch (e) { toast(e.message); }
+    scriptMatchBtn.addEventListener("click", function () {
+      UI.withLoading(scriptMatchBtn, async function () {
+        try {
+          var minWindowInput = $("script-min-window");
+          var maxWindowInput = $("script-max-window");
+          var response = await apiFetch("/api/match-script", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              srt_content: $("script-srt").value,
+              min_score: Number($("script-min-score").value || 0.22),
+              min_window_sec: Number(minWindowInput && minWindowInput.value ? minWindowInput.value : 2.0),
+              max_window_sec: Number(maxWindowInput && maxWindowInput.value ? maxWindowInput.value : 8.0),
+              include_sfx: $("script-include-sfx").checked,
+              include_music: $("script-include-music").checked,
+              music_query: $("script-music-query").value
+            })
+          });
+          var plan = await response.json();
+          state.lastPlan = plan;
+          $("script-summary").textContent =
+            "Cobertura: " + plan.matched_count + "/" + plan.total_cues +
+            " (" + Number(plan.coverage_ratio || 0).toFixed(2) + ") · gaps: " + plan.gap_count +
+            " · SFX: " + (plan.sfx_suggestions || []).length +
+            " · Música: " + (plan.music_tracks || []).length;
+          var coveragePct = Math.round(Number(plan.coverage_ratio || 0) * 100);
+          var coverageFill = $("script-coverage-fill");
+          if (coverageFill) { coverageFill.style.width = coveragePct + "%"; }
+          var coverageLabel = $("script-coverage-label");
+          if (coverageLabel) {
+            coverageLabel.textContent =
+              coveragePct + "% coberto · " + plan.matched_count + "/" + plan.total_cues + " cues";
+          }
+          switchScriptTab("matched");
+          renderPlanLines("script-matched-list", (plan.matched || []).map(function (s) {
+            return "#" + s.asset_id + " [" + s.start_sec + "s] " + s.query;
+          }));
+          renderPlanLines("script-gaps-list", (plan.gaps || []).map(function (s) {
+            return "GAP #" + s.cue_index + ": " + s.query;
+          }));
+          renderPlanLines("script-sfx-list", (plan.sfx_suggestions || []).map(function (s) {
+            return "#" + s.asset_id + " @" + s.start_sec + "s · " + s.trigger_reason;
+          }));
+          renderPlanLines("script-music-list", (plan.music_tracks || []).map(function (s) {
+            return "#" + s.asset_id + " " + s.start_sec + "-" + s.end_sec + "s · " + s.title;
+          }));
+          toast("Plano gerado: " + coveragePct + "% de cobertura.", "success");
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
 
   var scriptExportBtn = $("script-export-btn");
   if (scriptExportBtn) {
-    scriptExportBtn.addEventListener("click", async function () {
-      if (!state.lastPlan) { toast("Planeje os B-rolls antes de exportar."); return; }
-      try {
-        var response = await apiFetch("/api/export/fcpxml", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ plan: state.lastPlan, project_name: "broll_plan", fps: 30 })
-        });
-        var blob = await response.blob();
-        var anchor = document.createElement("a");
-        anchor.href = URL.createObjectURL(blob);
-        anchor.download = "timeline.fcpxml";
-        anchor.click();
-        setTimeout(function () { URL.revokeObjectURL(anchor.href); }, 2000);
-      } catch (e) { toast(e.message); }
+    scriptExportBtn.addEventListener("click", function () {
+      if (!state.lastPlan) { toast("Planeje os B-rolls antes de exportar.", "warn"); return; }
+      UI.withLoading(scriptExportBtn, async function () {
+        try {
+          var projectInput = $("script-project-name");
+          var fpsInput = $("script-fps");
+          var projectName = projectInput && projectInput.value.trim()
+            ? projectInput.value.trim()
+            : "broll_plan";
+          var response = await apiFetch("/api/export/fcpxml", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              plan: state.lastPlan,
+              project_name: projectName,
+              fps: Number(fpsInput && fpsInput.value ? fpsInput.value : 30),
+            })
+          });
+          var blob = await response.blob();
+          var anchor = document.createElement("a");
+          anchor.href = URL.createObjectURL(blob);
+          anchor.download = projectName.replace(/[^\w.-]+/g, "_") + ".fcpxml";
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+          setTimeout(function () { URL.revokeObjectURL(anchor.href); }, 2000);
+          toast("FCPXML exportado.", "success");
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
 
   /* ---------------- diagnóstico & sistema ---------------- */
+
+  function renderDiskUsage(stats) {
+    var box = $("disk-usage");
+    if (!box) { return; }
+    box.replaceChildren();
+    var usage = stats.disk_usage_mb || {};
+    var entries = [
+      ["media", usage.media || 0],
+      ["sfx", usage.sfx || 0],
+      ["music", usage.music || 0],
+      ["thumbs", usage.thumbs || 0],
+      ["db", usage.db || 0],
+    ];
+    var maxValue = entries.reduce(function (max, entry) {
+      return Math.max(max, Number(entry[1] || 0));
+    }, 0);
+    entries.forEach(function (entry) {
+      var label = entry[0] + " · " + Number(entry[1]).toFixed(1) + " MB";
+      box.appendChild(el("div", "muted", label));
+      var bar = el("div", "disk-bar");
+      var fill = document.createElement("div");
+      fill.style.width = maxValue > 0 ? (Number(entry[1]) / maxValue) * 100 + "%" : "0%";
+      bar.appendChild(fill);
+      box.appendChild(bar);
+    });
+    if (usage.total != null) {
+      box.appendChild(el("div", "muted", "Total: " + Number(usage.total).toFixed(1) + " MB"));
+    }
+  }
+
+  function showMaintenanceOutput(payload) {
+    var out = $("maintenance-output");
+    if (out) { out.textContent = JSON.stringify(payload, null, 2); }
+  }
 
   async function loadSystem() {
     var statsBox = $("stats-cards");
     var doctorBox = $("doctor-list");
     statsBox.replaceChildren();
     doctorBox.replaceChildren();
-    try {
+    var statsPromise = (async function () {
       var statsResponse = await apiFetch("/api/stats");
       var stats = await statsResponse.json();
       var cards = [
@@ -955,30 +1591,159 @@
       ];
       cards.forEach(function (pair) {
         var card = el("div", "stat-card");
-        card.appendChild(el("div", "value", pair[1]));
-        card.appendChild(el("div", "label", pair[0]));
+        card.appendChild(el("div", "stat-value", pair[1]));
+        card.appendChild(el("div", "stat-label", pair[0]));
         statsBox.appendChild(card);
       });
       var topLine = el("div", "muted", "Top entidades: " + (stats.top_entities || []).map(function (x) { return x[0] + " (" + x[1] + ")"; }).join(", "));
       statsBox.appendChild(topLine);
-    } catch (e) { toast(e.message); }
-    try {
+      var topMoods = el("div", "muted", "Top moods: " + (stats.top_moods || []).map(function (x) { return x[0] + " (" + x[1] + ")"; }).join(", "));
+      statsBox.appendChild(topMoods);
+      var topSfx = el("div", "muted", "Top SFX: " + (stats.top_sfx_tags || []).map(function (x) { return x[0] + " (" + x[1] + ")"; }).join(", "));
+      statsBox.appendChild(topSfx);
+      renderDiskUsage(stats);
+      var inboxBadge = $("badge-inbox-count");
+      if (inboxBadge) {
+        inboxBadge.textContent = String((stats.by_status || {}).inbox || 0);
+      }
+    })();
+    var doctorPromise = (async function () {
       var doctorResponse = await apiFetch("/api/doctor");
       var report = await doctorResponse.json();
       (report.checks || []).forEach(function (check) {
         var line = el("div", "plan-line");
-        line.appendChild(el("span", "status-" + check.status, check.status));
+        var badgeClass = check.status === "ok" ? "ok" : check.status === "warn" ? "warn" : "fail";
+        line.appendChild(el("span", "badge " + badgeClass, String(check.status || "").toUpperCase()));
         line.appendChild(el("span", null, " " + check.name + ": " + check.detail));
         if (check.fix_hint) { line.appendChild(el("div", "muted", "Fix: " + check.fix_hint)); }
         doctorBox.appendChild(line);
       });
-    } catch (e) { toast(e.message); }
+    })();
+    var mcpPromise = (async function () {
+      var mcpResponse = await apiFetch("/api/mcp-config");
+      var mcpConfig = await mcpResponse.json();
+      var codeEl = $("mcp-config-code");
+      if (codeEl) { codeEl.textContent = JSON.stringify(mcpConfig, null, 2); }
+    })();
+    var settled = await Promise.allSettled([statsPromise, doctorPromise, mcpPromise]);
+    settled.forEach(function (result) {
+      if (result.status === "rejected") {
+        var reason = result.reason;
+        toast(reason && reason.message ? reason.message : String(reason), "error");
+      }
+    });
+    UI.refreshBadges();
   }
 
   var systemRefresh = $("system-refresh");
   if (systemRefresh) {
     systemRefresh.addEventListener("click", function () {
-      loadSystem().catch(function (e) { toast(e.message); });
+      loadSystem().catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+
+  var maintenanceReindexBtn = $("maintenance-reindex-btn");
+  if (maintenanceReindexBtn) {
+    maintenanceReindexBtn.addEventListener("click", function () {
+      UI.withLoading(maintenanceReindexBtn, async function () {
+        try {
+          var response = await apiFetch("/api/maintenance/reindex", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ force: false }),
+          });
+          var payload = await response.json();
+          showMaintenanceOutput(payload);
+          toast("Reindexação concluída.", "success");
+          await loadSystem();
+          await loadQueue();
+        } catch (e) {
+          showMaintenanceOutput({ error: e.message });
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var maintenanceGcDryBtn = $("maintenance-gc-dry-btn");
+  if (maintenanceGcDryBtn) {
+    maintenanceGcDryBtn.addEventListener("click", function () {
+      UI.withLoading(maintenanceGcDryBtn, async function () {
+        try {
+          var response = await apiFetch("/api/maintenance/gc", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ dry_run: true }),
+          });
+          var payload = await response.json();
+          showMaintenanceOutput(payload);
+          toast("Auditoria de órfãos concluída (dry-run).", "success");
+        } catch (e) {
+          showMaintenanceOutput({ error: e.message });
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var maintenanceGcApplyBtn = $("maintenance-gc-apply-btn");
+  if (maintenanceGcApplyBtn) {
+    maintenanceGcApplyBtn.addEventListener("click", async function () {
+      var confirmed = await UI.confirmDialog({
+        title: "Limpar órfãos",
+        message: "Apagar arquivos órfãos e registros sem arquivo do banco?",
+        confirmLabel: "Limpar",
+        danger: true,
+      });
+      if (!confirmed) { return; }
+      UI.withLoading(maintenanceGcApplyBtn, async function () {
+        try {
+          var response = await apiFetch("/api/maintenance/gc", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ dry_run: false }),
+          });
+          var payload = await response.json();
+          showMaintenanceOutput(payload);
+          toast("Limpeza de órfãos concluída.", "success");
+          await loadSystem();
+          await loadQueue();
+        } catch (e) {
+          showMaintenanceOutput({ error: e.message });
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var maintenanceBackupBtn = $("maintenance-backup-btn");
+  if (maintenanceBackupBtn) {
+    maintenanceBackupBtn.addEventListener("click", function () {
+      UI.withLoading(maintenanceBackupBtn, async function () {
+        try {
+          var response = await apiFetch("/api/maintenance/backup", { method: "POST" });
+          var payload = await response.json();
+          showMaintenanceOutput(payload);
+          toast("Backup criado.", "success");
+        } catch (e) {
+          showMaintenanceOutput({ error: e.message });
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var mcpCopyBtn = $("mcp-config-copy-btn");
+  if (mcpCopyBtn) {
+    mcpCopyBtn.addEventListener("click", async function () {
+      var codeEl = $("mcp-config-code");
+      var text = codeEl ? codeEl.textContent : "";
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("JSON MCP copiado.", "success");
+      } catch (e) {
+        toast("Copie o JSON manualmente do bloco acima.", "info");
+      }
     });
   }
 
@@ -987,9 +1752,12 @@
     tokenInput.value = getToken();
     var tokenSave = $("api-token-save");
     if (tokenSave) {
-      tokenSave.addEventListener("click", function () {
+      tokenSave.addEventListener("click", async function () {
         try { localStorage.setItem("broll_api_token", tokenInput.value.trim()); } catch (e) {}
-        toast("Token salvo localmente.");
+        toast("Token salvo localmente.", "success");
+        await loadSystem().catch(function () {});
+        await loadQueue().catch(function () {});
+        UI.refreshBadges();
       });
     }
   }
@@ -997,6 +1765,12 @@
   /* ---------------- teclado ---------------- */
 
   document.addEventListener("keydown", async function (event) {
+    if (event.key === "Escape") {
+      if (UI.closeAssetDrawer()) { event.preventDefault(); return; }
+      var confirmModal = $("confirm-modal");
+      if (confirmModal && !confirmModal.hidden) { return; }
+      return;
+    }
     var target = event.target;
     var tagName = target && target.tagName ? target.tagName : "";
     if (tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" || (target && target.isContentEditable)) {
@@ -1012,15 +1786,27 @@
     if (!inboxPanel || !inboxPanel.classList.contains("active")) { return; }
     var asset = activeAsset();
     if (!asset) { return; }
-    if (event.code === "Space" && (asset.media_type === "sfx" || asset.media_type === "music")) {
+    if (event.key === "ArrowDown" || event.key === "j" || event.key === "J") {
+      event.preventDefault();
+      moveActive(1);
+      return;
+    }
+    if (event.key === "ArrowUp" || event.key === "k" || event.key === "K") {
+      event.preventDefault();
+      moveActive(-1);
+      return;
+    }
+    if (event.code === "Space") {
       event.preventDefault();
       var cardNode = queueEl.querySelector('[data-asset-id="' + asset.id + '"]');
-      var audioEl = cardNode ? cardNode.querySelector("audio") : null;
-      if (audioEl) {
-        if (audioEl.paused) {
-          var p = audioEl.play();
+      var mediaEl = cardNode
+        ? cardNode.querySelector("audio, video")
+        : null;
+      if (mediaEl) {
+        if (mediaEl.paused) {
+          var p = mediaEl.play();
           if (p && p.catch) { p.catch(function () {}); }
-        } else { audioEl.pause(); }
+        } else { mediaEl.pause(); }
       }
       return;
     }

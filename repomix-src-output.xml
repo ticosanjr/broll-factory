@@ -49,6 +49,7 @@ src/
         app.js
         index.html
         styles.css
+        ui_helpers.js
       __init__.py
       server.py
     extractors/
@@ -98,262 +99,1083 @@ pyproject.toml
 <files>
 This section contains the contents of the repository's files.
 
+<file path="src/broll_factory/api/static/ui_helpers.js">
+/* broll-factory UI helpers v0.7 — runtime compartilhado (DOM seguro, offline). */
+(function () {
+  "use strict";
+
+  function $(id) { return document.getElementById(id); }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (typeof text === "string" && text.length > 0) { node.textContent = text; }
+    return node;
+  }
+
+  function getToken() {
+    try { return localStorage.getItem("broll_api_token") || ""; } catch (e) { return ""; }
+  }
+
+  function mediaUrl(kind, assetId) {
+    var base = "/" + kind + "/" + assetId;
+    var token = getToken();
+    return token ? base + "?token=" + encodeURIComponent(token) : base;
+  }
+
+  function parseTags(text) {
+    return String(text || "")
+      .split(/[\s,]+/)
+      .map(function (part) { return part.trim(); })
+      .filter(function (part) { return part.length > 0; });
+  }
+
+  var TAG_PATTERN = /^(ent|tipo|tema|uso|sfx|music|mood):[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+  function validateTags(tags) {
+    var valid = [];
+    var invalid = [];
+    (tags || []).forEach(function (tag) {
+      if (TAG_PATTERN.test(String(tag))) { valid.push(String(tag)); }
+      else { invalid.push(String(tag)); }
+    });
+    return { valid: valid, invalid: invalid };
+  }
+
+  function formatApiError(status, rawText) {
+    if (status === 401) {
+      return "401: API Token inválido ou ausente — configure o token na aba Diagnóstico & Sistema.";
+    }
+    var text = String(rawText || "").trim();
+    if (!text) { return "HTTP " + status; }
+    try {
+      var parsed = JSON.parse(text);
+      if (parsed && typeof parsed.detail === "string" && parsed.detail.trim()) {
+        return parsed.detail.trim().slice(0, 300);
+      }
+      if (parsed && Array.isArray(parsed.detail)) {
+        var parts = parsed.detail.map(function (item) {
+          if (item && typeof item === "object") {
+            var loc = Array.isArray(item.loc)
+              ? item.loc.filter(function (p) { return p !== "body"; }).join(".")
+              : "";
+            var msg = item.msg ? String(item.msg) : "inválido";
+            return loc ? loc + ": " + msg : msg;
+          }
+          return String(item);
+        });
+        if (parts.length) { return parts.join("; ").slice(0, 300); }
+      }
+    } catch (e) { /* texto puro abaixo */ }
+    return text.slice(0, 300);
+  }
+
+  var toastIcons = { info: "ℹ", success: "✓", warn: "⚠", error: "✗" };
+  var legacyToastTimer = null;
+
+  function toast(message, level) {
+    var safeLevel = ["info", "success", "warn", "error"].indexOf(level) !== -1 ? level : "info";
+    var text = String(message);
+    var stack = $("toast-stack");
+    if (stack) {
+      var card = el("div", "toast-card " + safeLevel);
+      card.appendChild(el("span", null, (toastIcons[safeLevel] || "ℹ") + " " + text));
+      var closeBtn = el("button", null, "×");
+      closeBtn.type = "button";
+      closeBtn.setAttribute("aria-label", "Fechar aviso");
+      var removeCard = function () { card.remove(); };
+      closeBtn.addEventListener("click", removeCard);
+      card.appendChild(closeBtn);
+      stack.appendChild(card);
+      setTimeout(removeCard, 6000);
+    }
+    var legacy = $("toast");
+    if (legacy) {
+      legacy.textContent = text;
+      legacy.classList.add("show");
+      if (legacyToastTimer) { clearTimeout(legacyToastTimer); }
+      legacyToastTimer = setTimeout(function () { legacy.classList.remove("show"); }, 4200);
+    }
+  }
+
+  async function apiFetch(path, options) {
+    var opts = options || {};
+    var headers = Object.assign({}, opts.headers || {});
+    var token = getToken();
+    if (token) { headers["X-API-Key"] = token; }
+    opts.headers = headers;
+    var response = await fetch(path, opts);
+    if (!response.ok) {
+      var detail = "";
+      try { detail = await response.text(); } catch (e) { detail = ""; }
+      throw new Error(formatApiError(response.status, detail));
+    }
+    return response;
+  }
+
+  async function withLoading(button, asyncFn, loadingLabel) {
+    if (!button) { return asyncFn(); }
+    if (button.disabled) { return undefined; }
+    var originalText = button.textContent;
+    button.disabled = true;
+    button.classList.add("is-loading");
+    if (typeof loadingLabel === "string" && loadingLabel) { button.textContent = loadingLabel; }
+    try {
+      return await asyncFn();
+    } finally {
+      button.disabled = false;
+      button.classList.remove("is-loading");
+      button.textContent = originalText;
+    }
+  }
+
+  var confirmResolve = null;
+  var confirmKeyHandler = null;
+
+  function closeConfirm(result) {
+    var modal = $("confirm-modal");
+    if (modal) { modal.hidden = true; }
+    if (confirmKeyHandler) {
+      document.removeEventListener("keydown", confirmKeyHandler);
+      confirmKeyHandler = null;
+    }
+    var resolve = confirmResolve;
+    confirmResolve = null;
+    if (resolve) { resolve(result); }
+  }
+
+  function confirmDialog(options) {
+    var opts = options || {};
+    return new Promise(function (resolve) {
+      if (confirmResolve) { closeConfirm(false); }
+      confirmResolve = resolve;
+      var modal = $("confirm-modal");
+      var titleEl = $("confirm-title");
+      var messageEl = $("confirm-message");
+      var yesBtn = $("confirm-yes-btn");
+      var noBtn = $("confirm-no-btn");
+      if (!modal || !yesBtn || !noBtn) { resolve(false); return; }
+      if (titleEl) { titleEl.textContent = opts.title || "Confirmar"; }
+      if (messageEl) { messageEl.textContent = opts.message || ""; }
+      yesBtn.textContent = opts.confirmLabel || "Confirmar";
+      yesBtn.className = opts.danger ? "danger" : "";
+      yesBtn.onclick = function () { closeConfirm(true); };
+      noBtn.onclick = function () { closeConfirm(false); };
+      modal.onclick = function (event) {
+        if (event.target === modal) { closeConfirm(false); }
+      };
+      confirmKeyHandler = function (event) {
+        if (event.key === "Escape") { closeConfirm(false); }
+      };
+      document.addEventListener("keydown", confirmKeyHandler);
+      modal.hidden = false;
+      yesBtn.focus();
+    });
+  }
+
+  /* ---------------- JobsDock ---------------- */
+
+  var activeJobs = new Map();
+
+  function updateJobsBadge() {
+    var badge = $("badge-jobs-count");
+    if (badge) { badge.textContent = String(activeJobs.size); }
+  }
+
+  function dockCardText(job) {
+    var pct = Number(job.progress_pct || 0);
+    return job.status + " · " + (job.completed || 0) + "/" + (job.total || 0) + " (" + pct + "%)";
+  }
+
+  var JobsDock = {
+    track: function (jobId, label, inlineUi, onDone) {
+      var dock = $("jobs-dock");
+      var card = el("div", "jobs-dock-card");
+      var titleEl = el("div", null, String(label || "Job") + " · " + String(jobId).slice(0, 8));
+      titleEl.style.fontWeight = "700";
+      var statusEl = el("div", "muted", "queued");
+      var barWrap = el("div", "progress-wrap");
+      var bar = el("div", "progress-bar");
+      barWrap.appendChild(bar);
+      var closeBtn = el("button", "secondary", "×");
+      closeBtn.type = "button";
+      closeBtn.setAttribute("aria-label", "Fechar card do job");
+      closeBtn.addEventListener("click", function () { card.remove(); });
+      card.appendChild(titleEl);
+      card.appendChild(statusEl);
+      card.appendChild(barWrap);
+      card.appendChild(closeBtn);
+      if (dock) { dock.appendChild(card); }
+
+      var entry = { card: card };
+      activeJobs.set(jobId, entry);
+      updateJobsBadge();
+
+      function updateInline(job) {
+        if (!inlineUi) { return; }
+        if (inlineUi.wrap) { inlineUi.wrap.style.display = "block"; }
+        if (inlineUi.bar) { inlineUi.bar.style.width = Number(job.progress_pct || 0) + "%"; }
+        if (inlineUi.label) {
+          inlineUi.label.textContent =
+            "Job " + String(job.job_id || jobId).slice(0, 8) + " · " + job.status + " · " +
+            (job.completed || 0) + "/" + (job.total || 0) + " (" + Number(job.progress_pct || 0) + "%)";
+        }
+      }
+
+      function updateCard(job) {
+        statusEl.textContent = dockCardText(job);
+        bar.style.width = Number(job.progress_pct || 0) + "%";
+        updateInline(job);
+      }
+
+      updateCard({ job_id: jobId, status: "queued", completed: 0, total: 0, progress_pct: 0 });
+
+      var timer = setInterval(async function () {
+        try {
+          var response = await apiFetch("/api/jobs/" + jobId);
+          var current = await response.json();
+          updateCard(current);
+          if (current.status === "completed" || current.status === "failed") {
+            clearInterval(timer);
+            activeJobs.delete(jobId);
+            updateJobsBadge();
+            card.classList.add(current.status);
+            if (current.status === "failed") {
+              var errors = current.errors || [];
+              var first = errors.length ? String(errors[0]) : "erro desconhecido";
+              statusEl.textContent = "failed · " + errors.length + " erro(s): " + first;
+              if (inlineUi && inlineUi.label) {
+                inlineUi.label.textContent =
+                  "Falhou (" + errors.length + " erro(s)): " + first;
+              }
+            }
+            if (typeof onDone === "function") {
+              var doneResult = onDone(current);
+              if (doneResult && typeof doneResult.catch === "function") {
+                doneResult.catch(function (e) { toast(e.message, "error"); });
+              }
+            }
+          }
+        } catch (e) {
+          clearInterval(timer);
+          activeJobs.delete(jobId);
+          updateJobsBadge();
+          card.classList.add("failed");
+          statusEl.textContent = "erro no polling: " + e.message;
+          toast("Erro no polling do job: " + e.message, "error");
+          if (inlineUi && inlineUi.label) {
+            inlineUi.label.textContent = "Erro no polling: " + e.message;
+          }
+        }
+      }, 500);
+      return timer;
+    }
+  };
+
+  async function refreshBadges() {
+    var dot = $("api-status-dot");
+    try {
+      var response = await apiFetch("/api/stats");
+      var stats = await response.json();
+      if (dot) { dot.classList.add("online"); dot.classList.remove("offline"); }
+      var inboxBadge = $("badge-inbox-count");
+      if (inboxBadge) {
+        var inboxCount = stats && stats.by_status ? Number(stats.by_status.inbox || 0) : 0;
+        inboxBadge.textContent = String(inboxCount);
+      }
+    } catch (e) {
+      if (dot) { dot.classList.add("offline"); dot.classList.remove("online"); }
+    }
+    updateJobsBadge();
+  }
+
+  /* ---------------- Drawer de asset ---------------- */
+
+  var drawerAsset = null;
+  var drawerOnChanged = null;
+  var drawerBound = false;
+
+  function drawerEl(id) { return $(id); }
+
+  function renderDrawerMeta(asset) {
+    var meta = drawerEl("drawer-meta");
+    if (!meta) { return; }
+    meta.replaceChildren();
+    var dims = asset.width && asset.height ? String(asset.width) + "x" + String(asset.height) : "—";
+    var lines = [
+      "#" + asset.id + " · " + (asset.media_type || "video") + " · " + dims,
+      "alpha: " + (asset.has_alpha ? "sim" : "não") + " · usos: " + Number(asset.use_count || 0),
+      asset.last_used_at ? "último uso: " + String(asset.last_used_at) : "nunca usado",
+    ];
+    lines.forEach(function (line) {
+      meta.appendChild(el("div", null, line));
+    });
+    if (asset.source_url && String(asset.source_url).indexOf("http") === 0) {
+      var link = document.createElement("a");
+      link.href = String(asset.source_url);
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = String(asset.source_url);
+      meta.appendChild(link);
+    }
+  }
+
+  function renderDrawerChips() {
+    var box = drawerEl("drawer-tags-chips");
+    if (!box || !drawerAsset) { return; }
+    box.replaceChildren();
+    (drawerAsset.tags || []).forEach(function (tag) {
+      var chip = el("span", null, tag);
+      var removeBtn = el("button", "chip-remove", "×");
+      removeBtn.type = "button";
+      removeBtn.setAttribute("aria-label", "Remover tag " + tag);
+      removeBtn.addEventListener("click", async function () {
+        try {
+          var remaining = (drawerAsset.tags || []).filter(function (t) { return t !== tag; });
+          var response = await apiFetch("/api/assets/" + drawerAsset.id + "/tags", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tags: remaining }),
+          });
+          var updated = await response.json();
+          drawerAsset.tags = updated.tags || remaining;
+          renderDrawerChips();
+          toast("Tag removida.", "success");
+          if (drawerOnChanged) { await drawerOnChanged(); }
+        } catch (e) { toast(e.message, "error"); }
+      });
+      chip.appendChild(removeBtn);
+      box.appendChild(chip);
+    });
+  }
+
+  function openAssetDrawer(asset, onChanged) {
+    if (!asset) { return; }
+    drawerAsset = Object.assign({}, asset, { tags: listCopy(asset.tags) });
+    drawerOnChanged = typeof onChanged === "function" ? onChanged : null;
+
+    var mediaBox = drawerEl("drawer-media");
+    if (mediaBox) {
+      mediaBox.replaceChildren();
+      if (drawerAsset.media_type === "video") {
+        var video = document.createElement("video");
+        video.src = mediaUrl("media", drawerAsset.id);
+        video.controls = true;
+        video.muted = true;
+        video.playsInline = true;
+        if (drawerAsset.thumb_path) { video.poster = mediaUrl("thumbs", drawerAsset.id); }
+        mediaBox.appendChild(video);
+      } else {
+        var wave = el("img", "waveform");
+        wave.src = mediaUrl("thumbs", drawerAsset.id);
+        wave.alt = "Waveform";
+        mediaBox.appendChild(wave);
+        var audio = document.createElement("audio");
+        audio.controls = true;
+        audio.preload = "metadata";
+        audio.src = mediaUrl("media", drawerAsset.id);
+        mediaBox.appendChild(audio);
+      }
+    }
+    renderDrawerMeta(drawerAsset);
+
+    var audioFields = drawerEl("drawer-audio-fields");
+    var isAudio = drawerAsset.media_type === "sfx" || drawerAsset.media_type === "music";
+    if (audioFields) { audioFields.style.display = isAudio ? "" : "none"; }
+
+    setValue("drawer-title", drawerAsset.title || "");
+    setValue("drawer-description", drawerAsset.description || "");
+    setValue("drawer-creator", drawerAsset.creator || "");
+    setValue("drawer-license", drawerAsset.license || "");
+    setValue("drawer-license-version", drawerAsset.license_version || "");
+    setValue("drawer-bpm", drawerAsset.bpm == null ? "" : String(drawerAsset.bpm));
+    setValue("drawer-key", drawerAsset.musical_key || "");
+    setValue("drawer-peak", drawerAsset.peak_offset_sec == null ? "" : String(drawerAsset.peak_offset_sec));
+    var attribution = drawerEl("drawer-attribution");
+    if (attribution) { attribution.checked = Boolean(drawerAsset.attribution_required); }
+    var statusSelect = drawerEl("drawer-status-select");
+    if (statusSelect) { statusSelect.value = drawerAsset.status || "inbox"; }
+    var tagsInputEl = drawerEl("drawer-tags-input");
+    if (tagsInputEl) { tagsInputEl.value = ""; }
+    var tagsError = drawerEl("drawer-tags-error");
+    if (tagsError) { tagsError.textContent = ""; }
+    renderDrawerChips();
+
+    var drawer = drawerEl("asset-drawer");
+    if (drawer) { drawer.classList.add("open"); }
+  }
+
+  function listCopy(value) {
+    return Array.isArray(value) ? value.slice() : [];
+  }
+
+  function setValue(id, value) {
+    var node = $(id);
+    if (node) { node.value = value; }
+  }
+
+  function getValue(id) {
+    var node = $(id);
+    return node ? node.value : "";
+  }
+
+  function closeAssetDrawer() {
+    var drawer = drawerEl("asset-drawer");
+    if (!drawer || !drawer.classList.contains("open")) { return false; }
+    drawer.classList.remove("open");
+    return true;
+  }
+
+  function bindDrawerOnce() {
+    if (drawerBound) { return; }
+    drawerBound = true;
+    var closeBtn = drawerEl("drawer-close-btn");
+    if (closeBtn) { closeBtn.addEventListener("click", closeAssetDrawer); }
+
+    var saveBtn = drawerEl("drawer-save-btn");
+    if (saveBtn) {
+      saveBtn.addEventListener("click", function () {
+        if (!drawerAsset) { return; }
+        withLoading(saveBtn, async function () {
+          try {
+            var body = {
+              title: getValue("drawer-title"),
+              description: getValue("drawer-description"),
+              creator: getValue("drawer-creator"),
+              license: getValue("drawer-license"),
+              license_version: getValue("drawer-license-version"),
+              attribution_required: Boolean(drawerEl("drawer-attribution") && drawerEl("drawer-attribution").checked),
+            };
+            var isAudio = drawerAsset.media_type === "sfx" || drawerAsset.media_type === "music";
+            if (isAudio) {
+              var bpmText = getValue("drawer-bpm").trim();
+              if (bpmText !== "") { body.bpm = Number(bpmText); }
+              body.musical_key = getValue("drawer-key");
+              var peakText = getValue("drawer-peak").trim();
+              if (peakText !== "") { body.peak_offset_sec = Number(peakText); }
+            }
+            var response = await apiFetch("/api/assets/" + drawerAsset.id, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            });
+            var updated = await response.json();
+            Object.assign(drawerAsset, updated);
+            var statusSelect = drawerEl("drawer-status-select");
+            var wantedStatus = statusSelect ? statusSelect.value : drawerAsset.status;
+            if (wantedStatus && wantedStatus !== drawerAsset.status) {
+              var statusResponse = await apiFetch("/api/assets/" + drawerAsset.id + "/status", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ status: wantedStatus }),
+              });
+              var statusUpdated = await statusResponse.json();
+              Object.assign(drawerAsset, statusUpdated);
+            }
+            renderDrawerMeta(drawerAsset);
+            renderDrawerChips();
+            toast("Alterações salvas.", "success");
+            if (drawerOnChanged) { await drawerOnChanged(); }
+          } catch (e) { toast(e.message, "error"); }
+        });
+      });
+    }
+
+    var deleteBtn = drawerEl("drawer-delete-btn");
+    if (deleteBtn) {
+      deleteBtn.addEventListener("click", async function () {
+        if (!drawerAsset) { return; }
+        var confirmed = await confirmDialog({
+          title: "Excluir permanentemente",
+          message: "Apagar o asset #" + drawerAsset.id + " e os arquivos do disco? Esta ação não pode ser desfeita.",
+          confirmLabel: "Excluir",
+          danger: true,
+        });
+        if (!confirmed) { return; }
+        try {
+          await withLoading(deleteBtn, async function () {
+            await apiFetch("/api/assets/" + drawerAsset.id + "?delete_file=true", { method: "DELETE" });
+          });
+          toast("Asset excluído.", "success");
+          closeAssetDrawer();
+          if (drawerOnChanged) { await drawerOnChanged(); }
+        } catch (e) { toast(e.message, "error"); }
+      });
+    }
+
+    var copyBtn = drawerEl("drawer-copy-btn");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", async function () {
+        if (!drawerAsset) { return; }
+        try {
+          await navigator.clipboard.writeText(String(drawerAsset.file_path || ""));
+          toast("Caminho copiado.", "success");
+        } catch (e) { toast("Caminho: " + String(drawerAsset.file_path || ""), "info"); }
+      });
+    }
+
+    var downloadBtn = drawerEl("drawer-download-btn");
+    if (downloadBtn) {
+      downloadBtn.addEventListener("click", function () {
+        if (!drawerAsset) { return; }
+        var anchor = document.createElement("a");
+        anchor.href = mediaUrl("media", drawerAsset.id);
+        anchor.download = "";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      });
+    }
+
+    var addTagBtn = drawerEl("drawer-tags-add-btn");
+    var addTag = async function () {
+      if (!drawerAsset) { return; }
+      var input = drawerEl("drawer-tags-input");
+      var errorEl = drawerEl("drawer-tags-error");
+      var value = input ? input.value.trim() : "";
+      if (!value) { return; }
+      var check = validateTags([value]);
+      if (check.invalid.length) {
+        if (errorEl) {
+          errorEl.textContent =
+            "Tag inválida: use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood).";
+        }
+        return;
+      }
+      if (errorEl) { errorEl.textContent = ""; }
+      try {
+        var nextTags = Array.from(new Set([].concat(drawerAsset.tags || [], check.valid)));
+        var response = await apiFetch("/api/assets/" + drawerAsset.id + "/tags", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tags: nextTags }),
+        });
+        var updated = await response.json();
+        drawerAsset.tags = updated.tags || nextTags;
+        if (input) { input.value = ""; }
+        renderDrawerChips();
+        if (drawerOnChanged) { await drawerOnChanged(); }
+      } catch (e) { toast(e.message, "error"); }
+    };
+    if (addTagBtn) { addTagBtn.addEventListener("click", addTag); }
+    var drawerTagsInput = drawerEl("drawer-tags-input");
+    if (drawerTagsInput) {
+      drawerTagsInput.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") { event.preventDefault(); addTag(); }
+      });
+    }
+  }
+
+  bindDrawerOnce();
+
+  window.__BrollUI = {
+    $: $,
+    el: el,
+    getToken: getToken,
+    mediaUrl: mediaUrl,
+    parseTags: parseTags,
+    validateTags: validateTags,
+    formatApiError: formatApiError,
+    toast: toast,
+    apiFetch: apiFetch,
+    withLoading: withLoading,
+    confirmDialog: confirmDialog,
+    JobsDock: JobsDock,
+    refreshBadges: refreshBadges,
+    openAssetDrawer: openAssetDrawer,
+    closeAssetDrawer: closeAssetDrawer,
+  };
+})();
+</file>
+
 <file path="src/broll_factory/api/static/styles.css">
+/* broll-factory WebUI v0.7 — design system dark studio (offline, sem CDN). */
 :root {
-  --bg: #0b1220;
-  --panel: #111a2b;
-  --panel-2: #15202b;
-  --border: #26334d;
-  --text: #e7e9ea;
-  --muted: #8b98a5;
-  --accent: #1d9bf0;
-  --accent-soft: rgba(29, 155, 240, 0.18);
-  --danger: #c2273f;
-  --ok: #2ea043;
-  --warn: #d29922;
-  --fail: #f85149;
+  --bg: #0b0e14;
+  --bg-soft: #101623;
+  --panel: #151c2c;
+  --panel-2: #1a2338;
+  --border: #26304a;
+  --text: #e8edf7;
+  --muted: #93a0bb;
+  --accent: #4f8cff;
+  --ok: #2fbf71;
+  --warn: #e8a13d;
+  --error: #e5534b;
   --radius: 14px;
 }
 
 * { box-sizing: border-box; }
 
-html, body { height: 100%; }
-
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
   color: var(--text);
+  font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif;
 }
 
-.layout {
-  display: grid;
-  grid-template-columns: 248px 1fr;
-  min-height: 100vh;
-}
+.layout { display: flex; min-height: 100vh; }
 
 .sidebar {
-  background: var(--panel);
+  width: 248px;
+  flex: 0 0 248px;
+  background: var(--bg-soft);
   border-right: 1px solid var(--border);
-  padding: 20px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
+  padding: 18px 14px;
   position: sticky;
   top: 0;
   height: 100vh;
   overflow-y: auto;
 }
 
-.brand { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
-.brand span { color: var(--accent); font-size: 14px; font-weight: 600; }
+.brand { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.brand span {
+  font-size: 11px;
+  background: var(--accent);
+  color: #fff;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
 
-#tabs { display: flex; flex-direction: column; gap: 6px; }
+.status-line { display: flex; align-items: center; gap: 8px; margin: 10px 0 16px; color: var(--muted); font-size: 12px; }
+#api-status-dot {
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--muted); display: inline-block;
+}
+#api-status-dot.online { background: var(--ok); }
+#api-status-dot.offline { background: var(--error); }
+
+nav#tabs { display: flex; flex-direction: column; gap: 6px; }
 
 .tab-btn {
   text-align: left;
   background: transparent;
-  color: var(--muted);
+  color: var(--text);
   border: 1px solid transparent;
   border-radius: 10px;
   padding: 10px 12px;
-  font-size: 15px;
+  font-size: 14px;
   cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.tab-btn:hover { background: var(--panel-2); }
+.tab-btn.active { background: var(--panel-2); border-color: var(--border); }
+
+.badge-count {
+  min-width: 22px;
+  text-align: center;
+  font-size: 11px;
+  background: var(--border);
+  border-radius: 999px;
+  padding: 1px 7px;
+  color: var(--text);
 }
 
-.tab-btn:hover { color: var(--text); background: var(--panel-2); }
-.tab-btn.active { color: var(--text); background: var(--accent-soft); border-color: var(--accent); }
+.hint {
+  margin-top: 18px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.9;
+}
+.hint kbd {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  padding: 1px 6px;
+  color: var(--text);
+  font-family: inherit;
+}
 
-main { padding: 24px; min-width: 0; }
+main { flex: 1; min-width: 0; padding: 22px 26px 90px; }
 
-.tab-panel { display: none; max-width: 1100px; }
+.tab-panel { display: none; }
 .tab-panel.active { display: block; }
 
-h1, h2, h3 { margin: 0 0 14px; }
-h2 { font-size: 22px; }
-h3 { font-size: 17px; margin-top: 24px; }
+.page-header { margin-bottom: 18px; }
+.page-header h2 { margin: 0 0 4px; font-size: 24px; }
+.page-header p { margin: 0; color: var(--muted); font-size: 14px; }
+
+.surface {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  margin-bottom: 16px;
+}
+.surface h3 { margin-top: 0; }
+
+.row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+.spacer { height: 8px; }
+.muted { color: var(--muted); font-size: 13px; }
+
+label.field-label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+label.check { display: inline-flex; gap: 6px; align-items: center; font-size: 14px; cursor: pointer; }
+
+input[type="text"], input[type="number"], select, textarea {
+  background: var(--bg-soft);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-size: 14px;
+  font-family: inherit;
+}
+textarea { width: 100%; min-height: 90px; resize: vertical; }
+input:focus, select:focus, textarea:focus, button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+input[type="file"] { color: var(--muted); }
 
 button {
   background: var(--accent);
   color: #fff;
   border: 0;
   border-radius: 10px;
-  padding: 9px 16px;
+  padding: 9px 14px;
   font-size: 14px;
   cursor: pointer;
 }
+button.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+button.danger { background: var(--error); }
+button:disabled { opacity: 0.55; cursor: wait; }
 
-button:hover { filter: brightness(1.12); }
-button.secondary { background: #26334d; }
-button.danger { background: var(--danger); }
-button:disabled { opacity: 0.5; cursor: default; filter: none; }
-
-input[type="text"],
-input[type="number"],
-input[type="file"],
-select,
-textarea {
-  width: 100%;
-  background: var(--panel);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 10px 12px;
-  font-size: 14px;
-  font-family: inherit;
-}
-
-textarea { min-height: 100px; resize: vertical; }
-label.check { display: flex; gap: 8px; align-items: center; margin: 10px 0; font-size: 14px; cursor: pointer; }
-
-.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
-.row > input[type="text"], .row > input[type="number"], .row > select { flex: 1; min-width: 150px; }
-.spacer { height: 12px; }
-.muted { color: var(--muted); font-size: 13px; }
-.hint { color: var(--muted); font-size: 13px; line-height: 1.8; }
-kbd { background: #26334d; border-radius: 6px; padding: 1px 7px; font-family: inherit; }
-
-.card {
-  background: var(--panel-2);
-  border: 2px solid var(--border);
-  border-radius: 18px;
-  overflow: hidden;
-  margin-bottom: 18px;
-  max-width: 880px;
-}
-
-.card.active { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.card video { width: 100%; display: block; background: #000; aspect-ratio: 16 / 9; }
-.card audio { width: 100%; display: block; background: var(--panel); }
-.card .waveform { width: 100%; display: block; background: var(--panel); }
-.meta { padding: 14px 18px; }
-.title { font-weight: 600; margin-bottom: 8px; overflow-wrap: anywhere; }
-.description { color: var(--muted); font-size: 14px; margin-bottom: 10px; overflow-wrap: anywhere; }
-
-.chips span, .badge {
+.is-loading { position: relative; pointer-events: none; opacity: 0.75; }
+.is-loading::after {
+  content: "";
   display: inline-block;
-  background: #1d2c44;
+  width: 13px; height: 13px;
+  margin-left: 8px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  vertical-align: -2px;
+  animation: broll-spin 0.7s linear infinite;
+}
+@keyframes broll-spin { to { transform: rotate(360deg); } }
+
+/* Tooltips CSS puro */
+[data-tooltip] { position: relative; }
+[data-tooltip]:hover::after, [data-tooltip]:focus-visible::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  left: 0;
+  top: calc(100% + 8px);
+  width: max-content;
+  max-width: 280px;
+  background: #0d1320;
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 10px;
+  z-index: 80;
+  pointer-events: none;
+  white-space: normal;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+.help-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px; height: 16px;
+  border-radius: 50%;
+  background: var(--border);
+  color: var(--text);
+  font-size: 11px;
+  cursor: help;
+  flex: 0 0 auto;
+}
+
+/* Inbox split + inspetor */
+.inbox-split { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 18px; align-items: start; }
+.inbox-main { min-width: 0; }
+.inbox-inspector {
+  position: sticky;
+  top: 20px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+.inbox-inspector h3 { margin-top: 0; }
+#inspector-title { font-size: 16px; font-weight: 700; margin: 0 0 4px; }
+#inspector-meta { color: var(--muted); font-size: 13px; margin-bottom: 10px; }
+
+#queue { display: flex; flex-direction: column; gap: 14px; }
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px;
+}
+.card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.card video, .card .waveform { width: 100%; border-radius: 10px; background: #000; }
+.card .meta { margin-top: 10px; }
+.card .title { font-weight: 700; }
+.card .description { color: var(--muted); font-size: 13px; margin-top: 4px; }
+.card .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+.empty {
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  padding: 28px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chips span {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
   border-radius: 999px;
   padding: 2px 10px;
-  margin: 0 6px 6px 0;
   font-size: 12px;
-  color: #b9d7f5;
 }
+.chips button.chip-remove {
+  background: transparent;
+  color: var(--muted);
+  border: 0;
+  padding: 0 0 0 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.badge {
+  display: inline-block;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 9px;
+  font-size: 12px;
+  margin-right: 6px;
+}
+.badge.ok { border-color: var(--ok); }
+.badge.warn { border-color: var(--warn); }
+.badge.fail { border-color: var(--error); }
 
-.badge.bpm { background: #2b2110; color: #f5b942; }
-.badge.lufs { background: #10261c; color: #7ee2a8; }
+.prefixes { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.prefix-group-label { width: 100%; color: var(--muted); font-size: 12px; margin-top: 6px; }
+.field-error { color: var(--error); font-size: 13px; min-height: 18px; margin-top: 4px; }
 
-.actions { display: flex; gap: 10px; padding: 0 18px 16px; flex-wrap: wrap; align-items: center; }
-.actions input.batch-select { width: 18px; height: 18px; accent-color: var(--accent); }
-
-.prefixes { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
-.prefixes button { padding: 5px 10px; font-size: 13px; }
-
-#job-progress-wrap, .progress-wrap {
-  height: 12px;
-  background: #26334d;
+/* Progresso */
+.progress-wrap, #job-progress-wrap, #slice-progress-wrap {
+  height: 10px;
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
   border-radius: 999px;
   overflow: hidden;
-  margin-top: 12px;
+  margin: 10px 0;
 }
-
-#job-progress-bar, .progress-bar {
+.progress-bar, #job-progress-bar, #slice-progress-bar {
   height: 100%;
   width: 0%;
   background: var(--accent);
   transition: width 0.3s ease;
 }
 
-#job-progress-label, .progress-label { font-size: 13px; color: var(--muted); margin-top: 6px; }
-
+/* Galeria */
 #gallery-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 14px;
 }
-
 .gallery-card {
-  background: var(--panel-2);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+}
+.gallery-card video, .gallery-card .waveform { width: 100%; border-radius: 10px; background: #000; }
+.gallery-card .card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.result-line {
+  display: flex; align-items: center; gap: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+}
+.result-line img { width: 72px; height: 42px; object-fit: cover; border-radius: 8px; background: #000; }
+
+/* Sub-abas */
+.subtabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+.subtab-btn { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+.subtab-btn.active { background: var(--accent); color: #fff; }
+.subtab-panel { display: none; }
+.subtab-panel.active { display: block; }
+
+.dropzone {
+  border: 2px dashed var(--border);
+  border-radius: var(--radius);
+  padding: 30px 18px;
+  text-align: center;
+  color: var(--muted);
+  cursor: pointer;
+  margin-bottom: 12px;
+}
+.dropzone.dragover { border-color: var(--accent); background: var(--panel-2); color: var(--text); }
+
+.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+.studio-preview { position: sticky; top: 20px; }
+
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat-card {
+  background: var(--panel);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 14px;
+}
+.stat-card .stat-value { font-size: 24px; font-weight: 800; }
+.stat-card .stat-label { color: var(--muted); font-size: 12px; }
+.disk-bar { height: 10px; background: var(--bg-soft); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 6px 0 12px; }
+.disk-bar > div { height: 100%; background: var(--accent); }
+.coverage-bar { height: 14px; background: var(--bg-soft); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 8px 0; }
+.coverage-bar > div { height: 100%; background: var(--ok); width: 0%; transition: width 0.3s ease; }
+pre.code-box {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  overflow-x: auto;
+  font-size: 12px;
+}
+
+/* Overlays: dock, drawer, modal, toasts */
+#jobs-dock {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  width: 320px;
+  max-width: calc(100vw - 32px);
+  z-index: 60;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
+.jobs-dock-card {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 13px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+}
+.jobs-dock-card.failed { border-left-color: var(--error); }
+.jobs-dock-card.completed { border-left-color: var(--ok); }
 
-.gallery-card video, .gallery-card audio { width: 100%; border-radius: 10px; background: #000; }
-.gallery-card .waveform { width: 100%; border-radius: 10px; background: var(--panel); }
-.gallery-card input[type="text"], .gallery-card input[type="number"] { font-size: 13px; padding: 7px 10px; }
-.gallery-card .card-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+#asset-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  width: 420px;
+  max-width: 94vw;
+  height: 100vh;
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+  z-index: 70;
+  transform: translateX(105%);
+  transition: transform 0.25s ease;
+  overflow-y: auto;
+  padding: 18px;
+  box-shadow: -16px 0 40px rgba(0, 0, 0, 0.5);
+}
+#asset-drawer.open { transform: translateX(0); }
+#asset-drawer video, #asset-drawer .waveform { width: 100%; border-radius: 10px; background: #000; }
+#asset-drawer label.field-label { margin-bottom: 10px; }
+#asset-drawer input[type="text"], #asset-drawer input[type="number"], #asset-drawer select { width: 100%; }
 
-.result-line, .discover-item, .plan-line {
-  padding: 10px 0;
-  border-bottom: 1px solid var(--border);
-  font-size: 14px;
-  overflow-wrap: anywhere;
+#confirm-modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 6, 12, 0.68);
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+#confirm-modal[hidden] { display: none; }
+.modal-box {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 22px;
+  width: 420px;
+  max-width: calc(100vw - 32px);
 }
 
-.result-line img { width: 96px; border-radius: 8px; display: block; margin-bottom: 6px; }
-
+#toast-stack {
+  position: fixed;
+  left: 16px;
+  bottom: 16px;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 340px;
+  max-width: calc(100vw - 32px);
+}
+.toast-card {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 12px;
+  padding: 11px 12px;
+  font-size: 13px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+.toast-card.success { border-left-color: var(--ok); }
+.toast-card.warn { border-left-color: var(--warn); }
+.toast-card.error { border-left-color: var(--error); }
+.toast-card button { background: transparent; color: var(--muted); padding: 0 2px; }
 #toast {
   position: fixed;
-  left: 50%;
-  bottom: 22px;
-  transform: translateX(-50%) translateY(20px);
-  background: #1d2c44;
-  color: var(--text);
+  left: 16px;
+  bottom: 16px;
+  z-index: 94;
+  background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 12px 18px;
-  font-size: 14px;
+  padding: 11px 14px;
+  font-size: 13px;
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.25s ease, transform 0.25s ease;
-  max-width: 90vw;
-  z-index: 50;
+  transition: opacity 0.2s ease;
 }
-
-#toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
-
-.status-ok { color: var(--ok); font-weight: 700; }
-.status-warn { color: var(--warn); font-weight: 700; }
-.status-fail { color: var(--fail); font-weight: 700; }
-
-.stat-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  gap: 12px;
-  margin-bottom: 20px;
-}
-
-.stat-card {
-  background: var(--panel-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 16px;
-}
-
-.stat-card .value { font-size: 26px; font-weight: 800; }
-.stat-card .label { color: var(--muted); font-size: 13px; margin-top: 4px; }
-
-.empty { color: var(--muted); padding: 28px 0; text-align: center; }
+#toast.show { opacity: 1; }
+#toast-stack:not(:empty) ~ #toast { display: none; }
 
 #help-box {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
   background: var(--panel-2);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 16px 20px;
-  margin-bottom: 18px;
-  line-height: 1.9;
-  font-size: 14px;
+  border-radius: 12px;
+  padding: 10px 16px;
+  z-index: 65;
+  font-size: 13px;
 }
 
-@media (max-width: 760px) {
-  .layout { grid-template-columns: 1fr; }
-  .sidebar { position: static; height: auto; }
-  #tabs { flex-direction: row; flex-wrap: wrap; }
-  main { padding: 16px; }
+@media (max-width: 960px) {
+  .layout { flex-direction: column; }
+  .sidebar { width: 100%; flex: none; height: auto; position: static; }
+  .inbox-split, .two-col { grid-template-columns: 1fr; }
+  .inbox-inspector, .studio-preview { position: static; }
+  main { padding: 16px 14px 90px; }
 }
 </file>
 
@@ -959,58 +1781,14 @@ __all__ = [
     systemLoaded: false
   };
 
-  function $(id) { return document.getElementById(id); }
-
-  function el(tag, className, text) {
-    var node = document.createElement(tag);
-    if (className) { node.className = className; }
-    if (typeof text === "string" && text.length > 0) { node.textContent = text; }
-    return node;
-  }
-
-  var toastTimer = null;
-  function toast(message) {
-    var box = $("toast");
-    box.textContent = String(message);
-    box.classList.add("show");
-    if (toastTimer) { clearTimeout(toastTimer); }
-    toastTimer = setTimeout(function () { box.classList.remove("show"); }, 4200);
-  }
-
-  function getToken() {
-    try { return localStorage.getItem("broll_api_token") || ""; } catch (e) { return ""; }
-  }
-
-  async function apiFetch(path, options) {
-    var opts = options || {};
-    var headers = Object.assign({}, opts.headers || {});
-    var token = getToken();
-    if (token) { headers["X-API-Key"] = token; }
-    opts.headers = headers;
-    var response = await fetch(path, opts);
-    if (!response.ok) {
-      var detail = "";
-      try { detail = await response.text(); } catch (e) { detail = ""; }
-      if (response.status === 401) {
-        toast("401: informe o API Token na aba Diagnóstico & Sistema.");
-      }
-      throw new Error(detail || ("HTTP " + response.status));
-    }
-    return response;
-  }
-
-  function mediaUrl(kind, assetId) {
-    var base = "/" + kind + "/" + assetId;
-    var token = getToken();
-    return token ? base + "?token=" + encodeURIComponent(token) : base;
-  }
-
-  function parseTags(text) {
-    return String(text || "")
-      .split(/[\s,]+/)
-      .map(function (part) { return part.trim(); })
-      .filter(function (part) { return part.length > 0; });
-  }
+  var UI = window.__BrollUI;
+  var $ = UI.$;
+  var el = UI.el;
+  var toast = UI.toast;
+  var getToken = UI.getToken;
+  var apiFetch = UI.apiFetch;
+  var mediaUrl = UI.mediaUrl;
+  var parseTags = UI.parseTags;
 
   function formatBadge(asset) {
     var bits = [];
@@ -1064,6 +1842,41 @@ __all__ = [
     });
   });
 
+  /* ---------------- sub-abas (ingestão e roteiro) ---------------- */
+
+  document.querySelectorAll('#tab-ingest .subtab-btn').forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var name = btn.getAttribute("data-subtab") || "urls";
+      document.querySelectorAll('#tab-ingest .subtab-btn').forEach(function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+      document.querySelectorAll('#tab-ingest .subtab-panel').forEach(function (panel) {
+        panel.classList.toggle("active", panel.id === "subtab-" + name);
+      });
+    });
+  });
+
+  function switchScriptTab(name) {
+    document.querySelectorAll(".script-subtab-btn").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-script-tab") === name);
+    });
+    ["matched", "gaps", "sfx", "music"].forEach(function (tabName) {
+      var panel = $("script-panel-" + tabName);
+      if (!panel) { return; }
+      if (tabName === "matched") {
+        panel.style.display = name === "matched" ? "" : "none";
+      } else {
+        panel.classList.toggle("active", tabName === name);
+      }
+    });
+  }
+
+  document.querySelectorAll(".script-subtab-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      switchScriptTab(btn.getAttribute("data-script-tab") || "matched");
+    });
+  });
+
   /* ---------------- inbox ---------------- */
 
   var queueEl = $("queue");
@@ -1080,6 +1893,68 @@ __all__ = [
     });
     var asset = activeAsset();
     if (asset && asset.id !== previousId) { tagsInput.value = (asset.tags || []).join(", "); }
+    renderInspector(asset);
+  }
+
+  function renderInspector(asset) {
+    var titleEl = $("inspector-title");
+    var metaEl = $("inspector-meta");
+    var chipsEl = $("inspector-chips");
+    if (!titleEl || !metaEl || !chipsEl) { return; }
+    chipsEl.replaceChildren();
+    if (!asset) {
+      titleEl.textContent = "Nenhum item selecionado";
+      metaEl.textContent = "Passe o mouse ou use J/K para trocar de item.";
+      return;
+    }
+    titleEl.textContent = "#" + asset.id + " " + (asset.title || asset.source_type || "");
+    var bits = [asset.media_type || "video"];
+    if (asset.width && asset.height) { bits.push(asset.width + "x" + asset.height); }
+    if (asset.duration_sec) { bits.push(Number(asset.duration_sec).toFixed(1) + "s"); }
+    if (typeof asset.bpm === "number") { bits.push(Math.round(asset.bpm) + " BPM"); }
+    if (typeof asset.lufs === "number") { bits.push(asset.lufs.toFixed(1) + " LUFS"); }
+    bits.push(asset.status || "");
+    metaEl.textContent = bits.filter(Boolean).join(" · ");
+    (asset.tags || []).forEach(function (tag) {
+      var chip = el("span", null, tag);
+      var removeBtn = el("button", "chip-remove", "×");
+      removeBtn.type = "button";
+      removeBtn.setAttribute("aria-label", "Remover tag " + tag);
+      removeBtn.addEventListener("click", async function () {
+        try {
+          var remaining = (asset.tags || []).filter(function (t) { return t !== tag; });
+          var response = await apiFetch("/api/assets/" + asset.id + "/tags", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tags: remaining }),
+          });
+          var updated = await response.json();
+          asset.tags = updated.tags || remaining;
+          tagsInput.value = (asset.tags || []).join(", ");
+          renderInspector(asset);
+          toast("Tag removida.", "success");
+        } catch (e) { toast(e.message, "error"); }
+      });
+      chip.appendChild(removeBtn);
+      chipsEl.appendChild(chip);
+    });
+  }
+
+  function refreshInboxSelectedCount() {
+    var label = $("inbox-selected-count");
+    if (!label) { return; }
+    var count = queueEl.querySelectorAll(".batch-select:checked").length;
+    label.textContent = count + " selecionado(s)";
+  }
+
+  function moveActive(delta) {
+    var next = Math.max(
+      0,
+      Math.min(state.activeIndex + delta, Math.max(0, state.assets.length - 1))
+    );
+    setActive(next);
+    var node = queueEl.querySelectorAll(".card")[next];
+    if (node && node.scrollIntoView) { node.scrollIntoView({ block: "nearest" }); }
   }
 
   async function act(assetId, action, query, method) {
@@ -1091,11 +1966,15 @@ __all__ = [
   async function approve(asset) {
     await act(asset.id, "approve");
     removeActive();
+    toast("Asset aprovado.", "success");
+    UI.refreshBadges();
   }
 
   async function reject(asset, deleteFile) {
     await act(asset.id, "reject", deleteFile ? "?delete_file=true" : "");
     removeActive();
+    toast(deleteFile ? "Asset rejeitado e apagado." : "Asset rejeitado.", "success");
+    UI.refreshBadges();
   }
 
   function removeActive() {
@@ -1180,6 +2059,7 @@ __all__ = [
     selectBox.className = "batch-select";
     selectBox.value = String(asset.id);
     selectBox.setAttribute("aria-label", "Selecionar para lote");
+    selectBox.addEventListener("change", refreshInboxSelectedCount);
     actions.appendChild(selectBox);
 
     var approveBtn = el("button", null, "Aprovar (A)");
@@ -1190,7 +2070,16 @@ __all__ = [
     rejectBtn.addEventListener("click", function () { reject(asset, false).catch(function (e) { toast(e.message); }); });
     var deleteBtn = el("button", "secondary", "Rejeitar e apagar");
     deleteBtn.type = "button";
-    deleteBtn.addEventListener("click", function () { reject(asset, true).catch(function (e) { toast(e.message); }); });
+    deleteBtn.addEventListener("click", async function () {
+      var confirmed = await UI.confirmDialog({
+        title: "Rejeitar e apagar",
+        message: "Rejeitar o asset #" + asset.id + " e apagar os arquivos do disco?",
+        confirmLabel: "Apagar",
+        danger: true,
+      });
+      if (!confirmed) { return; }
+      reject(asset, true).catch(function (e) { toast(e.message, "error"); });
+    });
     actions.appendChild(approveBtn);
     actions.appendChild(rejectBtn);
     actions.appendChild(deleteBtn);
@@ -1201,12 +2090,22 @@ __all__ = [
   function renderQueue() {
     queueEl.replaceChildren();
     if (!state.assets.length) {
-      queueEl.appendChild(el("div", "empty", "Inbox vazio. Ingira URLs na aba Ingestão & Criação."));
+      var emptyBox = el("div", "empty");
+      emptyBox.appendChild(el("div", null, "Inbox vazio. Ingira URLs na aba Ingestão & Criação."));
+      var gotoIngestBtn = el("button", null, "Ir para Ingestão & Criação");
+      gotoIngestBtn.type = "button";
+      gotoIngestBtn.addEventListener("click", function () { activateTab("ingest"); });
+      emptyBox.appendChild(gotoIngestBtn);
+      queueEl.appendChild(emptyBox);
+      renderInspector(null);
+      refreshInboxSelectedCount();
       return;
     }
     state.assets.forEach(function (asset, index) {
       queueEl.appendChild(cardFor(asset, index));
     });
+    renderInspector(activeAsset());
+    refreshInboxSelectedCount();
   }
 
   async function loadQueue() {
@@ -1218,6 +2117,7 @@ __all__ = [
     renderQueue();
     var asset = activeAsset();
     if (asset) { tagsInput.value = (asset.tags || []).join(", "); }
+    UI.refreshBadges();
   }
 
   document.querySelectorAll(".mode-btn").forEach(function (button) {
@@ -1238,6 +2138,7 @@ __all__ = [
       queueEl.querySelectorAll(".batch-select").forEach(function (box) {
         box.checked = selectAll.checked;
       });
+      refreshInboxSelectedCount();
     });
   }
 
@@ -1250,22 +2151,53 @@ __all__ = [
     });
   });
 
+  function showTagsError(message) {
+    var errorEl = $("tags-error");
+    if (errorEl) { errorEl.textContent = message || ""; }
+  }
+
+  if (tagsInput) {
+    tagsInput.addEventListener("input", function () {
+      var parsed = parseTags(tagsInput.value);
+      var check = UI.validateTags(parsed);
+      if (check.invalid.length) {
+        showTagsError(
+          "Tags inválidas: " + check.invalid.join(", ") +
+          " — use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood)."
+        );
+      } else {
+        showTagsError("");
+      }
+    });
+  }
+
   var tagsSave = $("tags-save");
   if (tagsSave) {
     tagsSave.addEventListener("click", async function () {
       var asset = activeAsset();
       if (!asset) { return; }
+      var parsedTags = parseTags(tagsInput.value);
+      var check = UI.validateTags(parsedTags);
+      if (check.invalid.length) {
+        showTagsError(
+          "Tags inválidas: " + check.invalid.join(", ") +
+          " — use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood)."
+        );
+        toast("Corrija as tags inválidas antes de salvar.", "warn");
+        return;
+      }
+      showTagsError("");
       try {
         var response = await apiFetch("/api/assets/" + asset.id + "/tags", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tags: parseTags(tagsInput.value) })
+          body: JSON.stringify({ tags: check.valid })
         });
         var updated = await response.json();
         asset.tags = updated.tags;
         renderQueue();
-        toast("Tags salvas.");
-      } catch (e) { toast(e.message); }
+        toast("Tags salvas.", "success");
+      } catch (e) { toast(e.message, "error"); }
     });
   }
 
@@ -1293,78 +2225,136 @@ __all__ = [
   var batchRejectBtn = $("batch-reject-btn");
   if (batchRejectBtn) {
     batchRejectBtn.addEventListener("click", function () {
-      batchStatus("rejected", false).catch(function (e) { toast(e.message); });
+      batchStatus("rejected", false).catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+  var batchDeleteBtn = $("batch-delete-btn");
+  if (batchDeleteBtn) {
+    batchDeleteBtn.addEventListener("click", async function () {
+      var selectedCount = queueEl.querySelectorAll(".batch-select:checked").length;
+      if (!selectedCount) { toast("Nenhum item selecionado", "warn"); return; }
+      var confirmed = await UI.confirmDialog({
+        title: "Rejeitar e apagar selecionados",
+        message:
+          "Rejeitar " + selectedCount + " item(ns) e apagar os arquivos do disco?",
+        confirmLabel: "Apagar",
+        danger: true,
+      });
+      if (!confirmed) { return; }
+      batchStatus("rejected", true).catch(function (e) { toast(e.message, "error"); });
     });
   }
 
   /* ---------------- jobs (polling compartilhado) ---------------- */
 
   function pollJob(jobId, ui, onDone) {
-    function update(job) {
-      if (ui.wrap) { ui.wrap.style.display = "block"; }
-      if (ui.bar) { ui.bar.style.width = Number(job.progress_pct || 0) + "%"; }
-      if (ui.label) {
-        ui.label.textContent =
-          "Job " + String(job.job_id).slice(0, 8) + " · " + job.status + " · " +
-          job.completed + "/" + job.total + " (" + Number(job.progress_pct || 0) + "%)";
-      }
-    }
-    update({ job_id: jobId, status: "queued", completed: 0, total: 0, progress_pct: 0 });
-    var timer = setInterval(async function () {
-      try {
-        var response = await apiFetch("/api/jobs/" + jobId);
-        var current = await response.json();
-        update(current);
-        if (current.status === "completed" || current.status === "failed") {
-          clearInterval(timer);
-          onDone(current);
-        }
-      } catch (e) {
-        clearInterval(timer);
-        toast("Erro no polling do job: " + e.message);
-      }
-    }, 500);
-    return timer;
+    return UI.JobsDock.track(jobId, "Job", ui, onDone);
   }
 
   /* ---------------- ingestão & criação ---------------- */
 
   var ingestBtn = $("ingest-btn");
   if (ingestBtn) {
-    ingestBtn.addEventListener("click", async function () {
+    ingestBtn.addEventListener("click", function () {
       var reportEl = $("ingest-report");
       var urls = $("ingest-urls").value.split(/\s+/).filter(Boolean);
-      try {
-        var response = await apiFetch("/api/jobs/ingest", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            urls: urls,
-            extra_tags: parseTags($("ingest-tags").value),
-            alpha: $("ingest-alpha").checked
-          })
-        });
-        var job = await response.json();
-        pollJob(job.job_id, { wrap: $("job-progress-wrap"), bar: $("job-progress-bar"), label: $("job-progress-label") }, async function (current) {
-          reportEl.textContent =
-            "Criados: " + (current.created_ids || []).length +
-            " · Erros: " + (current.errors || []).length;
-          await loadQueue();
-        });
-      } catch (e) {
-        reportEl.textContent = "Erro ao enfileirar ingestão: " + e.message;
+      if (!urls.length) {
+        reportEl.textContent = "Cole ao menos uma URL.";
+        toast("Cole ao menos uma URL para ingerir.", "warn");
+        return;
       }
+      var tagCheck = UI.validateTags(parseTags($("ingest-tags").value));
+      if (tagCheck.invalid.length) {
+        reportEl.textContent = "Tags inválidas: " + tagCheck.invalid.join(", ");
+        toast("Corrija as tags inválidas antes de ingerir.", "error");
+        return;
+      }
+      var fitSelect = $("ingest-fit-mode");
+      var kenBurnsInput = $("ingest-ken-burns");
+      UI.withLoading(ingestBtn, async function () {
+        try {
+          var response = await apiFetch("/api/jobs/ingest", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              urls: urls,
+              extra_tags: tagCheck.valid,
+              alpha: $("ingest-alpha").checked,
+              include_ken_burns: Boolean(kenBurnsInput && kenBurnsInput.checked),
+              fit_mode: fitSelect && fitSelect.value ? fitSelect.value : "auto"
+            })
+          });
+          var job = await response.json();
+          pollJob(job.job_id, { wrap: $("job-progress-wrap"), bar: $("job-progress-bar"), label: $("job-progress-label") }, async function (current) {
+            var errors = current.errors || [];
+            var text =
+              "Criados: " + (current.created_ids || []).length +
+              " · Erros: " + errors.length;
+            if (errors.length) {
+              text += " · Primeiro erro: " + String(errors[0]);
+              toast("Ingestão concluída com erros: " + String(errors[0]), "warn");
+            } else {
+              toast("Ingestão concluída.", "success");
+            }
+            reportEl.textContent = text;
+            await loadQueue();
+            await UI.refreshBadges();
+          });
+        } catch (e) {
+          reportEl.textContent = "Erro ao enfileirar ingestão: " + e.message;
+          toast(e.message, "error");
+        }
+      });
     });
   }
 
-  async function uploadFileTo(endpoint) {
-    var reportEl = $("upload-report");
+  var AUDIO_EXTS = [".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac"];
+  var MEDIA_EXTS = [".mp4", ".mov", ".mkv", ".webm", ".png", ".jpg", ".jpeg", ".webp"];
+
+  function detectUploadKind(file) {
+    var name = String(file && file.name ? file.name : "").toLowerCase();
+    for (var i = 0; i < AUDIO_EXTS.length; i++) {
+      if (name.endsWith(AUDIO_EXTS[i])) { return "áudio"; }
+    }
+    for (var j = 0; j < MEDIA_EXTS.length; j++) {
+      if (name.endsWith(MEDIA_EXTS[j])) { return "vídeo/imagem"; }
+    }
+    return "tipo não detectado";
+  }
+
+  function formatFileSize(bytes) {
+    var value = Number(bytes || 0);
+    if (value < 1024) { return value + " B"; }
+    if (value < 1024 * 1024) { return (value / 1024).toFixed(1) + " KB"; }
+    return (value / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  function selectedUploadFiles() {
     var fileInput = $("upload-file");
-    var file = fileInput.files && fileInput.files[0];
-    if (!file) { reportEl.textContent = "Selecione um arquivo."; return; }
+    return fileInput && fileInput.files ? Array.from(fileInput.files) : [];
+  }
+
+  function updateUploadFileInfo() {
+    var info = $("upload-file-info");
+    if (!info) { return; }
+    var files = selectedUploadFiles();
+    if (!files.length) { info.textContent = ""; return; }
+    if (files.length === 1) {
+      var only = files[0];
+      info.textContent =
+        only.name + " · " + formatFileSize(only.size) + " · " + detectUploadKind(only);
+      return;
+    }
+    var total = files.reduce(function (sum, file) { return sum + Number(file.size || 0); }, 0);
+    info.textContent = files.length + " arquivos · " + formatFileSize(total);
+  }
+
+  async function uploadSingleFile(endpoint, file) {
     var form = new FormData();
     form.append("file", file);
     form.append("tags", $("upload-tags").value);
+    var autoApprove = $("upload-auto-approve");
+    if (autoApprove && autoApprove.checked) { form.append("auto_approve", "true"); }
     if (endpoint === "/api/upload/media") {
       form.append("ken_burns", "true");
       var fitSelect = $("upload-fit-mode");
@@ -1376,44 +2366,217 @@ __all__ = [
       var bpmVal = $("upload-music-bpm").value || "";
       if (bpmVal.trim() !== "") { form.append("bpm", bpmVal); }
     }
+    var response = await apiFetch(endpoint, { method: "POST", body: form });
+    return response.json();
+  }
+
+  async function uploadSelectedFiles(endpoint) {
+    var reportEl = $("upload-report");
+    var files = selectedUploadFiles();
+    if (!files.length) {
+      reportEl.textContent = "Selecione um arquivo.";
+      toast("Selecione um arquivo para enviar.", "warn");
+      return;
+    }
+    for (var i = 0; i < files.length; i++) {
+      reportEl.textContent = "Enviando " + (i + 1) + "/" + files.length + "...";
+      await uploadSingleFile(endpoint, files[i]);
+    }
+    reportEl.textContent = "Upload criado no inbox.";
+    toast("Upload concluído.", "success");
+    await loadQueue();
+    await UI.refreshBadges();
+  }
+
+  async function uploadFileTo(endpoint) {
+    var reportEl = $("upload-report");
     try {
-      var response = await apiFetch(endpoint, { method: "POST", body: form });
-      await response.json();
-      reportEl.textContent = "Upload criado no inbox.";
-      await loadQueue();
+      await uploadSelectedFiles(endpoint);
     } catch (e) {
       reportEl.textContent = "Erro no upload: " + e.message;
+      toast(e.message, "error");
     }
+  }
+
+  var uploadDropzone = $("upload-dropzone");
+  var uploadFileInput = $("upload-file");
+  if (uploadDropzone && uploadFileInput) {
+    uploadDropzone.addEventListener("click", function () { uploadFileInput.click(); });
+    uploadDropzone.addEventListener("dragover", function (event) {
+      event.preventDefault();
+      uploadDropzone.classList.add("dragover");
+    });
+    uploadDropzone.addEventListener("dragleave", function () {
+      uploadDropzone.classList.remove("dragover");
+    });
+    uploadDropzone.addEventListener("drop", function (event) {
+      event.preventDefault();
+      uploadDropzone.classList.remove("dragover");
+      if (event.dataTransfer && event.dataTransfer.files) {
+        uploadFileInput.files = event.dataTransfer.files;
+        updateUploadFileInfo();
+      }
+    });
+  }
+  if (uploadFileInput) {
+    uploadFileInput.addEventListener("change", updateUploadFileInfo);
   }
 
   ["upload-media-btn", "upload-sfx-btn", "upload-music-btn"].forEach(function (id) {
     var btn = $(id);
     if (btn) {
       btn.addEventListener("click", function () {
-        uploadFileTo(btn.getAttribute("data-endpoint") || "/api/upload/media");
+        var endpoint = btn.getAttribute("data-endpoint") || "/api/upload/media";
+        UI.withLoading(btn, async function () { await uploadFileTo(endpoint); });
       });
     }
   });
 
+  var audioFolderBtn = $("audio-folder-btn");
+  if (audioFolderBtn) {
+    audioFolderBtn.addEventListener("click", function () {
+      var kindSelect = $("audio-import-kind");
+      var kind = kindSelect && kindSelect.value ? kindSelect.value : "sfx";
+      var folderPath = $("audio-folder-path") ? $("audio-folder-path").value.trim() : "";
+      var reportEl = $("audio-import-report");
+      if (!folderPath) {
+        if (reportEl) { reportEl.textContent = "Informe a pasta local."; }
+        toast("Informe a pasta local de áudio.", "warn");
+        return;
+      }
+      var endpoint = kind === "music" ? "/api/music/ingest-folder" : "/api/sfx/ingest-folder";
+      var autoApproveInput = $("upload-auto-approve");
+      UI.withLoading(audioFolderBtn, async function () {
+        try {
+          var response = await apiFetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              folder_path: folderPath,
+              extra_tags: parseTags($("upload-tags").value),
+              auto_approve: Boolean(autoApproveInput && autoApproveInput.checked),
+              recursive: true,
+            }),
+          });
+          var report = await response.json();
+          var createdCount = (report.created || []).length;
+          var errorCount = (report.errors || []).length;
+          if (reportEl) {
+            reportEl.textContent =
+              "Criados: " + createdCount + " · Erros: " + errorCount;
+          }
+          toast(
+            "Pasta importada: " + createdCount + " criado(s).",
+            errorCount ? "warn" : "success"
+          );
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          if (reportEl) { reportEl.textContent = "Erro ao importar pasta: " + e.message; }
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var audioUrlBtn = $("audio-url-btn");
+  if (audioUrlBtn) {
+    audioUrlBtn.addEventListener("click", function () {
+      var kindSelect = $("audio-import-kind");
+      var kind = kindSelect && kindSelect.value ? kindSelect.value : "sfx";
+      var url = $("audio-url-input") ? $("audio-url-input").value.trim() : "";
+      var reportEl = $("audio-import-report");
+      if (!url) {
+        if (reportEl) { reportEl.textContent = "Informe a URL do áudio."; }
+        toast("Informe a URL do áudio.", "warn");
+        return;
+      }
+      var endpoint = kind === "music" ? "/api/music/ingest-url" : "/api/sfx/ingest-url";
+      var autoApproveInput = $("upload-auto-approve");
+      UI.withLoading(audioUrlBtn, async function () {
+        try {
+          await apiFetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url: url,
+              extra_tags: parseTags($("upload-tags").value),
+              auto_approve: Boolean(autoApproveInput && autoApproveInput.checked),
+            }),
+          });
+          if (reportEl) { reportEl.textContent = "Áudio importado da URL."; }
+          toast("Áudio importado da URL.", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          if (reportEl) { reportEl.textContent = "Erro ao importar URL: " + e.message; }
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
   var seedSfxBtn = $("seed-sfx-btn");
   if (seedSfxBtn) {
-    seedSfxBtn.addEventListener("click", async function () {
-      try {
-        await apiFetch("/api/sfx/seed?auto_approve=true", { method: "POST" });
-        toast("Pack SFX inicial gerado (8 efeitos).");
-        await loadQueue();
-      } catch (e) { toast(e.message); }
+    seedSfxBtn.addEventListener("click", function () {
+      UI.withLoading(seedSfxBtn, async function () {
+        try {
+          await apiFetch("/api/sfx/seed?auto_approve=true", { method: "POST" });
+          toast("Pack SFX inicial gerado (8 efeitos).", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
   var seedMusicBtn = $("seed-music-btn");
   if (seedMusicBtn) {
-    seedMusicBtn.addEventListener("click", async function () {
-      try {
-        await apiFetch("/api/music/seed?auto_approve=true", { method: "POST" });
-        toast("Pack de músicas inicial gerado (4 beds).");
-        await loadQueue();
-      } catch (e) { toast(e.message); }
+    seedMusicBtn.addEventListener("click", function () {
+      UI.withLoading(seedMusicBtn, async function () {
+        try {
+          await apiFetch("/api/music/seed?auto_approve=true", { method: "POST" });
+          toast("Pack de músicas inicial gerado (4 beds).", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
+  }
+
+  var lastPreviewObjectUrl = null;
+
+  function studioFieldValue(id, fallback) {
+    var node = $(id);
+    return node && node.value ? node.value : fallback;
+  }
+
+  function studioMode() {
+    var select = $("studio-mode");
+    return select && select.value ? select.value : "tweet";
+  }
+
+  function studioDuration() {
+    var node = $("studio-duration");
+    var value = node ? Number(node.value) : 5.0;
+    return value > 0 ? value : 5.0;
+  }
+
+  function applyStudioMode() {
+    var mode = studioMode();
+    var groups = {
+      tweet: $("studio-fields-tweet"),
+      headline: $("studio-fields-headline"),
+      quote: $("studio-fields-quote"),
+    };
+    Object.keys(groups).forEach(function (name) {
+      if (groups[name]) { groups[name].style.display = name === mode ? "" : "none"; }
+    });
+  }
+
+  var studioModeSelect = $("studio-mode");
+  if (studioModeSelect) {
+    studioModeSelect.addEventListener("change", applyStudioMode);
+    applyStudioMode();
   }
 
   function manualTweetPayload() {
@@ -1423,78 +2586,182 @@ __all__ = [
       text: $("manual-text").value,
       highlight_phrase: $("manual-highlight").value || null,
       verified: $("manual-verified").checked,
+      theme: studioFieldValue("studio-theme", "dark"),
+      camera_preset: studioFieldValue("studio-camera", "zoom_in"),
       alpha: $("manual-alpha").checked
     };
   }
 
-  var lastPreviewObjectUrl = null;
+  function manualHeadlinePayload() {
+    return {
+      source_name: $("headline-source").value,
+      headline: $("headline-title").value,
+      subtitle: $("headline-subtitle").value,
+      highlight_phrase: $("manual-highlight").value || null,
+      theme: studioFieldValue("studio-theme", "dark"),
+      camera_preset: studioFieldValue("studio-camera", "zoom_in"),
+      alpha: $("manual-alpha").checked
+    };
+  }
+
+  function manualQuotePayload() {
+    return {
+      quote: $("quote-text") ? $("quote-text").value : "",
+      author: $("quote-author") ? $("quote-author").value : "",
+      context: $("quote-context") ? $("quote-context").value : "",
+      source_label: $("quote-source") ? $("quote-source").value : "",
+      highlight_phrase: $("manual-highlight").value || null,
+      theme: studioFieldValue("studio-theme", "dark"),
+      camera_preset: studioFieldValue("studio-camera", "zoom_in"),
+      alpha: $("manual-alpha").checked
+    };
+  }
+
+  function studioPreviewRequest() {
+    var mode = studioMode();
+    if (mode === "headline") {
+      return { endpoint: "/api/preview/headline", payload: manualHeadlinePayload() };
+    }
+    if (mode === "quote") {
+      return { endpoint: "/api/preview/quote", payload: manualQuotePayload() };
+    }
+    return { endpoint: "/api/preview/tweet", payload: manualTweetPayload() };
+  }
+
+  function validatedStudioTags() {
+    var parsed = parseTags($("manual-tags").value);
+    var check = UI.validateTags(parsed);
+    if (check.invalid.length) {
+      toast(
+        "Tags inválidas: " + check.invalid.join(", ") +
+        " — use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood).",
+        "error"
+      );
+      return null;
+    }
+    return check.valid;
+  }
 
   var manualPreviewBtn = $("manual-preview-btn");
   if (manualPreviewBtn) {
-    manualPreviewBtn.addEventListener("click", async function () {
+    manualPreviewBtn.addEventListener("click", function () {
       var reportEl = $("manual-report");
-      try {
-        var response = await apiFetch("/api/preview/tweet", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(manualTweetPayload())
-        });
-        var blob = await response.blob();
-        var img = $("manual-preview-img");
-        if (lastPreviewObjectUrl) { URL.revokeObjectURL(lastPreviewObjectUrl); }
-        lastPreviewObjectUrl = URL.createObjectURL(blob);
-        img.src = lastPreviewObjectUrl;
-        img.style.display = "block";
-        reportEl.textContent = "Preview gerado.";
-      } catch (e) { reportEl.textContent = "Erro no preview: " + e.message; }
+      UI.withLoading(manualPreviewBtn, async function () {
+        try {
+          var request = studioPreviewRequest();
+          var response = await apiFetch(request.endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(request.payload)
+          });
+          var blob = await response.blob();
+          var img = $("manual-preview-img");
+          if (lastPreviewObjectUrl) { URL.revokeObjectURL(lastPreviewObjectUrl); }
+          lastPreviewObjectUrl = URL.createObjectURL(blob);
+          img.src = lastPreviewObjectUrl;
+          img.style.display = "block";
+          reportEl.textContent = "Preview gerado.";
+        } catch (e) {
+          reportEl.textContent = "Erro no preview: " + e.message;
+          toast(e.message, "error");
+        }
+      });
     });
   }
 
   var manualGenerateBtn = $("manual-generate-btn");
   if (manualGenerateBtn) {
-    manualGenerateBtn.addEventListener("click", async function () {
+    manualGenerateBtn.addEventListener("click", function () {
       var reportEl = $("manual-report");
-      try {
-        var response = await apiFetch("/api/ingest/manual-tweet", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            payload: manualTweetPayload(),
-            extra_tags: parseTags($("manual-tags").value),
-            duration_sec: 5.0
-          })
-        });
-        await response.json();
-        reportEl.textContent = "Tweet criado no inbox.";
-        await loadQueue();
-      } catch (e) { reportEl.textContent = "Erro ao gerar tweet: " + e.message; }
+      var tags = validatedStudioTags();
+      if (tags === null) { return; }
+      UI.withLoading(manualGenerateBtn, async function () {
+        try {
+          var response = await apiFetch("/api/ingest/manual-tweet", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              payload: manualTweetPayload(),
+              extra_tags: tags,
+              duration_sec: studioDuration()
+            })
+          });
+          await response.json();
+          reportEl.textContent = "Tweet criado no inbox.";
+          toast("Tweet criado no inbox.", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          reportEl.textContent = "Erro ao gerar tweet: " + e.message;
+          toast(e.message, "error");
+        }
+      });
     });
   }
 
   var headlineGenerateBtn = $("headline-generate-btn");
   if (headlineGenerateBtn) {
-    headlineGenerateBtn.addEventListener("click", async function () {
+    headlineGenerateBtn.addEventListener("click", function () {
       var reportEl = $("manual-report");
-      try {
-        var response = await apiFetch("/api/ingest/headline", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            payload: {
-              source_name: $("headline-source").value,
-              headline: $("headline-title").value,
-              subtitle: $("headline-subtitle").value,
-              highlight_phrase: $("manual-highlight").value || null,
-              alpha: $("manual-alpha").checked
-            },
-            extra_tags: parseTags($("manual-tags").value),
-            duration_sec: 5.0
-          })
-        });
-        await response.json();
-        reportEl.textContent = "Headline criada no inbox.";
-        await loadQueue();
-      } catch (e) { reportEl.textContent = "Erro ao gerar headline: " + e.message; }
+      var tags = validatedStudioTags();
+      if (tags === null) { return; }
+      UI.withLoading(headlineGenerateBtn, async function () {
+        try {
+          var response = await apiFetch("/api/ingest/headline", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              payload: manualHeadlinePayload(),
+              extra_tags: tags,
+              duration_sec: studioDuration()
+            })
+          });
+          await response.json();
+          reportEl.textContent = "Headline criada no inbox.";
+          toast("Headline criada no inbox.", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          reportEl.textContent = "Erro ao gerar headline: " + e.message;
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var quoteGenerateBtn = $("quote-generate-btn");
+  if (quoteGenerateBtn) {
+    quoteGenerateBtn.addEventListener("click", function () {
+      var reportEl = $("manual-report");
+      var quotePayload = manualQuotePayload();
+      if (!quotePayload.quote.trim() || !quotePayload.author.trim()) {
+        reportEl.textContent = "Preencha a citação e o autor.";
+        toast("Preencha a citação e o autor.", "warn");
+        return;
+      }
+      var tags = validatedStudioTags();
+      if (tags === null) { return; }
+      UI.withLoading(quoteGenerateBtn, async function () {
+        try {
+          var response = await apiFetch("/api/ingest/quote", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              payload: quotePayload,
+              extra_tags: tags,
+              duration_sec: studioDuration()
+            })
+          });
+          await response.json();
+          reportEl.textContent = "Citação criada no inbox.";
+          toast("Citação criada no inbox.", "success");
+          await loadQueue();
+          await UI.refreshBadges();
+        } catch (e) {
+          reportEl.textContent = "Erro ao gerar citação: " + e.message;
+          toast(e.message, "error");
+        }
+      });
     });
   }
 
@@ -1502,12 +2769,20 @@ __all__ = [
 
   var galleryGrid = $("gallery-grid");
 
+  function refreshGallerySelectedCount() {
+    var label = $("gallery-selected-count");
+    if (!label || !galleryGrid) { return; }
+    var count = galleryGrid.querySelectorAll(".batch-select:checked").length;
+    label.textContent = count + " selecionado(s)";
+  }
+
   function galleryCard(asset) {
     var card = el("div", "gallery-card");
     var selectBox = document.createElement("input");
     selectBox.type = "checkbox";
     selectBox.className = "batch-select";
     selectBox.value = String(asset.id);
+    selectBox.addEventListener("change", refreshGallerySelectedCount);
     card.appendChild(selectBox);
 
     if (asset.media_type === "video") {
@@ -1529,67 +2804,27 @@ __all__ = [
       card.appendChild(audio);
     }
 
-    var titleInput = document.createElement("input");
-    titleInput.type = "text";
-    titleInput.value = asset.title || "";
-    titleInput.placeholder = "Título";
-    card.appendChild(titleInput);
-
-    var descInput = document.createElement("input");
-    descInput.type = "text";
-    descInput.value = asset.description || "";
-    descInput.placeholder = "Descrição";
-    card.appendChild(descInput);
-
-    var bpmInput = document.createElement("input");
-    bpmInput.type = "number";
-    bpmInput.step = "0.1";
-    bpmInput.value = asset.bpm == null ? "" : String(asset.bpm);
-    bpmInput.placeholder = "BPM";
-    card.appendChild(bpmInput);
-
-    var keyInput = document.createElement("input");
-    keyInput.type = "text";
-    keyInput.value = asset.musical_key || "";
-    keyInput.placeholder = "Tom (ex.: Am)";
-    card.appendChild(keyInput);
-
-    var creatorInput = document.createElement("input");
-    creatorInput.type = "text";
-    creatorInput.value = asset.creator || "";
-    creatorInput.placeholder = "Creator (@handle)";
-    card.appendChild(creatorInput);
-
-    var licenseInput = document.createElement("input");
-    licenseInput.type = "text";
-    licenseInput.value = asset.license || "";
-    licenseInput.placeholder = "Licença (ex.: cc-by)";
-    card.appendChild(licenseInput);
-
+    card.appendChild(el("div", "title", asset.title || ("#" + asset.id)));
+    if (asset.status) { card.appendChild(el("span", "badge", asset.status)); }
+    if (asset.media_type) { card.appendChild(el("span", "badge", asset.media_type)); }
+    if (asset.width && asset.height) {
+      card.appendChild(el("span", "badge", asset.width + "x" + asset.height));
+    }
     addBadges(card, asset);
-    tagChips(card, asset.tags);
+    var chipsBox = el("div", "chips");
+    var allTags = asset.tags || [];
+    allTags.slice(0, 4).forEach(function (tag) { chipsBox.appendChild(el("span", null, tag)); });
+    if (allTags.length > 4) { chipsBox.appendChild(el("span", null, "+" + (allTags.length - 4))); }
+    card.appendChild(chipsBox);
 
     var actions = el("div", "card-actions");
-    var saveBtn = el("button", "secondary", "Salvar metadados");
-    saveBtn.type = "button";
-    saveBtn.addEventListener("click", async function () {
-      try {
-        var body = {
-          title: titleInput.value,
-          description: descInput.value,
-          musical_key: keyInput.value,
-          creator: creatorInput.value,
-          license: licenseInput.value
-        };
-        if (bpmInput.value !== "") { body.bpm = Number(bpmInput.value); }
-        await apiFetch("/api/assets/" + asset.id, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body)
-        });
-        toast("Metadados salvos.");
+    var detailsBtn = el("button", "secondary", "Detalhes / Editar");
+    detailsBtn.type = "button";
+    detailsBtn.addEventListener("click", function () {
+      UI.openAssetDrawer(asset, async function () {
         await loadGallery(state.galleryPage);
-      } catch (e) { toast(e.message); }
+        UI.refreshBadges();
+      });
     });
     var copyBtn = el("button", "secondary", "Copiar caminho");
     copyBtn.type = "button";
@@ -1607,7 +2842,7 @@ __all__ = [
       anchor.download = "";
       anchor.click();
     });
-    actions.appendChild(saveBtn);
+    actions.appendChild(detailsBtn);
     actions.appendChild(copyBtn);
     actions.appendChild(downloadBtn);
     card.appendChild(actions);
@@ -1643,6 +2878,9 @@ __all__ = [
       galleryGrid.appendChild(el("div", "empty", "Nenhum asset neste filtro."));
     }
     assets.forEach(function (asset) { galleryGrid.appendChild(galleryCard(asset)); });
+    var selectPageInput = $("gallery-select-page");
+    if (selectPageInput) { selectPageInput.checked = false; }
+    refreshGallerySelectedCount();
     $("gallery-page-info").textContent =
       "Página " + (state.galleryPage + 1) + " · " + total + " itens";
     $("gallery-prev").disabled = state.galleryPage <= 0;
@@ -1667,26 +2905,107 @@ __all__ = [
       loadGallery(0).catch(function (e) { toast(e.message); });
     });
   }
+  function gallerySelectedIds() {
+    return Array.from(galleryGrid.querySelectorAll(".batch-select:checked")).map(
+      function (input) { return Number(input.value); }
+    );
+  }
+
+  async function galleryBatchTags(mode) {
+    var ids = gallerySelectedIds();
+    if (!ids.length) { throw new Error("Nenhum item selecionado na galeria"); }
+    var parsed = parseTags($("gallery-batch-tags").value);
+    var check = UI.validateTags(parsed);
+    if (check.invalid.length) {
+      throw new Error(
+        "Tags inválidas: " + check.invalid.join(", ") +
+        " — use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood)."
+      );
+    }
+    await apiFetch("/api/assets/batch-tags", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        asset_ids: ids,
+        add_tags: mode === "add" ? check.valid : [],
+        remove_tags: mode === "remove" ? check.valid : [],
+      }),
+    });
+    toast(mode === "add" ? "Tags adicionadas." : "Tags removidas.", "success");
+    await loadGallery(state.galleryPage);
+  }
+
+  async function galleryBatchStatus(status) {
+    var ids = gallerySelectedIds();
+    if (!ids.length) { throw new Error("Nenhum item selecionado na galeria"); }
+    var response = await apiFetch("/api/assets/batch-status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ asset_ids: ids, status: status, delete_files: false }),
+    });
+    var result = await response.json();
+    toast(
+      "Atualizados: " + result.updated.length + " · Ausentes: " + result.missing.length,
+      "success"
+    );
+    await loadGallery(state.galleryPage);
+    UI.refreshBadges();
+  }
+
+  var galleryClearBtn = $("gallery-clear-btn");
+  if (galleryClearBtn) {
+    galleryClearBtn.addEventListener("click", async function () {
+      var mediaTypeEl = $("gallery-media-type");
+      var statusEl = $("gallery-status");
+      var orientationEl = $("gallery-orientation");
+      var tagEl = $("gallery-tag");
+      var qEl = $("gallery-q");
+      var sortEl = $("gallery-sort");
+      if (mediaTypeEl) { mediaTypeEl.value = ""; }
+      if (statusEl) { statusEl.value = ""; }
+      if (orientationEl) { orientationEl.value = "any"; }
+      if (tagEl) { tagEl.value = ""; }
+      if (qEl) { qEl.value = ""; }
+      if (sortEl) { sortEl.value = "newest"; }
+      var resultsEl = $("gallery-results");
+      if (resultsEl) { resultsEl.replaceChildren(); }
+      loadGallery(0).catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+
+  var gallerySelectPage = $("gallery-select-page");
+  if (gallerySelectPage && galleryGrid) {
+    gallerySelectPage.addEventListener("change", function () {
+      galleryGrid.querySelectorAll(".batch-select").forEach(function (box) {
+        box.checked = gallerySelectPage.checked;
+      });
+      refreshGallerySelectedCount();
+    });
+  }
+
+  var galleryBatchApproveBtn = $("gallery-batch-approve-btn");
+  if (galleryBatchApproveBtn) {
+    galleryBatchApproveBtn.addEventListener("click", function () {
+      galleryBatchStatus("approved").catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+  var galleryBatchRejectBtn = $("gallery-batch-reject-btn");
+  if (galleryBatchRejectBtn) {
+    galleryBatchRejectBtn.addEventListener("click", function () {
+      galleryBatchStatus("rejected").catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+
   var galleryApplyTagsBtn = $("gallery-apply-tags-btn");
   if (galleryApplyTagsBtn) {
-    galleryApplyTagsBtn.addEventListener("click", async function () {
-      try {
-        var ids = Array.from(galleryGrid.querySelectorAll(".batch-select:checked")).map(
-          function (input) { return Number(input.value); }
-        );
-        if (!ids.length) { throw new Error("Nenhum item selecionado na galeria"); }
-        await apiFetch("/api/assets/batch-tags", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            asset_ids: ids,
-            add_tags: parseTags($("gallery-batch-tags").value),
-            remove_tags: []
-          })
-        });
-        toast("Tags aplicadas.");
-        await loadGallery(state.galleryPage);
-      } catch (e) { toast(e.message); }
+    galleryApplyTagsBtn.addEventListener("click", function () {
+      galleryBatchTags("add").catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+  var galleryRemoveTagsBtn = $("gallery-remove-tags-btn");
+  if (galleryRemoveTagsBtn) {
+    galleryRemoveTagsBtn.addEventListener("click", function () {
+      galleryBatchTags("remove").catch(function (e) { toast(e.message, "error"); });
     });
   }
   var gallerySemanticBtn = $("gallery-semantic-btn");
@@ -1742,68 +3061,132 @@ __all__ = [
 
   /* ---------------- entidades & YouTube ---------------- */
 
+  function formatDurationMmSs(seconds) {
+    if (seconds == null) { return "?"; }
+    var total = Math.max(0, Math.round(Number(seconds)));
+    var minutes = Math.floor(total / 60);
+    var remainder = total % 60;
+    return minutes + ":" + String(remainder).padStart(2, "0");
+  }
+
   var discoverBtn = $("discover-btn");
   if (discoverBtn) {
-    discoverBtn.addEventListener("click", async function () {
+    discoverBtn.addEventListener("click", function () {
       var resultsEl = $("discover-results");
       resultsEl.replaceChildren();
-      var query = $("discover-query").value;
-      try {
-        var params = new URLSearchParams({ query: query, max_results: "5" });
-        var response = await apiFetch("/api/discover?" + params.toString());
-        var videos = await response.json();
-        if (!videos.length) {
-          resultsEl.appendChild(el("div", "empty", "Nenhum vídeo encontrado."));
-          return;
-        }
-        videos.forEach(function (video) {
-          var item = el("div", "discover-item");
-          var duration = video.duration_sec == null ? "?" : Math.round(video.duration_sec) + "s";
-          item.appendChild(el("div", null, video.title + " · " + duration + " · " + (video.channel || "")));
-          var sliceBtn = el("button", "secondary", "Fatiar para Entidade");
-          sliceBtn.type = "button";
-          sliceBtn.addEventListener("click", function () {
-            $("slice-url").value = video.url;
-            $("slice-entity").focus();
-            toast("URL preenchida no formulário de fatiamento.");
+      var query = $("discover-query").value.trim();
+      if (!query) {
+        toast("Digite um termo para buscar no YouTube.", "warn");
+        return;
+      }
+      UI.withLoading(discoverBtn, async function () {
+        try {
+          var maxResultsInput = $("discover-max-results");
+          var minSecInput = $("discover-min-sec");
+          var maxSecInput = $("discover-max-sec");
+          var params = new URLSearchParams({
+            query: query,
+            max_results: maxResultsInput && maxResultsInput.value ? maxResultsInput.value : "5",
+            min_sec: minSecInput && minSecInput.value ? minSecInput.value : "120",
+            max_sec: maxSecInput && maxSecInput.value ? maxSecInput.value : "7200",
           });
-          item.appendChild(sliceBtn);
-          resultsEl.appendChild(item);
-        });
-      } catch (e) { toast(e.message); }
+          var response = await apiFetch("/api/discover?" + params.toString());
+          var videos = await response.json();
+          if (!videos.length) {
+            resultsEl.appendChild(el("div", "empty", "Nenhum vídeo encontrado."));
+            return;
+          }
+          videos.forEach(function (video) {
+            var item = el("div", "discover-item surface");
+            var duration = formatDurationMmSs(video.duration_sec);
+            item.appendChild(el("div", null, video.title + " · " + duration + " · " + (video.channel || "")));
+            var sliceBtn = el("button", "secondary", "Fatiar para Entidade");
+            sliceBtn.type = "button";
+            sliceBtn.addEventListener("click", function () {
+              $("slice-url").value = video.url;
+              $("slice-entity").focus();
+              toast("URL preenchida no formulário de fatiamento.", "success");
+            });
+            item.appendChild(sliceBtn);
+            resultsEl.appendChild(item);
+          });
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
 
+  var sliceEntityInput = $("slice-entity");
+  if (sliceEntityInput) {
+    sliceEntityInput.addEventListener("input", function () {
+      var preview = $("slice-entity-preview");
+      if (preview) {
+        var slug = sliceEntityInput.value.trim().toLowerCase()
+          .replace(/[\s_]+/g, "-")
+          .replace(/[^a-z0-9-]/g, "")
+          .replace(/-+/g, "-")
+          .replace(/^-|-$/g, "");
+        preview.textContent = slug ? "ent:" + slug : "ent:…";
+      }
+    });
+  }
+
+  var SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   var sliceBtn = $("slice-submit-btn");
   if (sliceBtn) {
-    sliceBtn.addEventListener("click", async function () {
-      try {
-        var response = await apiFetch("/api/jobs/slice-entity", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            url_or_path: $("slice-url").value,
-            entity_slug: $("slice-entity").value,
-            max_clips: Number($("slice-max-clips").value || 30),
-            auto_approve: $("slice-approve").checked
-          })
-        });
-        var job = await response.json();
-        pollJob(job.job_id, { wrap: $("slice-progress-wrap"), bar: $("slice-progress-bar"), label: $("slice-progress-label") }, async function (current) {
-          var jobErrors = current.errors || [];
-          if (current.status === "failed" || jobErrors.length > 0) {
-            var firstError = jobErrors.length ? String(jobErrors[0]) : "erro desconhecido";
-            var message = "Fatiamento falhou (" + jobErrors.length + " erro(s)): " + firstError;
-            toast(message);
-            var label = $("slice-progress-label");
-            if (label) { label.textContent = message; }
+    sliceBtn.addEventListener("click", function () {
+      var urlValue = $("slice-url").value.trim();
+      var slugValue = $("slice-entity").value.trim();
+      var labelEl = $("slice-progress-label");
+      if (!urlValue) {
+        if (labelEl) { labelEl.textContent = "Informe a URL ou caminho do vídeo."; }
+        toast("Informe a URL ou caminho do vídeo.", "warn");
+        return;
+      }
+      if (!SLUG_PATTERN.test(slugValue)) {
+        var suggestion = slugValue.toLowerCase()
+          .replace(/[\s_]+/g, "-")
+          .replace(/[^a-z0-9-]/g, "")
+          .replace(/-+/g, "-")
+          .replace(/^-|-$/g, "");
+        var warning =
+          "Slug inválido: use minúsculas, números e hífens" +
+          (suggestion ? " (ex.: \"" + suggestion + "\")." : ".");
+        if (labelEl) { labelEl.textContent = warning; }
+        toast(warning, "warn");
+        return;
+      }
+      var fitSelect = $("slice-fit-mode");
+      UI.withLoading(sliceBtn, async function () {
+        try {
+          var response = await apiFetch("/api/jobs/slice-entity", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url_or_path: urlValue,
+              entity_slug: slugValue,
+              max_clips: Number($("slice-max-clips").value || 30),
+              auto_approve: $("slice-approve").checked,
+              fit_mode: fitSelect && fitSelect.value ? fitSelect.value : "auto"
+            })
+          });
+          var job = await response.json();
+          pollJob(job.job_id, { wrap: $("slice-progress-wrap"), bar: $("slice-progress-bar"), label: $("slice-progress-label") }, async function (current) {
+            var jobErrors = current.errors || [];
+            if (current.status === "failed" || jobErrors.length > 0) {
+              var firstError = jobErrors.length ? String(jobErrors[0]) : "erro desconhecido";
+              var message = "Fatiamento falhou (" + jobErrors.length + " erro(s)): " + firstError;
+              toast(message, "error");
+              var label = $("slice-progress-label");
+              if (label) { label.textContent = message; }
+              await loadQueue();
+              return;
+            }
+            toast("Fatiamento concluído: " + (current.created_ids || []).length + " clipes.", "success");
             await loadQueue();
-            return;
-          }
-          toast("Fatiamento concluído: " + (current.created_ids || []).length + " clipes.");
-          await loadQueue();
-        });
-      } catch (e) { toast(e.message); }
+            await UI.refreshBadges();
+          });
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
 
@@ -1817,6 +3200,17 @@ __all__ = [
       $("script-srt").value = await file.text();
     });
   }
+  var scriptSrtBox = $("script-srt");
+  if (scriptSrtBox) {
+    scriptSrtBox.addEventListener("dragover", function (event) { event.preventDefault(); });
+    scriptSrtBox.addEventListener("drop", async function (event) {
+      event.preventDefault();
+      var dropped = event.dataTransfer && event.dataTransfer.files
+        ? event.dataTransfer.files[0]
+        : null;
+      if (dropped) { scriptSrtBox.value = await dropped.text(); }
+    });
+  }
 
   function renderPlanLines(containerId, lines) {
     var box = $(containerId);
@@ -1826,70 +3220,134 @@ __all__ = [
 
   var scriptMatchBtn = $("script-match-btn");
   if (scriptMatchBtn) {
-    scriptMatchBtn.addEventListener("click", async function () {
-      try {
-        var response = await apiFetch("/api/match-script", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            srt_content: $("script-srt").value,
-            min_score: Number($("script-min-score").value || 0.22),
-            include_sfx: $("script-include-sfx").checked,
-            include_music: $("script-include-music").checked,
-            music_query: $("script-music-query").value
-          })
-        });
-        var plan = await response.json();
-        state.lastPlan = plan;
-        $("script-summary").textContent =
-          "Cobertura: " + plan.matched_count + "/" + plan.total_cues +
-          " (" + Number(plan.coverage_ratio || 0).toFixed(2) + ") · gaps: " + plan.gap_count +
-          " · SFX: " + (plan.sfx_suggestions || []).length +
-          " · Música: " + (plan.music_tracks || []).length;
-        renderPlanLines("script-matched-list", (plan.matched || []).map(function (s) {
-          return "#" + s.asset_id + " [" + s.start_sec + "s] " + s.query;
-        }));
-        renderPlanLines("script-gaps-list", (plan.gaps || []).map(function (s) {
-          return "GAP #" + s.cue_index + ": " + s.query;
-        }));
-        renderPlanLines("script-sfx-list", (plan.sfx_suggestions || []).map(function (s) {
-          return "#" + s.asset_id + " @" + s.start_sec + "s · " + s.trigger_reason;
-        }));
-        renderPlanLines("script-music-list", (plan.music_tracks || []).map(function (s) {
-          return "#" + s.asset_id + " " + s.start_sec + "-" + s.end_sec + "s · " + s.title;
-        }));
-      } catch (e) { toast(e.message); }
+    scriptMatchBtn.addEventListener("click", function () {
+      UI.withLoading(scriptMatchBtn, async function () {
+        try {
+          var minWindowInput = $("script-min-window");
+          var maxWindowInput = $("script-max-window");
+          var response = await apiFetch("/api/match-script", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              srt_content: $("script-srt").value,
+              min_score: Number($("script-min-score").value || 0.22),
+              min_window_sec: Number(minWindowInput && minWindowInput.value ? minWindowInput.value : 2.0),
+              max_window_sec: Number(maxWindowInput && maxWindowInput.value ? maxWindowInput.value : 8.0),
+              include_sfx: $("script-include-sfx").checked,
+              include_music: $("script-include-music").checked,
+              music_query: $("script-music-query").value
+            })
+          });
+          var plan = await response.json();
+          state.lastPlan = plan;
+          $("script-summary").textContent =
+            "Cobertura: " + plan.matched_count + "/" + plan.total_cues +
+            " (" + Number(plan.coverage_ratio || 0).toFixed(2) + ") · gaps: " + plan.gap_count +
+            " · SFX: " + (plan.sfx_suggestions || []).length +
+            " · Música: " + (plan.music_tracks || []).length;
+          var coveragePct = Math.round(Number(plan.coverage_ratio || 0) * 100);
+          var coverageFill = $("script-coverage-fill");
+          if (coverageFill) { coverageFill.style.width = coveragePct + "%"; }
+          var coverageLabel = $("script-coverage-label");
+          if (coverageLabel) {
+            coverageLabel.textContent =
+              coveragePct + "% coberto · " + plan.matched_count + "/" + plan.total_cues + " cues";
+          }
+          switchScriptTab("matched");
+          renderPlanLines("script-matched-list", (plan.matched || []).map(function (s) {
+            return "#" + s.asset_id + " [" + s.start_sec + "s] " + s.query;
+          }));
+          renderPlanLines("script-gaps-list", (plan.gaps || []).map(function (s) {
+            return "GAP #" + s.cue_index + ": " + s.query;
+          }));
+          renderPlanLines("script-sfx-list", (plan.sfx_suggestions || []).map(function (s) {
+            return "#" + s.asset_id + " @" + s.start_sec + "s · " + s.trigger_reason;
+          }));
+          renderPlanLines("script-music-list", (plan.music_tracks || []).map(function (s) {
+            return "#" + s.asset_id + " " + s.start_sec + "-" + s.end_sec + "s · " + s.title;
+          }));
+          toast("Plano gerado: " + coveragePct + "% de cobertura.", "success");
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
 
   var scriptExportBtn = $("script-export-btn");
   if (scriptExportBtn) {
-    scriptExportBtn.addEventListener("click", async function () {
-      if (!state.lastPlan) { toast("Planeje os B-rolls antes de exportar."); return; }
-      try {
-        var response = await apiFetch("/api/export/fcpxml", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ plan: state.lastPlan, project_name: "broll_plan", fps: 30 })
-        });
-        var blob = await response.blob();
-        var anchor = document.createElement("a");
-        anchor.href = URL.createObjectURL(blob);
-        anchor.download = "timeline.fcpxml";
-        anchor.click();
-        setTimeout(function () { URL.revokeObjectURL(anchor.href); }, 2000);
-      } catch (e) { toast(e.message); }
+    scriptExportBtn.addEventListener("click", function () {
+      if (!state.lastPlan) { toast("Planeje os B-rolls antes de exportar.", "warn"); return; }
+      UI.withLoading(scriptExportBtn, async function () {
+        try {
+          var projectInput = $("script-project-name");
+          var fpsInput = $("script-fps");
+          var projectName = projectInput && projectInput.value.trim()
+            ? projectInput.value.trim()
+            : "broll_plan";
+          var response = await apiFetch("/api/export/fcpxml", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              plan: state.lastPlan,
+              project_name: projectName,
+              fps: Number(fpsInput && fpsInput.value ? fpsInput.value : 30),
+            })
+          });
+          var blob = await response.blob();
+          var anchor = document.createElement("a");
+          anchor.href = URL.createObjectURL(blob);
+          anchor.download = projectName.replace(/[^\w.-]+/g, "_") + ".fcpxml";
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+          setTimeout(function () { URL.revokeObjectURL(anchor.href); }, 2000);
+          toast("FCPXML exportado.", "success");
+        } catch (e) { toast(e.message, "error"); }
+      });
     });
   }
 
   /* ---------------- diagnóstico & sistema ---------------- */
+
+  function renderDiskUsage(stats) {
+    var box = $("disk-usage");
+    if (!box) { return; }
+    box.replaceChildren();
+    var usage = stats.disk_usage_mb || {};
+    var entries = [
+      ["media", usage.media || 0],
+      ["sfx", usage.sfx || 0],
+      ["music", usage.music || 0],
+      ["thumbs", usage.thumbs || 0],
+      ["db", usage.db || 0],
+    ];
+    var maxValue = entries.reduce(function (max, entry) {
+      return Math.max(max, Number(entry[1] || 0));
+    }, 0);
+    entries.forEach(function (entry) {
+      var label = entry[0] + " · " + Number(entry[1]).toFixed(1) + " MB";
+      box.appendChild(el("div", "muted", label));
+      var bar = el("div", "disk-bar");
+      var fill = document.createElement("div");
+      fill.style.width = maxValue > 0 ? (Number(entry[1]) / maxValue) * 100 + "%" : "0%";
+      bar.appendChild(fill);
+      box.appendChild(bar);
+    });
+    if (usage.total != null) {
+      box.appendChild(el("div", "muted", "Total: " + Number(usage.total).toFixed(1) + " MB"));
+    }
+  }
+
+  function showMaintenanceOutput(payload) {
+    var out = $("maintenance-output");
+    if (out) { out.textContent = JSON.stringify(payload, null, 2); }
+  }
 
   async function loadSystem() {
     var statsBox = $("stats-cards");
     var doctorBox = $("doctor-list");
     statsBox.replaceChildren();
     doctorBox.replaceChildren();
-    try {
+    var statsPromise = (async function () {
       var statsResponse = await apiFetch("/api/stats");
       var stats = await statsResponse.json();
       var cards = [
@@ -1901,30 +3359,159 @@ __all__ = [
       ];
       cards.forEach(function (pair) {
         var card = el("div", "stat-card");
-        card.appendChild(el("div", "value", pair[1]));
-        card.appendChild(el("div", "label", pair[0]));
+        card.appendChild(el("div", "stat-value", pair[1]));
+        card.appendChild(el("div", "stat-label", pair[0]));
         statsBox.appendChild(card);
       });
       var topLine = el("div", "muted", "Top entidades: " + (stats.top_entities || []).map(function (x) { return x[0] + " (" + x[1] + ")"; }).join(", "));
       statsBox.appendChild(topLine);
-    } catch (e) { toast(e.message); }
-    try {
+      var topMoods = el("div", "muted", "Top moods: " + (stats.top_moods || []).map(function (x) { return x[0] + " (" + x[1] + ")"; }).join(", "));
+      statsBox.appendChild(topMoods);
+      var topSfx = el("div", "muted", "Top SFX: " + (stats.top_sfx_tags || []).map(function (x) { return x[0] + " (" + x[1] + ")"; }).join(", "));
+      statsBox.appendChild(topSfx);
+      renderDiskUsage(stats);
+      var inboxBadge = $("badge-inbox-count");
+      if (inboxBadge) {
+        inboxBadge.textContent = String((stats.by_status || {}).inbox || 0);
+      }
+    })();
+    var doctorPromise = (async function () {
       var doctorResponse = await apiFetch("/api/doctor");
       var report = await doctorResponse.json();
       (report.checks || []).forEach(function (check) {
         var line = el("div", "plan-line");
-        line.appendChild(el("span", "status-" + check.status, check.status));
+        var badgeClass = check.status === "ok" ? "ok" : check.status === "warn" ? "warn" : "fail";
+        line.appendChild(el("span", "badge " + badgeClass, String(check.status || "").toUpperCase()));
         line.appendChild(el("span", null, " " + check.name + ": " + check.detail));
         if (check.fix_hint) { line.appendChild(el("div", "muted", "Fix: " + check.fix_hint)); }
         doctorBox.appendChild(line);
       });
-    } catch (e) { toast(e.message); }
+    })();
+    var mcpPromise = (async function () {
+      var mcpResponse = await apiFetch("/api/mcp-config");
+      var mcpConfig = await mcpResponse.json();
+      var codeEl = $("mcp-config-code");
+      if (codeEl) { codeEl.textContent = JSON.stringify(mcpConfig, null, 2); }
+    })();
+    var settled = await Promise.allSettled([statsPromise, doctorPromise, mcpPromise]);
+    settled.forEach(function (result) {
+      if (result.status === "rejected") {
+        var reason = result.reason;
+        toast(reason && reason.message ? reason.message : String(reason), "error");
+      }
+    });
+    UI.refreshBadges();
   }
 
   var systemRefresh = $("system-refresh");
   if (systemRefresh) {
     systemRefresh.addEventListener("click", function () {
-      loadSystem().catch(function (e) { toast(e.message); });
+      loadSystem().catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+
+  var maintenanceReindexBtn = $("maintenance-reindex-btn");
+  if (maintenanceReindexBtn) {
+    maintenanceReindexBtn.addEventListener("click", function () {
+      UI.withLoading(maintenanceReindexBtn, async function () {
+        try {
+          var response = await apiFetch("/api/maintenance/reindex", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ force: false }),
+          });
+          var payload = await response.json();
+          showMaintenanceOutput(payload);
+          toast("Reindexação concluída.", "success");
+          await loadSystem();
+          await loadQueue();
+        } catch (e) {
+          showMaintenanceOutput({ error: e.message });
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var maintenanceGcDryBtn = $("maintenance-gc-dry-btn");
+  if (maintenanceGcDryBtn) {
+    maintenanceGcDryBtn.addEventListener("click", function () {
+      UI.withLoading(maintenanceGcDryBtn, async function () {
+        try {
+          var response = await apiFetch("/api/maintenance/gc", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ dry_run: true }),
+          });
+          var payload = await response.json();
+          showMaintenanceOutput(payload);
+          toast("Auditoria de órfãos concluída (dry-run).", "success");
+        } catch (e) {
+          showMaintenanceOutput({ error: e.message });
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var maintenanceGcApplyBtn = $("maintenance-gc-apply-btn");
+  if (maintenanceGcApplyBtn) {
+    maintenanceGcApplyBtn.addEventListener("click", async function () {
+      var confirmed = await UI.confirmDialog({
+        title: "Limpar órfãos",
+        message: "Apagar arquivos órfãos e registros sem arquivo do banco?",
+        confirmLabel: "Limpar",
+        danger: true,
+      });
+      if (!confirmed) { return; }
+      UI.withLoading(maintenanceGcApplyBtn, async function () {
+        try {
+          var response = await apiFetch("/api/maintenance/gc", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ dry_run: false }),
+          });
+          var payload = await response.json();
+          showMaintenanceOutput(payload);
+          toast("Limpeza de órfãos concluída.", "success");
+          await loadSystem();
+          await loadQueue();
+        } catch (e) {
+          showMaintenanceOutput({ error: e.message });
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var maintenanceBackupBtn = $("maintenance-backup-btn");
+  if (maintenanceBackupBtn) {
+    maintenanceBackupBtn.addEventListener("click", function () {
+      UI.withLoading(maintenanceBackupBtn, async function () {
+        try {
+          var response = await apiFetch("/api/maintenance/backup", { method: "POST" });
+          var payload = await response.json();
+          showMaintenanceOutput(payload);
+          toast("Backup criado.", "success");
+        } catch (e) {
+          showMaintenanceOutput({ error: e.message });
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var mcpCopyBtn = $("mcp-config-copy-btn");
+  if (mcpCopyBtn) {
+    mcpCopyBtn.addEventListener("click", async function () {
+      var codeEl = $("mcp-config-code");
+      var text = codeEl ? codeEl.textContent : "";
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("JSON MCP copiado.", "success");
+      } catch (e) {
+        toast("Copie o JSON manualmente do bloco acima.", "info");
+      }
     });
   }
 
@@ -1933,9 +3520,12 @@ __all__ = [
     tokenInput.value = getToken();
     var tokenSave = $("api-token-save");
     if (tokenSave) {
-      tokenSave.addEventListener("click", function () {
+      tokenSave.addEventListener("click", async function () {
         try { localStorage.setItem("broll_api_token", tokenInput.value.trim()); } catch (e) {}
-        toast("Token salvo localmente.");
+        toast("Token salvo localmente.", "success");
+        await loadSystem().catch(function () {});
+        await loadQueue().catch(function () {});
+        UI.refreshBadges();
       });
     }
   }
@@ -1943,6 +3533,12 @@ __all__ = [
   /* ---------------- teclado ---------------- */
 
   document.addEventListener("keydown", async function (event) {
+    if (event.key === "Escape") {
+      if (UI.closeAssetDrawer()) { event.preventDefault(); return; }
+      var confirmModal = $("confirm-modal");
+      if (confirmModal && !confirmModal.hidden) { return; }
+      return;
+    }
     var target = event.target;
     var tagName = target && target.tagName ? target.tagName : "";
     if (tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT" || (target && target.isContentEditable)) {
@@ -1958,15 +3554,27 @@ __all__ = [
     if (!inboxPanel || !inboxPanel.classList.contains("active")) { return; }
     var asset = activeAsset();
     if (!asset) { return; }
-    if (event.code === "Space" && (asset.media_type === "sfx" || asset.media_type === "music")) {
+    if (event.key === "ArrowDown" || event.key === "j" || event.key === "J") {
+      event.preventDefault();
+      moveActive(1);
+      return;
+    }
+    if (event.key === "ArrowUp" || event.key === "k" || event.key === "K") {
+      event.preventDefault();
+      moveActive(-1);
+      return;
+    }
+    if (event.code === "Space") {
       event.preventDefault();
       var cardNode = queueEl.querySelector('[data-asset-id="' + asset.id + '"]');
-      var audioEl = cardNode ? cardNode.querySelector("audio") : null;
-      if (audioEl) {
-        if (audioEl.paused) {
-          var p = audioEl.play();
+      var mediaEl = cardNode
+        ? cardNode.querySelector("audio, video")
+        : null;
+      if (mediaEl) {
+        if (mediaEl.paused) {
+          var p = mediaEl.play();
           if (p && p.catch) { p.catch(function () {}); }
-        } else { audioEl.pause(); }
+        } else { mediaEl.pause(); }
       }
       return;
     }
@@ -7884,145 +9492,6 @@ __all__ = [
 ]
 </file>
 
-<file path="src/broll_factory/config.py">
-"""Configuração tipada e fail-closed da aplicação."""
-
-from __future__ import annotations
-
-from pathlib import Path
-from typing import Literal
-
-from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
-
-VideoEncoder = Literal["auto", "h264_nvenc", "libx264"]
-TweetProviderName = Literal["auto", "syndication", "twitterapi_io", "manual"]
-EmbedDevice = Literal["auto", "cuda", "cpu"]
-AlphaFormatChoice = Literal["mov", "webm"]
-
-
-class Settings(BaseSettings):
-    """Configurações locais; derivados de ``data_dir`` quando não informados."""
-
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-        case_sensitive=False,
-    )
-
-    data_dir: Path = Path("data")
-    db_path: Path | None = None
-    media_dir: Path | None = None
-    thumb_dir: Path | None = None
-    tmp_dir: Path | None = None
-    video_encoder: VideoEncoder = "auto"
-    tweet_provider: TweetProviderName = "auto"
-    twitterapi_io_key: str | None = None
-    embed_model_id: str = "google/siglip-base-patch16-256-multilingual"
-    embed_device: EmbedDevice = "auto"
-    api_host: str = "127.0.0.1"
-    api_port: int = Field(default=64011, ge=1, le=65535)
-    ytdlp_cookies_file: Path | None = None
-    ytdlp_cookies_from_browser: str | None = None
-    ytdlp_js_runtime: str | None = None
-    default_alpha_format: AlphaFormatChoice = "mov"
-    min_search_score: float = Field(default=0.22, ge=0.0, le=1.0)
-    sfx_dir: Path | None = None
-    sfx_target_lufs: float = Field(default=-16.0, ge=-36.0, le=-6.0)
-    sfx_true_peak_db: float = Field(default=-1.5, ge=-6.0, le=0.0)
-    music_dir: Path | None = None
-    music_target_lufs: float = Field(default=-24.0, ge=-36.0, le=-12.0)
-    music_true_peak_db: float = Field(default=-2.0, ge=-6.0, le=0.0)
-    music_max_duration_sec: float = Field(default=600.0, gt=0.0)
-    api_token: str | None = None
-    cors_origins: str = ""
-
-    @field_validator("ytdlp_cookies_file", mode="before")
-    @classmethod
-    def _empty_cookies_file_to_none(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        if isinstance(value, Path) and str(value) == ".":
-            return None
-        return value
-
-    @field_validator(
-        "ytdlp_cookies_from_browser", "ytdlp_js_runtime", "api_token", mode="before"
-    )
-    @classmethod
-    def _empty_optional_str_to_none(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return None
-        return value
-
-    @model_validator(mode="after")
-    def _fill_derived_paths(self) -> Settings:
-        if self.db_path is None:
-            self.db_path = self.data_dir / "broll.db"
-        if self.media_dir is None:
-            self.media_dir = self.data_dir / "media"
-        if self.thumb_dir is None:
-            self.thumb_dir = self.data_dir / "thumbs"
-        if self.tmp_dir is None:
-            self.tmp_dir = self.data_dir / "tmp"
-        if self.sfx_dir is None:
-            self.sfx_dir = self.data_dir / "sfx"
-        if self.music_dir is None:
-            self.music_dir = self.data_dir / "music"
-        if self.twitterapi_io_key is not None and not self.twitterapi_io_key.strip():
-            self.twitterapi_io_key = None
-        if self.ytdlp_cookies_from_browser is not None and (
-            not self.ytdlp_cookies_from_browser.strip()
-        ):
-            self.ytdlp_cookies_from_browser = None
-        if self.ytdlp_js_runtime is not None and not self.ytdlp_js_runtime.strip():
-            self.ytdlp_js_runtime = None
-        if (
-            self.ytdlp_cookies_file is not None
-            and self.ytdlp_cookies_from_browser is not None
-        ):
-            raise ValueError(
-                "ytdlp_cookies_file e ytdlp_cookies_from_browser são "
-                "mutuamente exclusivos; configure apenas um deles"
-            )
-        if self.tweet_provider == "twitterapi_io" and not self.twitterapi_io_key:
-            raise ValueError(
-                "twitterapi_io_key é obrigatório quando "
-                "tweet_provider='twitterapi_io'"
-            )
-        return self
-
-    def parsed_cors_origins(self) -> list[str]:
-        """Origens CORS limpas (sem vazios) a partir de ``cors_origins``."""
-        origins: list[str] = []
-        for part in str(self.cors_origins).split(","):
-            cleaned = part.strip().strip('"').strip("'").strip()
-            if cleaned:
-                origins.append(cleaned)
-        return origins
-
-    def ensure_dirs(self) -> None:
-        """Cria os diretórios de dados (idempotente)."""
-        for path in self.all_dirs():
-            path.mkdir(parents=True, exist_ok=True)
-        if self.db_path is not None:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    def all_dirs(self) -> list[Path]:
-        dirs = [self.data_dir]
-        for derived in (
-            self.media_dir,
-            self.thumb_dir,
-            self.tmp_dir,
-            self.sfx_dir,
-            self.music_dir,
-        ):
-            if derived is not None:
-                dirs.append(derived)
-        return dirs
-</file>
-
 <file path="src/broll_factory/extractors/video.py">
 """Download (yt-dlp) e fatiamento (PySceneDetect + FFmpeg) de vídeos."""
 
@@ -10200,6 +11669,145 @@ __all__ = [
 ]
 </file>
 
+<file path="src/broll_factory/config.py">
+"""Configuração tipada e fail-closed da aplicação."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+VideoEncoder = Literal["auto", "h264_nvenc", "libx264"]
+TweetProviderName = Literal["auto", "syndication", "twitterapi_io", "manual"]
+EmbedDevice = Literal["auto", "cuda", "cpu"]
+AlphaFormatChoice = Literal["mov", "webm"]
+
+
+class Settings(BaseSettings):
+    """Configurações locais; derivados de ``data_dir`` quando não informados."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    data_dir: Path = Path("data")
+    db_path: Path | None = None
+    media_dir: Path | None = None
+    thumb_dir: Path | None = None
+    tmp_dir: Path | None = None
+    video_encoder: VideoEncoder = "auto"
+    tweet_provider: TweetProviderName = "auto"
+    twitterapi_io_key: str | None = None
+    embed_model_id: str = "google/siglip-base-patch16-256-multilingual"
+    embed_device: EmbedDevice = "auto"
+    api_host: str = "127.0.0.1"
+    api_port: int = Field(default=64011, ge=1, le=65535)
+    ytdlp_cookies_file: Path | None = None
+    ytdlp_cookies_from_browser: str | None = None
+    ytdlp_js_runtime: str | None = None
+    default_alpha_format: AlphaFormatChoice = "mov"
+    min_search_score: float = Field(default=0.22, ge=0.0, le=1.0)
+    sfx_dir: Path | None = None
+    sfx_target_lufs: float = Field(default=-16.0, ge=-36.0, le=-6.0)
+    sfx_true_peak_db: float = Field(default=-1.5, ge=-6.0, le=0.0)
+    music_dir: Path | None = None
+    music_target_lufs: float = Field(default=-24.0, ge=-36.0, le=-12.0)
+    music_true_peak_db: float = Field(default=-2.0, ge=-6.0, le=0.0)
+    music_max_duration_sec: float = Field(default=600.0, gt=0.0)
+    api_token: str | None = None
+    cors_origins: str = ""
+
+    @field_validator("ytdlp_cookies_file", mode="before")
+    @classmethod
+    def _empty_cookies_file_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        if isinstance(value, Path) and str(value) == ".":
+            return None
+        return value
+
+    @field_validator(
+        "ytdlp_cookies_from_browser", "ytdlp_js_runtime", "api_token", mode="before"
+    )
+    @classmethod
+    def _empty_optional_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _fill_derived_paths(self) -> Settings:
+        if self.db_path is None:
+            self.db_path = self.data_dir / "broll.db"
+        if self.media_dir is None:
+            self.media_dir = self.data_dir / "media"
+        if self.thumb_dir is None:
+            self.thumb_dir = self.data_dir / "thumbs"
+        if self.tmp_dir is None:
+            self.tmp_dir = self.data_dir / "tmp"
+        if self.sfx_dir is None:
+            self.sfx_dir = self.data_dir / "sfx"
+        if self.music_dir is None:
+            self.music_dir = self.data_dir / "music"
+        if self.twitterapi_io_key is not None and not self.twitterapi_io_key.strip():
+            self.twitterapi_io_key = None
+        if self.ytdlp_cookies_from_browser is not None and (
+            not self.ytdlp_cookies_from_browser.strip()
+        ):
+            self.ytdlp_cookies_from_browser = None
+        if self.ytdlp_js_runtime is not None and not self.ytdlp_js_runtime.strip():
+            self.ytdlp_js_runtime = None
+        if (
+            self.ytdlp_cookies_file is not None
+            and self.ytdlp_cookies_from_browser is not None
+        ):
+            raise ValueError(
+                "ytdlp_cookies_file e ytdlp_cookies_from_browser são "
+                "mutuamente exclusivos; configure apenas um deles"
+            )
+        if self.tweet_provider == "twitterapi_io" and not self.twitterapi_io_key:
+            raise ValueError(
+                "twitterapi_io_key é obrigatório quando "
+                "tweet_provider='twitterapi_io'"
+            )
+        return self
+
+    def parsed_cors_origins(self) -> list[str]:
+        """Origens CORS limpas (sem vazios) a partir de ``cors_origins``."""
+        origins: list[str] = []
+        for part in str(self.cors_origins).split(","):
+            cleaned = part.strip().strip('"').strip("'").strip()
+            if cleaned:
+                origins.append(cleaned)
+        return origins
+
+    def ensure_dirs(self) -> None:
+        """Cria os diretórios de dados (idempotente)."""
+        for path in self.all_dirs():
+            path.mkdir(parents=True, exist_ok=True)
+        if self.db_path is not None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def all_dirs(self) -> list[Path]:
+        dirs = [self.data_dir]
+        for derived in (
+            self.media_dir,
+            self.thumb_dir,
+            self.tmp_dir,
+            self.sfx_dir,
+            self.music_dir,
+        ):
+            if derived is not None:
+                dirs.append(derived)
+        return dirs
+</file>
+
 <file path="src/broll_factory/mcp_server.py">
 """Servidor MCP (stdio) do broll-factory para editores semi-automáticos."""
 
@@ -11032,104 +12640,155 @@ __all__ = [
 <body>
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">broll-factory <span>v0.6</span></div>
+    <div class="brand">broll-factory <span>v0.7</span></div>
+    <div class="status-line">
+      <span id="api-status-dot" data-tooltip="Saúde da conexão com a API local (atualizado pela UI)"></span>
+      <span>Jobs ativos:</span><span class="badge-count" id="badge-jobs-count">0</span>
+    </div>
     <nav id="tabs">
-      <button type="button" class="tab-btn active" data-tab="inbox">Inbox</button>
-      <button type="button" class="tab-btn" data-tab="gallery">Acervo</button>
-      <button type="button" class="tab-btn" data-tab="ingest">Ingestão &amp; Criação</button>
-      <button type="button" class="tab-btn" data-tab="entities">Entidades &amp; YouTube</button>
-      <button type="button" class="tab-btn" data-tab="script">Roteiro &amp; FCPXML</button>
-      <button type="button" class="tab-btn" data-tab="system">Diagnóstico &amp; Sistema</button>
+      <button type="button" class="tab-btn active" data-tab="inbox" data-tooltip="Fila de curadoria: aprove, rejeite e edite tags dos itens recém-ingresados">Inbox <span class="badge-count" id="badge-inbox-count">0</span></button>
+      <button type="button" class="tab-btn" data-tab="gallery" data-tooltip="Acervo completo: busque, filtre e edite metadados de qualquer asset">Acervo</button>
+      <button type="button" class="tab-btn" data-tab="ingest" data-tooltip="Ingerir URLs em lote, enviar arquivos locais ou criar cards manuais">Ingestão &amp; Criação</button>
+      <button type="button" class="tab-btn" data-tab="entities" data-tooltip="Descobrir vídeos no YouTube e fatiar uma entidade em B-rolls">Entidades &amp; YouTube</button>
+      <button type="button" class="tab-btn" data-tab="script" data-tooltip="Planejar B-rolls a partir de um roteiro SRT e exportar FCPXML">Roteiro &amp; FCPXML</button>
+      <button type="button" class="tab-btn" data-tab="system" data-tooltip="Diagnóstico, manutenção do banco, MCP e segurança LAN/Docker">Diagnóstico &amp; Sistema</button>
     </nav>
     <div class="hint">
       <kbd>A</kbd> Aprovar<br>
       <kbd>D</kbd> Rejeitar<br>
       <kbd>Shift+D</kbd> Rejeitar e apagar<br>
+      <kbd>J</kbd>/<kbd>K</kbd> Próximo/anterior<br>
       <kbd>T</kbd> Editar tags<br>
-      <kbd>Space</kbd> Tocar/pausar áudio<br>
+      <kbd>Space</kbd> Tocar/pausar<br>
       <kbd>?</kbd> Ajuda
     </div>
   </aside>
 
   <main>
     <section id="tab-inbox" class="tab-panel active">
-      <h2>Inbox (Curadoria)</h2>
-      <div class="row">
-        <button type="button" class="mode-btn" data-media-type="video">Vídeos</button>
-        <button type="button" class="mode-btn secondary" data-media-type="sfx">Efeitos Sonoros (SFX)</button>
-        <button type="button" class="mode-btn secondary" data-media-type="music">Músicas (BGM)</button>
+      <div class="page-header">
+        <h2>Inbox (Curadoria)</h2>
+        <p>Revise o que acabou de entrar: aprove ou rejeite com <kbd>A</kbd>/<kbd>D</kbd>, navegue com <kbd>J</kbd>/<kbd>K</kbd> e ajuste as tags no inspetor ao lado.</p>
       </div>
-      <div class="row" data-endpoint="/api/assets/batch-status">
-        <label class="check"><input type="checkbox" id="select-all-assets" class="batch-select-all"> Selecionar todos</label>
-        <button type="button" id="batch-approve-btn" data-endpoint="/api/assets/batch-status">Aprovar Selecionados</button>
-        <button type="button" id="batch-reject-btn" class="danger" data-endpoint="/api/assets/batch-status">Rejeitar Selecionados</button>
+      <div class="inbox-split">
+        <div class="inbox-main">
+          <div class="row" role="group" aria-label="Tipo de mídia do inbox">
+            <button type="button" class="mode-btn" data-media-type="video" data-tooltip="Fila de vídeos recém-ingresados">Vídeos</button>
+            <button type="button" class="mode-btn secondary" data-media-type="sfx" data-tooltip="Efeitos sonoros curtos (one-shots) no inbox">Efeitos Sonoros (SFX)</button>
+            <button type="button" class="mode-btn secondary" data-media-type="music" data-tooltip="Músicas de fundo (BGM) no inbox">Músicas (BGM)</button>
+          </div>
+          <div class="row" data-endpoint="/api/assets/batch-status">
+            <label class="check"><input type="checkbox" id="select-all-assets" class="batch-select-all"> Selecionar todos</label>
+            <span id="inbox-selected-count" class="muted">0 selecionado(s)</span>
+            <button type="button" id="batch-approve-btn" data-endpoint="/api/assets/batch-status" data-tooltip="Aprova em lote todos os itens marcados">Aprovar Selecionados</button>
+            <button type="button" id="batch-reject-btn" class="danger" data-endpoint="/api/assets/batch-status" data-tooltip="Rejeita em lote os itens marcados (sem apagar os arquivos)">Rejeitar Selecionados</button>
+            <button type="button" id="batch-delete-btn" class="danger secondary" data-tooltip="Rejeita e apaga mídia e thumbnail dos itens marcados (pede confirmação)">Rejeitar e Apagar Selecionados</button>
+          </div>
+          <div id="queue-label" class="muted">Fila do inbox</div>
+          <div class="spacer"></div>
+          <div id="queue"></div>
+        </div>
+        <aside class="inbox-inspector" aria-label="Inspetor do item ativo">
+          <h3>Item ativo</h3>
+          <p id="inspector-title">Nenhum item selecionado</p>
+          <div id="inspector-meta" class="muted">Passe o mouse ou use J/K para trocar de item.</div>
+          <div id="inspector-chips" class="chips"></div>
+          <h3>Editar tags do item ativo</h3>
+          <div class="prefixes">
+            <span class="prefix-group-label">Entidade</span>
+            <button type="button" class="secondary prefix-btn" data-prefix="ent:" data-tooltip="Quem aparece: ent:nome-da-pessoa (ex.: ent:sam-altman)">ent:</button>
+            <span class="prefix-group-label">Tipo</span>
+            <button type="button" class="secondary prefix-btn" data-prefix="tipo:" data-tooltip="Formato do asset: tipo:footage, tipo:tweet, tipo:sfx...">tipo:</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="tema:" data-tooltip="Tema/assunto do clipe: tema:tech, tema:esporte...">tema:</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="uso:" data-tooltip="Como o clipe é usado na edição: uso:fullscreen, uso:bgm...">uso:</button>
+            <span class="prefix-group-label">SFX</span>
+            <button type="button" class="secondary prefix-btn" data-prefix="sfx:" data-tooltip="Categoria do efeito sonoro">sfx:</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="sfx:whoosh">sfx:whoosh</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="sfx:pop">sfx:pop</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="sfx:click">sfx:click</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="sfx:impact">sfx:impact</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="sfx:riser">sfx:riser</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="sfx:glitch">sfx:glitch</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="sfx:typing">sfx:typing</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="sfx:notification">sfx:notification</button>
+            <span class="prefix-group-label">Música/Mood</span>
+            <button type="button" class="secondary prefix-btn" data-prefix="music:" data-tooltip="Gênero/estilo da trilha: music:tech, music:lo-fi...">music:</button>
+            <button type="button" class="secondary prefix-btn" data-prefix="mood:" data-tooltip="Clima da trilha: mood:calm, mood:tense, mood:epic...">mood:</button>
+          </div>
+          <label class="field-label" for="tags-input">Tags (formato prefixo:slug, separadas por vírgula)
+            <input type="text" id="tags-input" placeholder="ent:exemplo, tipo:footage" data-tooltip="Taxonomia obrigatória: ent:, tipo:, tema:, uso:, sfx:, music: ou mood: seguidos de slug">
+          </label>
+          <div id="tags-error" class="field-error" role="alert"></div>
+          <button type="button" id="tags-save" data-tooltip="Salva as tags do item ativo no banco">Salvar tags</button>
+          <h3>Preview de áudio selecionado</h3>
+          <audio id="sfx-preview-audio" controls preload="metadata"></audio>
+        </aside>
       </div>
-      <div id="queue-label" class="muted">Fila do inbox</div>
-      <div class="spacer"></div>
-      <div id="queue"></div>
-      <h3>Preview de áudio selecionado</h3>
-      <audio id="sfx-preview-audio" controls preload="metadata"></audio>
-      <h3>Editar tags do item ativo</h3>
-      <div class="prefixes">
-        <button type="button" class="secondary prefix-btn" data-prefix="ent:">ent:</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="tipo:">tipo:</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="tema:">tema:</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="uso:">uso:</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="sfx:">sfx:</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="sfx:whoosh">sfx:whoosh</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="sfx:pop">sfx:pop</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="sfx:click">sfx:click</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="sfx:impact">sfx:impact</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="sfx:riser">sfx:riser</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="sfx:glitch">sfx:glitch</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="sfx:typing">sfx:typing</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="sfx:notification">sfx:notification</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="music:">music:</button>
-        <button type="button" class="secondary prefix-btn" data-prefix="mood:">mood:</button>
-      </div>
-      <input type="text" id="tags-input" placeholder="ent:exemplo, tipo:footage">
-      <div class="spacer"></div>
-      <button type="button" id="tags-save">Salvar tags</button>
     </section>
 
     <section id="tab-gallery" class="tab-panel">
-      <h2>Acervo (Galeria)</h2>
-      <div class="row">
-        <select id="gallery-media-type">
-          <option value="">Todos os tipos</option>
-          <option value="video">Vídeos</option>
-          <option value="sfx">SFX</option>
-          <option value="music">Músicas (BGM)</option>
-        </select>
-        <select id="gallery-status">
-          <option value="">Todos os status</option>
-          <option value="approved">approved</option>
-          <option value="inbox">inbox</option>
-          <option value="rejected">rejected</option>
-        </select>
-        <select id="gallery-orientation">
-          <option value="any">orientation: any</option>
-          <option value="landscape">landscape</option>
-          <option value="portrait">portrait</option>
-        </select>
-        <input type="text" id="gallery-tag" placeholder="tag (ex.: ent:sam-altman)">
-        <input type="text" id="gallery-q" placeholder="busca textual">
-        <select id="gallery-sort">
-          <option value="newest">newest</option>
-          <option value="oldest">oldest</option>
-          <option value="least_used">least_used</option>
-          <option value="most_used">most_used</option>
-          <option value="duration_desc">duration_desc</option>
-          <option value="duration_asc">duration_asc</option>
-          <option value="bpm_asc">bpm_asc</option>
-          <option value="bpm_desc">bpm_desc</option>
-        </select>
+      <div class="page-header">
+        <h2>Acervo (Galeria)</h2>
+        <p>Busque em toda a biblioteca, selecione em lote e abra <strong>Detalhes / Editar</strong> para corrigir metadados sem sair da tela.</p>
       </div>
-      <div class="row">
-        <button type="button" id="gallery-filter-btn">Buscar textual</button>
-        <button type="button" id="gallery-semantic-btn" class="secondary">Buscar semântica</button>
-        <input type="text" id="gallery-batch-tags" placeholder="tags em lote (separadas por vírgula)">
-        <button type="button" id="gallery-apply-tags-btn" class="secondary">Aplicar tags aos selecionados</button>
+      <div class="surface">
+        <div class="row">
+          <label class="field-label" for="gallery-media-type">Tipo
+            <select id="gallery-media-type" data-tooltip="Filtra por tipo de mídia (vídeo, SFX ou música)">
+              <option value="">Todos os tipos</option>
+              <option value="video">Vídeos</option>
+              <option value="sfx">SFX</option>
+              <option value="music">Músicas (BGM)</option>
+            </select>
+          </label>
+          <label class="field-label" for="gallery-status">Status
+            <select id="gallery-status" data-tooltip="Filtra por estágio de curadoria">
+              <option value="">Todos os status</option>
+              <option value="approved">approved</option>
+              <option value="inbox">inbox</option>
+              <option value="rejected">rejected</option>
+            </select>
+          </label>
+          <label class="field-label" for="gallery-orientation">Orientação
+            <select id="gallery-orientation" data-tooltip="Paisagem (width ≥ height) ou retrato (height > width)">
+              <option value="any">orientation: any</option>
+              <option value="landscape">landscape</option>
+              <option value="portrait">portrait</option>
+            </select>
+          </label>
+          <label class="field-label" for="gallery-tag">Tag(s)
+            <input type="text" id="gallery-tag" placeholder="tag (ex.: ent:sam-altman)" data-tooltip="Uma ou várias tags separadas por vírgula; o resultado exige todas">
+          </label>
+          <label class="field-label" for="gallery-q">Busca
+            <input type="text" id="gallery-q" placeholder="busca textual" data-tooltip="Texto livre usado na busca textual e na busca semântica">
+          </label>
+          <label class="field-label" for="gallery-sort">Ordenação
+            <select id="gallery-sort" data-tooltip="Ordem dos resultados da galeria">
+              <option value="newest">newest</option>
+              <option value="oldest">oldest</option>
+              <option value="least_used">least_used</option>
+              <option value="most_used">most_used</option>
+              <option value="duration_desc">duration_desc</option>
+              <option value="duration_asc">duration_asc</option>
+              <option value="bpm_asc">bpm_asc</option>
+              <option value="bpm_desc">bpm_desc</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <button type="button" id="gallery-filter-btn" data-tooltip="Busca textual nos campos título, descrição e tags">Buscar textual</button>
+          <button type="button" id="gallery-semantic-btn" class="secondary" data-tooltip="Busca semântica (SigLIP) pela query ao lado">Buscar semântica</button>
+          <button type="button" id="gallery-clear-btn" class="secondary" data-tooltip="Limpa todos os filtros e recarrega o acervo">Limpar filtros</button>
+        </div>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="gallery-select-page"> Selecionar página</label>
+          <span id="gallery-selected-count" class="muted">0 selecionado(s)</span>
+          <input type="text" id="gallery-batch-tags" placeholder="tags em lote (separadas por vírgula)" data-tooltip="Tags aplicadas/removidas em lote nos itens selecionados">
+          <button type="button" id="gallery-batch-approve-btn" data-tooltip="Aprova os itens selecionados da galeria">Aprovar</button>
+          <button type="button" id="gallery-batch-reject-btn" class="danger secondary" data-tooltip="Rejeita os itens selecionados da galeria">Rejeitar</button>
+          <button type="button" id="gallery-apply-tags-btn" class="secondary" data-tooltip="Adiciona as tags do campo aos itens selecionados">Adicionar tags</button>
+          <button type="button" id="gallery-remove-tags-btn" class="secondary" data-tooltip="Remove as tags do campo dos itens selecionados">Remover tags</button>
+        </div>
       </div>
       <div id="gallery-results"></div>
       <div id="gallery-grid"></div>
@@ -11142,150 +12801,445 @@ __all__ = [
     </section>
 
     <section id="tab-ingest" class="tab-panel">
-      <h2>Ingestão &amp; Criação</h2>
-      <h3>Ingestão em lote (jobs)</h3>
-      <textarea id="ingest-urls" placeholder="Cole URLs (uma por linha): x.com/..., youtube.com/..., sites"></textarea>
-      <div class="spacer"></div>
-      <input type="text" id="ingest-tags" placeholder="tags extras: ent:exemplo, tema:tech">
-      <label class="check"><input type="checkbox" id="ingest-alpha"> Fundo transparente (alpha)</label>
-      <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest">Ingerir em lote</button>
-      <div id="job-progress-wrap" style="display:none">
-        <div id="job-progress-bar"></div>
+      <div class="page-header">
+        <h2>Ingestão &amp; Criação</h2>
+        <p>Três caminhos para alimentar a biblioteca: URLs em lote, arquivos locais (arraste e solte) ou cards criados no Estúdio.</p>
       </div>
-      <div id="job-progress-label"></div>
-      <div id="ingest-report" class="muted"></div>
+      <nav class="subtabs" aria-label="Sub-abas de ingestão">
+        <button type="button" class="subtab-btn active" data-subtab="urls" data-tooltip="Ingere várias URLs em uma fila com progresso">URLs em Lote</button>
+        <button type="button" class="subtab-btn" data-subtab="upload" data-tooltip="Envia arquivos locais por upload ou arraste e solte">Upload Local</button>
+        <button type="button" class="subtab-btn" data-subtab="studio" data-tooltip="Cria cards de Tweet, Manchete ou Citação com preview">Estúdio de Cards</button>
+      </nav>
 
-      <h3>Upload Local</h3>
-      <input type="file" id="upload-file">
-      <div class="spacer"></div>
-      <div class="row">
-        <input type="text" id="upload-tags" placeholder="tags do upload (vírgula)">
-        <input type="number" id="upload-music-bpm" placeholder="BPM (música, opcional)" step="0.1">
+      <div id="subtab-urls" class="subtab-panel active">
+        <div class="surface">
+          <h3>Ingestão em lote (jobs)</h3>
+          <p class="muted">Uma URL por linha. Tweets viram cards (ou baixam o vídeo nativo), YouTube/Facebook são baixados e fatiados, sites viram captura 3D.</p>
+          <label class="field-label" for="ingest-urls">URLs (uma por linha)
+            <textarea id="ingest-urls" placeholder="Cole URLs (uma por linha): x.com/..., youtube.com/..., sites"></textarea>
+          </label>
+          <div class="spacer"></div>
+          <div class="row">
+            <input type="text" id="ingest-tags" placeholder="tags extras: ent:exemplo, tema:tech" data-tooltip="Tags aplicadas a tudo que for ingerido neste lote">
+            <label class="field-label" for="ingest-fit-mode">Ajuste de vídeo
+              <select id="ingest-fit-mode" data-tooltip="blur_bg preenche as laterais com fundo desfocado (sem barras pretas); cover corta; pad mantém barras pretas">
+                <option value="auto">fit_mode: auto</option>
+                <option value="cover">cover</option>
+                <option value="blur_bg">blur_bg</option>
+                <option value="pad">pad</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="ingest-alpha"> Fundo transparente (alpha)</label>
+            <label class="check"><input type="checkbox" id="ingest-ken-burns" data-tooltip="Converte imagens de sites em clipes com movimento de câmera"> Ken Burns em imagens</label>
+          </div>
+          <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest" data-tooltip="Enfileira a ingestão em segundo plano e mostra o progresso">Ingerir em lote</button>
+          <div id="job-progress-wrap" style="display:none">
+            <div id="job-progress-bar"></div>
+          </div>
+          <div id="job-progress-label"></div>
+          <div id="ingest-report" class="muted"></div>
+        </div>
       </div>
-      <div class="row">
-        <select id="upload-fit-mode">
-          <option value="auto">fit_mode: auto</option>
-          <option value="cover">cover</option>
-          <option value="blur_bg">blur_bg</option>
-          <option value="pad">pad</option>
-        </select>
-        <select id="upload-motion">
-          <option value="zoom_in">motion: zoom_in</option>
-          <option value="zoom_out">zoom_out</option>
-          <option value="pan_left">pan_left</option>
-          <option value="pan_right">pan_right</option>
-          <option value="diagonal_kb">diagonal_kb</option>
-        </select>
-      </div>
-      <div class="row">
-        <button type="button" id="upload-media-btn" data-endpoint="/api/upload/media">Enviar vídeo/imagem</button>
-        <button type="button" id="upload-sfx-btn" class="secondary" data-endpoint="/api/upload/sfx">Enviar SFX</button>
-        <button type="button" id="upload-music-btn" class="secondary" data-endpoint="/api/upload/music">Enviar música</button>
-      </div>
-      <div class="row">
-        <button type="button" id="seed-sfx-btn" class="secondary">Gerar Pack SFX Inicial (8 efeitos)</button>
-        <button type="button" id="seed-music-btn" class="secondary">Gerar Pack Músicas Inicial (4 beds)</button>
-      </div>
-      <div id="upload-report" class="muted"></div>
 
-      <h3>Criar Manual (Tweet / Headline)</h3>
-      <input type="text" id="manual-author" placeholder="Autor do tweet">
-      <div class="spacer"></div>
-      <input type="text" id="manual-handle" placeholder="@handle">
-      <div class="spacer"></div>
-      <textarea id="manual-text" placeholder="Texto do tweet"></textarea>
-      <div class="spacer"></div>
-      <input type="text" id="manual-highlight" placeholder="Trecho em destaque (highlight)">
-      <div class="spacer"></div>
-      <input type="text" id="manual-tags" placeholder="tags: ent:exemplo, tema:tech">
-      <label class="check"><input type="checkbox" id="manual-verified" checked> Verificado</label>
-      <label class="check"><input type="checkbox" id="manual-alpha"> Alpha (fundo transparente)</label>
-      <div class="row">
-        <button type="button" id="manual-preview-btn" data-endpoint="/api/preview/tweet">Preview PNG</button>
-        <button type="button" id="manual-generate-btn" data-endpoint="/api/ingest/manual-tweet">Gerar B-roll (tweet)</button>
+      <div id="subtab-upload" class="subtab-panel">
+        <div class="surface">
+          <h3>Upload Local</h3>
+          <div id="upload-dropzone" class="dropzone" data-tooltip="Arraste arquivos para cá ou clique para escolher">
+            Arraste arquivos aqui ou clique para selecionar
+          </div>
+          <input type="file" id="upload-file" multiple>
+          <div id="upload-file-info" class="muted"></div>
+          <div class="spacer"></div>
+          <div class="row">
+            <input type="text" id="upload-tags" placeholder="tags do upload (vírgula)" data-tooltip="Tags aplicadas ao arquivo enviado">
+            <input type="number" id="upload-music-bpm" placeholder="BPM (música, opcional)" step="0.1" data-tooltip="Deixe vazio para estimar o BPM automaticamente">
+            <label class="check"><input type="checkbox" id="upload-auto-approve" data-tooltip="Envia o asset já aprovado (pula o inbox)"> Aprovar automaticamente</label>
+          </div>
+          <div class="row">
+            <label class="field-label" for="upload-fit-mode">Ajuste do vídeo/imagem
+              <select id="upload-fit-mode" data-tooltip="blur_bg: laterais com fundo desfocado; cover: corta; pad: barras pretas">
+                <option value="auto">fit_mode: auto</option>
+                <option value="cover">cover</option>
+                <option value="blur_bg">blur_bg</option>
+                <option value="pad">pad</option>
+              </select>
+            </label>
+            <label class="field-label" for="upload-motion">Movimento (imagem)
+              <select id="upload-motion" data-tooltip="Movimento de câmera aplicado quando a imagem vira vídeo">
+                <option value="zoom_in">motion: zoom_in</option>
+                <option value="zoom_out">zoom_out</option>
+                <option value="pan_left">pan_left</option>
+                <option value="pan_right">pan_right</option>
+                <option value="diagonal_kb">diagonal_kb</option>
+              </select>
+            </label>
+          </div>
+          <div class="row">
+            <button type="button" id="upload-media-btn" data-endpoint="/api/upload/media" data-tooltip="Envia vídeo ou imagem (imagem vira clipe com movimento)">Enviar vídeo/imagem</button>
+            <button type="button" id="upload-sfx-btn" class="secondary" data-endpoint="/api/upload/sfx">Enviar SFX</button>
+            <button type="button" id="upload-music-btn" class="secondary" data-endpoint="/api/upload/music">Enviar música</button>
+          </div>
+          <div id="upload-report" class="muted"></div>
+        </div>
+        <div class="surface">
+          <h3>Importar Pasta Local ou URL de Áudio</h3>
+          <div class="row">
+            <label class="field-label" for="audio-import-kind">Tipo de áudio
+              <select id="audio-import-kind" data-tooltip="Destino dos arquivos: SFX (efeitos curtos) ou Música (BGM)">
+                <option value="sfx">SFX</option>
+                <option value="music">Música</option>
+              </select>
+            </label>
+            <input type="text" id="audio-folder-path" placeholder="pasta local (ex.: C:\audios)" data-tooltip="Pasta no computador onde esta UI está rodando">
+            <button type="button" id="audio-folder-btn" class="secondary">Importar pasta</button>
+          </div>
+          <div class="row">
+            <input type="text" id="audio-url-input" placeholder="URL de áudio (http/https)" data-tooltip="Baixa o áudio desta URL com yt-dlp">
+            <button type="button" id="audio-url-btn" class="secondary">Importar URL de áudio</button>
+          </div>
+          <div id="audio-import-report" class="muted"></div>
+        </div>
+        <div class="surface">
+          <h3>Starter Packs</h3>
+          <p class="muted">Efeitos e músicas sintetizados localmente, sem download — ótimos para testar a biblioteca.</p>
+          <div class="row">
+            <button type="button" id="seed-sfx-btn" class="secondary" data-tooltip="Gera 8 efeitos sonoros procedurais e os marca como aprovados">Gerar Pack SFX Inicial (8 efeitos)</button>
+            <button type="button" id="seed-music-btn" class="secondary" data-tooltip="Gera 4 trilhas de fundo procedurais loops e aprovadas">Gerar Pack Músicas Inicial (4 beds)</button>
+          </div>
+        </div>
       </div>
-      <img id="manual-preview-img" alt="Preview do tweet" style="display:none;width:100%;border-radius:12px">
-      <div class="spacer"></div>
-      <input type="text" id="headline-source" placeholder="Fonte da manchete">
-      <div class="spacer"></div>
-      <input type="text" id="headline-title" placeholder="Manchete">
-      <div class="spacer"></div>
-      <input type="text" id="headline-subtitle" placeholder="Subtítulo">
-      <div class="spacer"></div>
-      <button type="button" id="headline-generate-btn" data-endpoint="/api/ingest/headline">Gerar B-roll (headline)</button>
-      <div id="manual-report" class="muted"></div>
+
+      <div id="subtab-studio" class="subtab-panel">
+        <div class="two-col">
+          <div class="surface">
+            <h3>Criar Manual (Tweet / Headline)</h3>
+            <label class="field-label" for="studio-mode">Tipo de card
+              <select id="studio-mode" data-tooltip="Escolha o template: Tweet, Manchete (Headline) ou Citação (Quote)">
+                <option value="tweet">Tweet</option>
+                <option value="headline">Manchete (Headline)</option>
+                <option value="quote">Citação (Quote)</option>
+              </select>
+            </label>
+            <div class="row">
+              <label class="field-label" for="studio-theme">Tema
+                <select id="studio-theme" data-tooltip="Aparência do card: escuro ou claro">
+                  <option value="dark">dark</option>
+                  <option value="light">light</option>
+                </select>
+              </label>
+              <label class="field-label" for="studio-camera">Câmera
+                <select id="studio-camera" data-tooltip="Preset de movimento de câmera do clipe gerado">
+                  <option value="zoom_in">zoom_in</option>
+                  <option value="zoom_out">zoom_out</option>
+                  <option value="pan_left">pan_left</option>
+                  <option value="pan_right">pan_right</option>
+                  <option value="center">center</option>
+                </select>
+              </label>
+              <label class="field-label" for="studio-duration">Duração (s)
+                <input type="number" id="studio-duration" value="5" step="0.5" min="0.5" data-tooltip="Duração do clipe gerado em segundos">
+              </label>
+            </div>
+            <div id="studio-fields-tweet">
+              <label class="field-label" for="manual-author">Autor do tweet
+                <input type="text" id="manual-author" placeholder="Autor do tweet">
+              </label>
+              <label class="field-label" for="manual-handle">Handle
+                <input type="text" id="manual-handle" placeholder="@handle">
+              </label>
+              <label class="field-label" for="manual-text">Texto do tweet
+                <textarea id="manual-text" placeholder="Texto do tweet"></textarea>
+              </label>
+              <label class="check"><input type="checkbox" id="manual-verified" checked> Verificado</label>
+            </div>
+            <div id="studio-fields-headline">
+              <label class="field-label" for="headline-source">Fonte da manchete
+                <input type="text" id="headline-source" placeholder="Fonte da manchete">
+              </label>
+              <label class="field-label" for="headline-title">Manchete
+                <input type="text" id="headline-title" placeholder="Manchete">
+              </label>
+              <label class="field-label" for="headline-subtitle">Subtítulo
+                <input type="text" id="headline-subtitle" placeholder="Subtítulo">
+              </label>
+            </div>
+            <div id="studio-fields-quote">
+              <label class="field-label" for="quote-text">Citação
+                <textarea id="quote-text" placeholder="Texto da citação"></textarea>
+              </label>
+              <label class="field-label" for="quote-author">Autor da citação
+                <input type="text" id="quote-author" placeholder="Autor">
+              </label>
+              <label class="field-label" for="quote-context">Contexto
+                <input type="text" id="quote-context" placeholder="Contexto (opcional)">
+              </label>
+              <label class="field-label" for="quote-source">Fonte
+                <input type="text" id="quote-source" placeholder="Fonte (opcional)">
+              </label>
+            </div>
+            <div class="spacer"></div>
+            <label class="field-label" for="manual-highlight">Trecho em destaque
+              <input type="text" id="manual-highlight" placeholder="Trecho em destaque (highlight)">
+            </label>
+            <label class="field-label" for="manual-tags">Tags
+              <input type="text" id="manual-tags" placeholder="tags: ent:exemplo, tema:tech">
+            </label>
+            <label class="check"><input type="checkbox" id="manual-alpha"> Alpha (fundo transparente)</label>
+            <div class="row">
+              <button type="button" id="manual-preview-btn" data-endpoint="/api/preview/tweet" data-tooltip="Gera um PNG rápido do card atual, sem renderizar o vídeo">Preview PNG</button>
+              <button type="button" id="manual-generate-btn" data-endpoint="/api/ingest/manual-tweet">Gerar B-roll (tweet)</button>
+              <button type="button" id="headline-generate-btn" class="secondary" data-endpoint="/api/ingest/headline">Gerar B-roll (headline)</button>
+              <button type="button" id="quote-generate-btn" class="secondary" data-endpoint="/api/ingest/quote">Gerar B-roll (citação)</button>
+            </div>
+            <div id="manual-report" class="muted"></div>
+          </div>
+          <div class="surface studio-preview">
+            <h3>Preview</h3>
+            <p class="muted">O PNG aparece aqui antes de você gerar o vídeo.</p>
+            <img id="manual-preview-img" alt="Preview do tweet" style="display:none;width:100%;border-radius:12px">
+          </div>
+        </div>
+      </div>
     </section>
 
     <section id="tab-entities" class="tab-panel">
-      <h2>Entidades &amp; YouTube</h2>
-      <div class="row">
-        <input type="text" id="discover-query" placeholder="Buscar vídeos no YouTube">
-        <button type="button" id="discover-btn">Descobrir vídeos</button>
+      <div class="page-header">
+        <h2>Entidades &amp; YouTube</h2>
+        <p>Descubra entrevistas no YouTube e fatie os melhores trechos direto para a biblioteca da entidade.</p>
       </div>
-      <div id="discover-results"></div>
-      <h3>Fatiar para Entidade</h3>
-      <input type="text" id="slice-url" placeholder="url_or_path (URL ou caminho local)">
-      <div class="spacer"></div>
-      <div class="row">
-        <input type="text" id="slice-entity" placeholder="entity_slug">
-        <input type="number" id="slice-max-clips" value="30" min="1">
-        <label class="check"><input type="checkbox" id="slice-approve"> Aprovar clipes</label>
+      <div class="two-col">
+        <div class="surface">
+          <h3>1. Descobrir entrevistas no YouTube</h3>
+          <label class="field-label" for="discover-query">Busca no YouTube
+            <input type="text" id="discover-query" placeholder="Buscar vídeos no YouTube">
+          </label>
+          <div class="row">
+            <label class="field-label" for="discover-max-results">Resultados
+              <input type="number" id="discover-max-results" value="5" min="1" max="25">
+            </label>
+            <label class="field-label" for="discover-min-sec">Duração mín. (s)
+              <input type="number" id="discover-min-sec" value="120" min="0">
+            </label>
+            <label class="field-label" for="discover-max-sec">Duração máx. (s)
+              <input type="number" id="discover-max-sec" value="7200" min="0">
+            </label>
+          </div>
+          <button type="button" id="discover-btn" data-tooltip="Busca vídeos do YouTube sem baixar nada">Descobrir vídeos</button>
+          <div id="discover-results"></div>
+        </div>
+        <div class="surface">
+          <h3>2. Fatiar vídeo para biblioteca de entidade</h3>
+          <p class="muted">O vídeo é cortado em cenas limpas, normalizado e tagueado como <span id="slice-entity-preview">ent:…</span>.</p>
+          <label class="field-label" for="slice-url">URL ou caminho local
+            <input type="text" id="slice-url" placeholder="url_or_path (URL ou caminho local)">
+          </label>
+          <div class="row">
+            <label class="field-label" for="slice-entity">Entidade (slug)
+              <input type="text" id="slice-entity" placeholder="entity_slug" data-tooltip="Minúsculas, números e hífens (ex.: sam-altman)">
+            </label>
+            <label class="field-label" for="slice-max-clips">Máx. clipes
+              <input type="number" id="slice-max-clips" value="30" min="1">
+            </label>
+            <label class="field-label" for="slice-fit-mode">Ajuste
+              <select id="slice-fit-mode" data-tooltip="blur_bg evita barras pretas em vídeos verticais">
+                <option value="auto">fit_mode: auto</option>
+                <option value="cover">cover</option>
+                <option value="blur_bg">blur_bg</option>
+                <option value="pad">pad</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="slice-approve"> Aprovar clipes</label>
+          </div>
+          <button type="button" id="slice-submit-btn" data-endpoint="/api/jobs/slice-entity" data-tooltip="Fatia o vídeo em segundo plano e mostra o progresso">Fatiar Entidade</button>
+          <div id="slice-progress-wrap" class="progress-wrap" style="display:none">
+            <div id="slice-progress-bar" class="progress-bar"></div>
+          </div>
+          <div id="slice-progress-label"></div>
+        </div>
       </div>
-      <button type="button" id="slice-submit-btn" data-endpoint="/api/jobs/slice-entity">Fatiar Entidade</button>
-      <div id="slice-progress-wrap" class="progress-wrap" style="display:none">
-        <div id="slice-progress-bar" class="progress-bar"></div>
-      </div>
-      <div id="slice-progress-label"></div>
     </section>
 
     <section id="tab-script" class="tab-panel">
-      <h2>Roteiro &amp; FCPXML</h2>
-      <textarea id="script-srt" placeholder="Cole o roteiro .srt aqui"></textarea>
-      <div class="spacer"></div>
-      <input type="file" id="script-file" accept=".srt">
-      <div class="spacer"></div>
-      <div class="row">
-        <input type="number" id="script-min-score" value="0.22" step="0.01" placeholder="min_score">
-        <label class="check"><input type="checkbox" id="script-include-sfx" checked> Incluir SFX</label>
-        <label class="check"><input type="checkbox" id="script-include-music"> Incluir Música</label>
-        <input type="text" id="script-music-query" placeholder="music_query (ex.: tech)">
+      <div class="page-header">
+        <h2>Roteiro &amp; FCPXML</h2>
+        <p>Cole o roteiro SRT, planeje os B-rolls automaticamente e exporte a timeline para o seu editor.</p>
       </div>
-      <div class="row">
-        <button type="button" id="script-match-btn">Planejar B-rolls</button>
-        <button type="button" id="script-export-btn" class="secondary">Exportar FCPXML 1.9</button>
+      <div class="two-col">
+        <div class="surface">
+          <h3>Roteiro (.srt)</h3>
+          <label class="field-label" for="script-srt">Texto SRT
+            <textarea id="script-srt" placeholder="Cole o roteiro .srt aqui" style="min-height:180px"></textarea>
+          </label>
+          <div class="spacer"></div>
+          <input type="file" id="script-file" accept=".srt">
+          <div class="spacer"></div>
+          <div class="row">
+            <label class="field-label" for="script-min-score">Score mínimo
+              <input type="number" id="script-min-score" value="0.22" step="0.01" placeholder="min_score" data-tooltip="Limiar de similaridade (0 a 1); 0.22 é o padrão equilibrado — abaixo disso viram gaps">
+            </label>
+            <label class="field-label" for="script-min-window">Janela mín. (s)
+              <input type="number" id="script-min-window" value="2" step="0.5" min="0.5">
+            </label>
+            <label class="field-label" for="script-max-window">Janela máx. (s)
+              <input type="number" id="script-max-window" value="8" step="0.5" min="1">
+            </label>
+            <label class="check"><input type="checkbox" id="script-include-sfx" checked> Incluir SFX</label>
+            <label class="check"><input type="checkbox" id="script-include-music"> Incluir Música</label>
+            <input type="text" id="script-music-query" placeholder="music_query (ex.: tech)" data-tooltip="Busca a trilha de fundo por esse termo">
+          </div>
+          <div class="row">
+            <label class="field-label" for="script-project-name">Projeto
+              <input type="text" id="script-project-name" placeholder="nome do projeto FCPXML">
+            </label>
+            <label class="field-label" for="script-fps">FPS
+              <input type="number" id="script-fps" value="30" min="1">
+            </label>
+          </div>
+          <div class="row">
+            <button type="button" id="script-match-btn" data-tooltip="Casa cada janela do roteiro com o melhor B-roll (e sugere SFX/Música)">Planejar B-rolls</button>
+            <button type="button" id="script-export-btn" class="secondary" data-tooltip="Exporta o plano atual como FCPXML 1.9 para DaVinci/Premiere/Kdenlive">Exportar FCPXML 1.9</button>
+          </div>
+        </div>
+        <div class="surface">
+          <h3>Plano</h3>
+          <div id="script-summary" class="muted"></div>
+          <label class="field-label" for="script-coverage-bar">Cobertura de B-roll</label>
+          <div id="script-coverage-bar" class="coverage-bar"><div id="script-coverage-fill"></div></div>
+          <div id="script-coverage-label" class="muted">Nenhum plano ainda.</div>
+          <nav class="subtabs" aria-label="Resultados do plano">
+            <button type="button" class="subtab-btn script-subtab-btn active" data-script-tab="matched">Matched</button>
+            <button type="button" class="subtab-btn script-subtab-btn" data-script-tab="gaps">Gaps</button>
+            <button type="button" class="subtab-btn script-subtab-btn" data-script-tab="sfx">SFX</button>
+            <button type="button" class="subtab-btn script-subtab-btn" data-script-tab="music">Música</button>
+          </nav>
+          <div id="script-panel-matched"><div id="script-matched-list"></div></div>
+          <div id="script-panel-gaps" class="subtab-panel"><div id="script-gaps-list"></div></div>
+          <div id="script-panel-sfx" class="subtab-panel"><div id="script-sfx-list"></div></div>
+          <div id="script-panel-music" class="subtab-panel"><div id="script-music-list"></div></div>
+        </div>
       </div>
-      <div id="script-summary" class="muted"></div>
-      <h3>Matched</h3>
-      <div id="script-matched-list"></div>
-      <h3>Gaps</h3>
-      <div id="script-gaps-list"></div>
-      <h3>SFX</h3>
-      <div id="script-sfx-list"></div>
-      <h3>Música</h3>
-      <div id="script-music-list"></div>
     </section>
 
     <section id="tab-system" class="tab-panel">
-      <h2>Diagnóstico &amp; Sistema</h2>
-      <div id="stats-cards" class="stat-grid"></div>
-      <h3>Doctor</h3>
-      <div id="doctor-list"></div>
-      <h3>API Token (LAN/Docker)</h3>
-      <div class="row">
-        <input type="text" id="api-token-input" placeholder="API_TOKEN (opcional)">
-        <button type="button" id="api-token-save">Salvar token</button>
-        <button type="button" id="system-refresh" class="secondary">Atualizar diagnóstico</button>
+      <div class="page-header">
+        <h2>Diagnóstico &amp; Sistema</h2>
+        <p>Saúde do ambiente, estatísticas da biblioteca, manutenção segura do banco e integração MCP.</p>
       </div>
-      <div class="muted">O token é salvo no navegador (localStorage) e enviado como X-API-Key nas chamadas e como ?token= nas URLs de mídia.</div>
+      <div id="stats-cards" class="stat-grid"></div>
+      <div class="surface">
+        <h3>Uso de disco</h3>
+        <div id="disk-usage"></div>
+      </div>
+      <div class="surface">
+        <h3>Manutenção do Banco</h3>
+        <p class="muted">Reindexar recalcula dHash/embeddings; GC audita órfãos (disco sem registro e registros sem arquivo); backup gera uma cópia consistente do SQLite.</p>
+        <div class="row">
+          <button type="button" id="maintenance-reindex-btn" data-tooltip="Preenche dHash faltantes e (re)indexa embeddings dos assets">Reindexar Embeddings &amp; dHash</button>
+          <button type="button" id="maintenance-gc-dry-btn" class="secondary" data-tooltip="Apenas lista órfãos, sem apagar nada">Auditar Órfãos (Dry-Run)</button>
+          <button type="button" id="maintenance-gc-apply-btn" class="danger secondary" data-tooltip="Apaga órfãos de disco/banco e resíduos temporários (pede confirmação)">Limpar Órfãos</button>
+          <button type="button" id="maintenance-backup-btn" class="secondary" data-tooltip="Cria uma cópia consistente do SQLite em backups/">Criar Backup SQLite</button>
+        </div>
+        <pre id="maintenance-output" class="code-box" aria-live="polite">Nenhuma manutenção executada ainda.</pre>
+      </div>
+      <div class="surface">
+        <h3>Doctor</h3>
+        <div id="doctor-list"></div>
+      </div>
+      <div class="surface">
+        <h3>Integração MCP &amp; Segurança LAN</h3>
+        <p class="muted">Cole no seu cliente MCP (Cursor, Claude, etc.). O token abaixo protege a API quando exposta na rede local/Docker.</p>
+        <pre id="mcp-config-code" class="code-box">Carregando configuração MCP…</pre>
+        <div class="row">
+          <button type="button" id="mcp-config-copy-btn" class="secondary" data-tooltip="Copia o JSON de configuração MCP para a área de transferência">Copiar JSON MCP</button>
+        </div>
+        <label class="field-label" for="api-token-input">API Token (LAN/Docker)
+          <input type="text" id="api-token-input" placeholder="API_TOKEN (opcional)" data-tooltip="Se definido no servidor, toda chamada precisa deste token (X-API-Key)">
+        </label>
+        <div class="row">
+          <button type="button" id="api-token-save">Salvar token</button>
+          <button type="button" id="system-refresh" class="secondary">Atualizar diagnóstico</button>
+        </div>
+        <div class="muted">O token é salvo no navegador (localStorage) e enviado como X-API-Key nas chamadas e como ?token= nas URLs de mídia.</div>
+      </div>
     </section>
   </main>
 </div>
 
+<aside id="asset-drawer" aria-label="Detalhes do asset">
+  <div class="row" style="justify-content:space-between">
+    <h3 style="margin:0">Detalhes / Edição</h3>
+    <button type="button" id="drawer-close-btn" class="secondary" data-tooltip="Fecha o painel (Esc também fecha)">×</button>
+  </div>
+  <div id="drawer-media"></div>
+  <div id="drawer-meta" class="muted"></div>
+  <label class="field-label" for="drawer-title">Título
+    <input type="text" id="drawer-title">
+  </label>
+  <label class="field-label" for="drawer-description">Descrição
+    <input type="text" id="drawer-description">
+  </label>
+  <label class="field-label" for="drawer-creator">Creator
+    <input type="text" id="drawer-creator" placeholder="@handle ou nome">
+  </label>
+  <label class="field-label" for="drawer-license">Licença
+    <input type="text" id="drawer-license" placeholder="local_curated, cc-by...">
+  </label>
+  <label class="field-label" for="drawer-license-version">Versão da licença
+    <input type="text" id="drawer-license-version">
+  </label>
+  <label class="check"><input type="checkbox" id="drawer-attribution"> Requer atribuição</label>
+  <div id="drawer-audio-fields">
+    <label class="field-label" for="drawer-bpm">BPM
+      <input type="number" id="drawer-bpm" step="0.1">
+    </label>
+    <label class="field-label" for="drawer-key">Tom musical
+      <input type="text" id="drawer-key" placeholder="ex.: Am">
+    </label>
+    <label class="field-label" for="drawer-peak">Peak offset (s)
+      <input type="number" id="drawer-peak" step="0.01" min="0">
+    </label>
+  </div>
+  <div id="drawer-tags-chips" class="chips"></div>
+  <div class="row">
+    <input type="text" id="drawer-tags-input" placeholder="nova tag (prefixo:slug)" data-tooltip="Formato prefixo:slug; Enter ou Adicionar salva na hora">
+    <button type="button" id="drawer-tags-add-btn" class="secondary">Adicionar tag</button>
+  </div>
+  <div id="drawer-tags-error" class="field-error" role="alert"></div>
+  <label class="field-label" for="drawer-status-select">Status
+    <select id="drawer-status-select">
+      <option value="inbox">inbox</option>
+      <option value="approved">approved</option>
+      <option value="rejected">rejected</option>
+    </select>
+  </label>
+  <div class="row">
+    <button type="button" id="drawer-save-btn" data-tooltip="Salva metadados e troca o status">Salvar alterações</button>
+    <button type="button" id="drawer-copy-btn" class="secondary">Copiar caminho</button>
+    <button type="button" id="drawer-download-btn" class="secondary">Baixar</button>
+    <button type="button" id="drawer-delete-btn" class="danger">Excluir permanentemente</button>
+  </div>
+</aside>
+
+<div id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+  <div class="modal-box">
+    <h3 id="confirm-title">Confirmar</h3>
+    <p id="confirm-message"></p>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" id="confirm-no-btn" class="secondary">Cancelar</button>
+      <button type="button" id="confirm-yes-btn" class="danger">Confirmar</button>
+    </div>
+  </div>
+</div>
+
+<div id="jobs-dock" aria-live="polite"></div>
+<div id="toast-stack"></div>
+
 <div id="help-box" hidden>
   <strong>Atalhos:</strong> <kbd>A</kbd> aprovar · <kbd>D</kbd> rejeitar · <kbd>Shift+D</kbd> rejeitar e apagar ·
-  <kbd>T</kbd> editar tags · <kbd>Space</kbd> tocar/pausar áudio · <kbd>?</kbd> ajuda
+  <kbd>J</kbd>/<kbd>K</kbd> próximo/anterior · <kbd>T</kbd> editar tags · <kbd>Space</kbd> tocar/pausar · <kbd>Esc</kbd> fechar painel · <kbd>?</kbd> ajuda
 </div>
 <div id="toast" role="status"></div>
+<script src="/static/ui_helpers.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>
@@ -13292,7 +15246,8 @@ import hmac
 import mimetypes
 import shutil
 import tempfile
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qs
@@ -13333,6 +15288,13 @@ from broll_factory.media.ffmpeg import (
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
 from broll_factory.pipeline.jobs import JobManager, JobRecord
+from broll_factory.pipeline.maintenance import (
+    GcReport,
+    backfill_dhashes,
+    backup_database,
+    garbage_collect,
+    reindex_embeddings,
+)
 from broll_factory.pipeline.matcher import (
     MatchPlan,
     ScriptCue,
@@ -13346,10 +15308,12 @@ from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.renderer import (
     HeadlineCardPayload,
+    QuoteCardPayload,
     RenderOptions,
     TweetCardPayload,
     render_headline_card,
     render_preview_png,
+    render_quote_card,
     render_tweet_card,
 )
 from broll_factory.search.embedder import (
@@ -13370,6 +15334,12 @@ _STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
 _STATIC_DIR = Path(__file__).parent / "static"
 _TWEET_TEMPLATE = (
     Path(__file__).resolve().parent.parent / "render" / "templates" / "tweet_card.html"
+)
+_HEADLINE_TEMPLATE = (
+    Path(__file__).resolve().parent.parent / "render" / "templates" / "headline_card.html"
+)
+_QUOTE_TEMPLATE = (
+    Path(__file__).resolve().parent.parent / "render" / "templates" / "quote_card.html"
 )
 
 
@@ -13541,6 +15511,24 @@ class ManualHeadlineRequest(BaseModel):
     payload: HeadlineCardPayload
     extra_tags: list[str] = Field(default_factory=list)
     duration_sec: float = 5.0
+
+
+class ManualQuoteRequest(BaseModel):
+    payload: QuoteCardPayload
+    extra_tags: list[str] = Field(default_factory=list)
+    duration_sec: float = 5.0
+
+
+class AssetStatusUpdate(BaseModel):
+    status: AssetStatus
+
+
+class MaintenanceReindexRequest(BaseModel):
+    force: bool = False
+
+
+class MaintenanceGcRequest(BaseModel):
+    dry_run: bool = True
 
 
 class IngestRequest(BaseModel):
@@ -13738,71 +15726,120 @@ def create_app(
             tags=list(tags),
         )
 
-    def _render_manual_tweet(
-        body: ManualTweetRequest, validated_tags: list[str]
+    def _render_preview_bytes(
+        template_path: Path,
+        payload_dict: dict[str, object],
+        alpha: bool,
+        tmp_dir: Path,
+    ) -> bytes:
+        """Renderiza preview PNG em temporário (limpo em ``finally``) e lê os bytes."""
+        with tempfile.NamedTemporaryFile(
+            prefix="preview-",
+            suffix=".png",
+            dir=str(tmp_dir),
+            delete=False,
+        ) as tmp_handle:
+            temp_path = Path(tmp_handle.name)
+        try:
+            render_preview_png(
+                template_path, payload_dict, temp_path, alpha=bool(alpha)
+            )
+            return temp_path.read_bytes()
+        finally:
+            with contextlib.suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+    def _register_rendered_card(
+        *,
+        render_fn: Callable[..., Any],
+        payload: Any,
+        duration_sec: float,
+        alpha: bool,
+        file_stem: str,
+        stem_hint: str,
+        source_type: str,
+        title: str,
+        tipo_tag: str,
+        validated_tags: list[str],
     ) -> AssetRecord:
-        work_dir = Path(tempfile.mkdtemp(prefix="manual-tweet-", dir=str(_tmp_dir())))
+        """Renderiza um card manual e o registra (thumbnail/dhash/embedding inclusos)."""
+        work_dir = Path(
+            tempfile.mkdtemp(prefix=f"{file_stem}-", dir=str(_tmp_dir()))
+        )
         try:
             suffix = (
-                f".{resolved_settings.default_alpha_format}"
-                if body.payload.alpha
-                else ".mp4"
+                f".{resolved_settings.default_alpha_format}" if alpha else ".mp4"
             )
-            temp_output = work_dir / f"manual-tweet{suffix}"
-            render_tweet_card(
-                body.payload,
+            temp_output = work_dir / f"{file_stem}{suffix}"
+            render_fn(
+                payload,
                 temp_output,
                 RenderOptions(
-                    duration_sec=float(body.duration_sec),
-                    alpha=bool(body.payload.alpha),
+                    duration_sec=float(duration_sec),
+                    alpha=bool(alpha),
                     alpha_format=resolved_settings.default_alpha_format,
                     encoder=resolved_settings.video_encoder,
                 ),
             )
-            uso_tag = "uso:alpha" if body.payload.alpha else "uso:fullscreen"
-            tags = list(dict.fromkeys(["tipo:tweet", uso_tag, *validated_tags]))
+            uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
+            tags = list(dict.fromkeys([tipo_tag, uso_tag, *validated_tags]))
             return _register_manual_file(
                 temp_output,
-                f"manual-tweet_{body.payload.author_handle}",
-                "tweet",
-                (body.payload.text or "")[:80],
+                stem_hint,
+                source_type,
+                title,
                 tags,
             )
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
+    def _render_manual_tweet(
+        body: ManualTweetRequest, validated_tags: list[str]
+    ) -> AssetRecord:
+        return _register_rendered_card(
+            render_fn=render_tweet_card,
+            payload=body.payload,
+            duration_sec=float(body.duration_sec),
+            alpha=bool(body.payload.alpha),
+            file_stem="manual-tweet",
+            stem_hint=f"manual-tweet_{body.payload.author_handle}",
+            source_type="tweet",
+            title=(body.payload.text or "")[:80],
+            tipo_tag="tipo:tweet",
+            validated_tags=validated_tags,
+        )
+
     def _render_manual_headline(
         body: ManualHeadlineRequest, validated_tags: list[str]
     ) -> AssetRecord:
-        work_dir = Path(tempfile.mkdtemp(prefix="manual-headline-", dir=str(_tmp_dir())))
-        try:
-            suffix = (
-                f".{resolved_settings.default_alpha_format}"
-                if body.payload.alpha
-                else ".mp4"
-            )
-            temp_output = work_dir / f"manual-headline{suffix}"
-            render_headline_card(
-                body.payload,
-                temp_output,
-                RenderOptions(
-                    duration_sec=float(body.duration_sec),
-                    alpha=bool(body.payload.alpha),
-                    alpha_format=resolved_settings.default_alpha_format,
-                    encoder=resolved_settings.video_encoder,
-                ),
-            )
-            uso_tag = "uso:alpha" if body.payload.alpha else "uso:fullscreen"
-            tags = list(dict.fromkeys(["tipo:headline", uso_tag, *validated_tags]))
-            return _register_manual_file(
-                temp_output,
-                f"manual-headline_{body.payload.source_name}",
-                "headline",
-                (body.payload.headline or "")[:80],
-                tags,
-            )
-        finally:
-            shutil.rmtree(work_dir, ignore_errors=True)
+        return _register_rendered_card(
+            render_fn=render_headline_card,
+            payload=body.payload,
+            duration_sec=float(body.duration_sec),
+            alpha=bool(body.payload.alpha),
+            file_stem="manual-headline",
+            stem_hint=f"manual-headline_{body.payload.source_name}",
+            source_type="headline",
+            title=(body.payload.headline or "")[:80],
+            tipo_tag="tipo:headline",
+            validated_tags=validated_tags,
+        )
+
+    def _render_manual_quote(
+        body: ManualQuoteRequest, validated_tags: list[str]
+    ) -> AssetRecord:
+        return _register_rendered_card(
+            render_fn=render_quote_card,
+            payload=body.payload,
+            duration_sec=float(body.duration_sec),
+            alpha=bool(body.payload.alpha),
+            file_stem="manual-quote",
+            stem_hint=f"manual-quote_{body.payload.author}",
+            source_type="quote",
+            title=(body.payload.quote or "")[:80],
+            tipo_tag="tipo:quote",
+            validated_tags=validated_tags,
+        )
 
     @app.get("/", include_in_schema=False)
     async def root() -> FileResponse:
@@ -13815,6 +15852,95 @@ def create_app(
     @app.get("/api/doctor", response_model=DoctorReport)
     async def doctor() -> DoctorReport:
         return await asyncio.to_thread(run_doctor, resolved_settings)
+
+    @app.get("/api/mcp-config")
+    async def mcp_config() -> dict[str, object]:
+        project_dir = Path.cwd().resolve()
+        return {
+            "mcpServers": {
+                "broll-factory": {
+                    "command": str(project_dir / "broll-factory.bat"),
+                    "args": ["mcp"],
+                    "cwd": str(project_dir),
+                }
+            }
+        }
+
+    @app.post("/api/maintenance/reindex")
+    async def maintenance_reindex(
+        body: MaintenanceReindexRequest | None = None,
+    ) -> dict[str, object]:
+        force = bool(body.force) if body is not None else False
+
+        def _run_reindex() -> dict[str, object]:
+            dhash_report = backfill_dhashes(resolved_repo)
+            engine_obj: Any = resolved_engine
+            if engine_obj is None:
+                return {
+                    "dhashes_updated": int(dhash_report.updated),
+                    "indexed": 0,
+                    "skipped": 0,
+                    "errors": [list(error) for error in dhash_report.errors],
+                    "embeddings_skipped_reason": "search_engine não configurado",
+                }
+            report = reindex_embeddings(
+                resolved_repo,
+                resolved_engine,
+                force=force,
+                run_backfill=False,
+            )
+            return {
+                "dhashes_updated": int(dhash_report.updated),
+                "indexed": int(report.indexed),
+                "skipped": int(report.skipped),
+                "errors": [
+                    list(error)
+                    for error in [*dhash_report.errors, *report.errors]
+                ],
+            }
+
+        try:
+            return await asyncio.to_thread(_run_reindex)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/maintenance/gc", response_model=GcReport)
+    async def maintenance_gc(
+        body: MaintenanceGcRequest | None = None,
+    ) -> GcReport:
+        dry_run = bool(body.dry_run) if body is not None else True
+        try:
+            return await asyncio.to_thread(
+                garbage_collect, resolved_settings, resolved_repo, dry_run
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/maintenance/backup")
+    async def maintenance_backup() -> dict[str, object]:
+        db_path = resolved_settings.db_path
+        if db_path is None or not Path(db_path).exists():
+            raise HTTPException(status_code=404, detail="banco de dados não encontrado")
+        timestamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        dest = resolved_settings.data_dir / "backups" / f"broll-{timestamp}.db"
+        try:
+            backup_path = await asyncio.to_thread(
+                backup_database, Path(db_path), dest
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {
+            "backup_path": str(backup_path),
+            "size_bytes": int(Path(backup_path).stat().st_size),
+        }
 
     @app.get("/api/assets", response_model=list[AssetRecord])
     async def list_assets(
@@ -14134,6 +16260,38 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/assets/{asset_id}/status", response_model=AssetRecord)
+    async def set_asset_status(
+        asset_id: int, body: AssetStatusUpdate
+    ) -> AssetRecord:
+        try:
+            return resolved_repo.set_status(asset_id, body.status)
+        except AssetNotFoundError as exc:
+            raise _not_found(asset_id) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/assets/{asset_id}")
+    async def delete_asset(asset_id: int, delete_file: bool = True) -> dict[str, object]:
+        record = _get_asset_or_404(asset_id)
+        files_removed = False
+        if delete_file:
+            targets = [Path(record.file_path)]
+            if record.thumb_path is not None:
+                targets.append(Path(record.thumb_path))
+            for target in targets:
+                existed = target.exists()
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
+                if existed:
+                    files_removed = True
+        resolved_repo.delete_asset(asset_id)
+        return {
+            "deleted": True,
+            "asset_id": int(asset_id),
+            "files_removed": bool(files_removed),
+        }
+
     @app.post("/api/assets/batch-tags", response_model=BatchTagsResult)
     async def batch_tags(body: BatchTagsRequest) -> BatchTagsResult:
         if not body.asset_ids:
@@ -14409,30 +16567,51 @@ def create_app(
 
     @app.post("/api/preview/tweet")
     async def preview_tweet(body: TweetCardPayload) -> Response:
-        with tempfile.NamedTemporaryFile(
-            prefix="preview-tweet-",
-            suffix=".png",
-            dir=str(_tmp_dir()),
-            delete=False,
-        ) as tmp_handle:
-            temp_path = Path(tmp_handle.name)
         try:
-            await asyncio.to_thread(
-                render_preview_png,
+            content = await asyncio.to_thread(
+                _render_preview_bytes,
                 _TWEET_TEMPLATE,
                 body.model_dump(mode="json"),
-                temp_path,
-                alpha=bool(body.alpha),
+                bool(body.alpha),
+                _tmp_dir(),
             )
-            content = temp_path.read_bytes()
             return Response(content=content, media_type="image/png")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
-        finally:
-            with contextlib.suppress(OSError):
-                temp_path.unlink(missing_ok=True)
+
+    @app.post("/api/preview/headline")
+    async def preview_headline(body: HeadlineCardPayload) -> Response:
+        try:
+            content = await asyncio.to_thread(
+                _render_preview_bytes,
+                _HEADLINE_TEMPLATE,
+                body.model_dump(mode="json"),
+                bool(body.alpha),
+                _tmp_dir(),
+            )
+            return Response(content=content, media_type="image/png")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/preview/quote")
+    async def preview_quote(body: QuoteCardPayload) -> Response:
+        try:
+            content = await asyncio.to_thread(
+                _render_preview_bytes,
+                _QUOTE_TEMPLATE,
+                body.model_dump(mode="json"),
+                bool(body.alpha),
+                _tmp_dir(),
+            )
+            return Response(content=content, media_type="image/png")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/api/ingest/manual-tweet", status_code=201, response_model=AssetRecord)
     async def ingest_manual_tweet(body: ManualTweetRequest) -> AssetRecord:
@@ -14452,6 +16631,20 @@ def create_app(
         try:
             return await asyncio.to_thread(
                 _render_manual_headline, body, validated_tags
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/ingest/quote", status_code=201, response_model=AssetRecord)
+    async def ingest_quote(body: ManualQuoteRequest) -> AssetRecord:
+        validated_tags = _validate_extra_tags(body.extra_tags)
+        if float(body.duration_sec) <= 0:
+            raise HTTPException(status_code=400, detail="duration_sec deve ser > 0")
+        try:
+            return await asyncio.to_thread(
+                _render_manual_quote, body, validated_tags
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -14746,6 +16939,7 @@ def create_app(
 
 __all__ = [
     "AssetMetadataUpdate",
+    "AssetStatusUpdate",
     "BatchStatusRequest",
     "BatchStatusResult",
     "BatchTagsRequest",
@@ -14758,7 +16952,10 @@ __all__ = [
     "MusicSearchRequest",
     "MusicUrlRequest",
     "StatsResponse",
+    "MaintenanceGcRequest",
+    "MaintenanceReindexRequest",
     "ManualHeadlineRequest",
+    "ManualQuoteRequest",
     "ManualTweetRequest",
     "MatchScriptRequest",
     "SearchRequest",
@@ -15994,7 +18191,7 @@ if __name__ == "__main__":
 <file path="src/broll_factory/__init__.py">
 """broll-factory: biblioteca local de B-rolls com busca semântica."""
 
-__version__ = "0.6.3"
+__version__ = "0.7.0"
 
 __all__ = ["__version__"]
 </file>
@@ -16006,7 +18203,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "broll-factory"
-version = "0.6.3"
+version = "0.7.0"
 description = "Plataforma local custo 0 para biblioteca de B-rolls: SQLite + busca semântica SigLIP, motor HTML determinístico para vídeo, extratores yt-dlp/PySceneDetect, UI de aprovação, API FastAPI e servidor MCP"
 readme = "README.md"
 requires-python = ">=3.11"
