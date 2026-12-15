@@ -1,6 +1,9 @@
 @echo off
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
+set "UV_HTTP_TIMEOUT=120"
+set "PIP_DISABLE_PIP_VERSION_CHECK=1"
+set "PIP_NO_INPUT=1"
 if not "%~1"=="" set "CLI_MODE=1"
 if /I "%~1"=="mcp" goto :mode_mcp
 if /I "%~1"=="install" goto :mode_install_full
@@ -54,9 +57,13 @@ goto :collect_mcp_args
 exit /b %errorlevel%
 :mode_install_full
 set "NO_AI="
+set "INSTALL_DEV="
+if /I "%~2"=="--dev" set "INSTALL_DEV=1"
 goto :install_common
 :mode_install_lite
 set "NO_AI=1"
+set "INSTALL_DEV="
+if /I "%~2"=="--dev" set "INSTALL_DEV=1"
 goto :install_common
 :install_common
 set "VENV_PY=.venv\Scripts\python.exe"
@@ -70,29 +77,62 @@ if not defined PY_CMD goto :no_python
 %PY_CMD% -c "import sys; sys.exit(0 if sys.version_info >= (3,11) else 1)"
 if errorlevel 1 goto :no_python
 echo Python OK detectado via %PY_CMD%.
-if not exist ".venv\Scripts\python.exe" %PY_CMD% -m venv .venv
-if errorlevel 1 goto :fail
-"%VENV_PY%" -m pip install --upgrade pip
-if errorlevel 1 goto :fail
+for /f "delims=" %%a in ('%PY_CMD% -c "import sys; print(sys.executable)"') do set "PY_EXE=%%a"
+call :detect_uv
+if not exist ".venv\Scripts\python.exe" (
+  if defined UV_BIN (
+    "%UV_BIN%" venv .venv --python "%PY_EXE%"
+    if errorlevel 1 goto :fail
+  ) else (
+    "%PY_EXE%" -m venv .venv
+    if errorlevel 1 goto :fail
+    "%VENV_PY%" -m pip install --disable-pip-version-check --no-input -q uv >nul 2>&1
+    call :detect_uv
+  )
+)
+if not defined UV_BIN if exist ".venv\Scripts\pip.exe" (
+  "%VENV_PY%" -m pip install --disable-pip-version-check --no-input -q uv >nul 2>&1
+  call :detect_uv
+)
+set "INSTALL_TARGET=."
+if not defined NO_AI set "INSTALL_TARGET=.[ai]"
+if defined INSTALL_DEV if defined NO_AI set "INSTALL_TARGET=.[dev]"
+if defined INSTALL_DEV if not defined NO_AI set "INSTALL_TARGET=.[ai,dev]"
 if exist ".env" for /f "usebackq tokens=1 delims=|" %%a in (`"%VENV_PY%" -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore'); d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('TORCH_CUDA_INDEX_URL', ''))"`) do set "TORCH_CUDA_INDEX_URL=%%a"
 if not defined TORCH_CUDA_INDEX_URL set "TORCH_CUDA_INDEX_URL=https://download.pytorch.org/whl/cu124"
 if not defined NO_AI (
   set "HAS_GPU="
   where nvidia-smi >nul 2>&1 && nvidia-smi >nul 2>&1 && set "HAS_GPU=1"
   if defined HAS_GPU (
-    echo GPU NVIDIA detectada. Instalando PyTorch CUDA...
-    "%VENV_PY%" -m pip install --upgrade torch --index-url %TORCH_CUDA_INDEX_URL%
-    if errorlevel 1 goto :fail
+    "%VENV_PY%" -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" >nul 2>&1
+    if not errorlevel 1 (
+      echo PyTorch CUDA ja instalado.
+    ) else (
+      echo GPU NVIDIA detectada. Instalando PyTorch CUDA...
+      if defined UV_BIN (
+        "%UV_BIN%" pip install --python "%VENV_PY%" --reinstall-package torch torch --index-url "%TORCH_CUDA_INDEX_URL%"
+      ) else (
+        "%VENV_PY%" -m pip install --upgrade --force-reinstall torch --index-url "%TORCH_CUDA_INDEX_URL%"
+      )
+      if errorlevel 1 goto :fail
+    )
   ) else (
     echo Sem GPU NVIDIA detectada. Seguindo sem CUDA.
   )
-  "%VENV_PY%" -m pip install -e ".[ai,dev]"
+)
+if defined UV_BIN (
+  "%UV_BIN%" pip install --python "%VENV_PY%" -e "%INSTALL_TARGET%"
 ) else (
-  "%VENV_PY%" -m pip install -e .
+  "%VENV_PY%" -m pip install -e "%INSTALL_TARGET%"
 )
 if errorlevel 1 goto :fail
-"%VENV_PY%" -m playwright install chromium
-if errorlevel 1 goto :fail
+"%VENV_PY%" -c "import sys; from broll_factory.doctor import _find_chromium_executable; sys.exit(0 if _find_chromium_executable() else 1)" >nul 2>&1
+if not errorlevel 1 (
+  echo Chromium ja instalado.
+) else (
+  "%VENV_PY%" -m playwright install chromium
+  if errorlevel 1 goto :fail
+)
 where ffmpeg >nul 2>&1
 if errorlevel 1 (
   echo AVISO: ffmpeg nao encontrado no PATH.
@@ -101,17 +141,21 @@ if errorlevel 1 (
 if not exist ".env" copy ".env.example" ".env" >nul
 "%VENV_EXE%" init
 if errorlevel 1 goto :fail
-if defined NO_AI (
+set "SFX_COUNT=0"
+set "MUSIC_COUNT=0"
+for /f "usebackq tokens=1,2 delims=|" %%a in (`"%VENV_PY%" -c "from broll_factory.config import Settings; from broll_factory.db import AssetRepository; st=AssetRepository(Settings()).get_stats(); print(str(st.by_media_type.get('sfx', 0)) + '|' + str(st.by_media_type.get('music', 0)))"`) do (
+  set "SFX_COUNT=%%a"
+  set "MUSIC_COUNT=%%b"
+)
+if %SFX_COUNT% LSS 8 (
   "%VENV_EXE%" seed-sfx --no-embed
   if errorlevel 1 goto :fail
+)
+if %MUSIC_COUNT% LSS 4 (
   "%VENV_EXE%" seed-music --no-embed
   if errorlevel 1 goto :fail
-) else (
-  "%VENV_EXE%" seed-sfx
-  if errorlevel 1 goto :fail
-  "%VENV_EXE%" seed-music
-  if errorlevel 1 goto :fail
 )
+if not defined NO_AI echo Modelo IA SigLIP sera baixado automaticamente na primeira busca semantica (ou execute: broll-factory reindex).
 "%VENV_EXE%" doctor
 echo.
 echo Instalacao concluida.
@@ -151,13 +195,18 @@ goto :menu
 set "VENV_PY=.venv\Scripts\python.exe"
 set "VENV_EXE=.venv\Scripts\broll-factory.exe"
 if not exist "%VENV_PY%" goto :missing_exe
-"%VENV_PY%" -m pip install --upgrade yt-dlp
-if errorlevel 1 goto :fail
+call :detect_uv
+set "UPDATE_TARGET=."
 "%VENV_PY%" -c "import torch" >nul 2>&1
-if not errorlevel 1 (
-  "%VENV_PY%" -m pip install -e ".[ai]"
+if not errorlevel 1 set "UPDATE_TARGET=.[ai]"
+if defined UV_BIN (
+  "%UV_BIN%" pip install --python "%VENV_PY%" --upgrade yt-dlp
+  if errorlevel 1 goto :fail
+  "%UV_BIN%" pip install --python "%VENV_PY%" -e "%UPDATE_TARGET%"
 ) else (
-  "%VENV_PY%" -m pip install -e .
+  "%VENV_PY%" -m pip install --upgrade yt-dlp
+  if errorlevel 1 goto :fail
+  "%VENV_PY%" -m pip install -e "%UPDATE_TARGET%"
 )
 if errorlevel 1 goto :fail
 "%VENV_EXE%" doctor
@@ -206,3 +255,10 @@ exit /b 1
 echo ERRO: uma etapa falhou. Veja as mensagens acima.
 pause
 exit /b 1
+:detect_uv
+set "UV_BIN="
+where uv >nul 2>&1 && set "UV_BIN=uv"
+if not defined UV_BIN if exist "%USERPROFILE%\.local\bin\uv.exe" set "UV_BIN=%USERPROFILE%\.local\bin\uv.exe"
+if not defined UV_BIN if exist "%USERPROFILE%\.cargo\bin\uv.exe" set "UV_BIN=%USERPROFILE%\.cargo\bin\uv.exe"
+if not defined UV_BIN if exist ".venv\Scripts\uv.exe" set "UV_BIN=.venv\Scripts\uv.exe"
+exit /b 0

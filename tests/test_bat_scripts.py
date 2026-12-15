@@ -101,17 +101,20 @@ def test_install_common_contents() -> None:
     assert "nvidia-smi" in segment
     assert "TORCH_CUDA_INDEX_URL" in segment
     assert "https://download.pytorch.org/whl/cu124" in segment
-    assert 'pip install -e ".[ai,dev]"' in segment
+    assert 'set "INSTALL_TARGET=.[ai]"' in segment
+    assert 'set "INSTALL_TARGET=.[ai,dev]"' in segment
+    assert 'set "INSTALL_TARGET=.[dev]"' in segment
+    assert '"%UV_BIN%" pip install --python "%VENV_PY%" -e "%INSTALL_TARGET%"' in segment
+    assert '"%VENV_PY%" -m pip install -e "%INSTALL_TARGET%"' in segment
     assert "playwright install chromium" in segment
     assert "Gyan.FFmpeg" in segment
     assert "seed-sfx" in segment
     assert "seed-music" in segment
+    assert "seed-sfx --no-embed" in segment
     assert "seed-music --no-embed" in segment
     assert "doctor" in segment
-    # errorlevel checado logo após CADA seed (ambos os ramos).
-    assert segment.count("if errorlevel 1 goto :fail") >= 4
-    assert 'seed-sfx --no-embed\n  if errorlevel 1 goto :fail' in segment
-    assert 'seed-sfx\n  if errorlevel 1 goto :fail' in segment
+    # errorlevel checado em toda etapa crítica (venv/torch/pacote/chromium/seeds).
+    assert segment.count("if errorlevel 1 goto :fail") >= 6
     assert 'set "TORCH_CUDA_INDEX_URL=%%a"' in segment
 
 
@@ -120,7 +123,9 @@ def test_update_mode_without_no_deps() -> None:
     assert "--no-deps" not in text
     segment = _segment(text, "\n:mode_update\n", "\n:mode_doctor\n")
     assert "yt-dlp" in segment
-    assert 'pip install -e ".[ai]"' in segment
+    assert 'set "UPDATE_TARGET=.[ai]"' in segment
+    assert '"%UV_BIN%" pip install --python "%VENV_PY%" -e "%UPDATE_TARGET%"' in segment
+    assert '"%VENV_PY%" -m pip install -e "%UPDATE_TARGET%"' in segment
     assert "doctor" in segment
 
 
@@ -162,6 +167,51 @@ def test_cli_mode_pause_and_exit_preserved() -> None:
     for name, segment in segments.items():
         assert "pause" in segment, name
         assert "if defined CLI_MODE exit /b %RC%" in segment, name
+
+
+def test_detect_uv_subroutine_and_perf_env() -> None:
+    _raw, text = _read()
+    assert 'set "UV_HTTP_TIMEOUT=120"' in text
+    assert 'set "PIP_DISABLE_PIP_VERSION_CHECK=1"' in text
+    assert 'set "PIP_NO_INPUT=1"' in text
+    assert text.index('set "UV_HTTP_TIMEOUT=120"') < text.index(":mode_install_full")
+    segment = text[text.index("\n:detect_uv\n") :]
+    markers = [
+        'where uv >nul 2>&1 && set "UV_BIN=uv"',
+        r'if exist "%USERPROFILE%\.local\bin\uv.exe"',
+        r'if exist "%USERPROFILE%\.cargo\bin\uv.exe"',
+        r'if exist ".venv\Scripts\uv.exe"',
+    ]
+    positions = [segment.index(marker) for marker in markers]
+    assert positions == sorted(positions)
+    assert "exit /b 0" in segment
+
+
+def test_install_uv_fallback_skips_and_dev_flag() -> None:
+    _raw, text = _read()
+    full_segment = _segment(text, "\n:mode_install_full\n", "\n:mode_install_lite\n")
+    assert 'set "INSTALL_DEV="' in full_segment
+    assert 'if /I "%~2"=="--dev" set "INSTALL_DEV=1"' in full_segment
+
+    segment = _segment(text, "\n:install_common\n", "\n:mode_open\n")
+    assert segment.count("call :detect_uv") >= 2
+    assert '"%UV_BIN%" venv .venv --python "%PY_EXE%"' in segment
+    assert '"%PY_EXE%" -m venv .venv' in segment
+    assert "-m pip install --disable-pip-version-check --no-input -q uv" in segment
+    assert "install --upgrade pip" not in text
+    # Skip idempotente de PyTorch CUDA funcional.
+    assert "torch.cuda.is_available()" in segment
+    assert "PyTorch CUDA ja instalado." in segment
+    assert "--reinstall-package torch" in segment
+    assert "--force-reinstall torch" in segment
+    # Skip idempotente de Chromium.
+    assert "_find_chromium_executable" in segment
+    assert "Chromium ja instalado." in segment
+    # Seeds tarefas preguiçosos: contagem no SQLite + --no-embed + erro separado.
+    assert "get_stats()" in segment
+    assert "LSS 8" in segment
+    assert "LSS 4" in segment
+    assert "Modelo IA SigLIP sera baixado" in segment
 
 
 @pytest.mark.parametrize(

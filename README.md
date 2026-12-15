@@ -18,7 +18,7 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.6.1-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.6.2-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -32,6 +32,17 @@ linha de comando: `broll-factory.bat install`, `install-lite`, `open`,
 que é silencioso para clientes MCP) mantêm `pause` ao final quando abertos
 interativamente; no modo CLI o launcher encerra com o código de saída do
 comando (`CLI_MODE`).
+
+Desde a `v0.6.2` o instalador/atualizador usa **`uv`** (cache e downloads
+paralelos mais rápidos) com **fallback automático para `pip`** quando o
+`uv` não está disponível (inclusive bootstrap rápido do `uv` dentro do
+`.venv`). A instalação é idempotente: pula a criação do `.venv`, o
+download do PyTorch CUDA (se `torch.cuda.is_available()`), o download do
+Chromium (se já detectado) e os starter packs já populados
+(`seed-sfx`/`seed-music` com `--no-embed`, sem baixar o modelo SigLIP na
+hora — ele é baixado lazy na primeira busca semântica, ou via
+`broll-factory reindex`). O alvo padrão é `.[ai]` (sem `dev`); para
+incluir as ferramentas de desenvolvimento use `broll-factory.bat install --dev`.
 
 ## Instalação manual
 
@@ -106,7 +117,7 @@ ruff check . && mypy src tests && pytest -q
 npx -y repomix --style markdown -o repomix-output.md
 ```
 
-Release atual: `v0.6.1`. Veja `PLANO_V7.md` para o plano de correções
-P0/P1 da auditoria da v0.6.0 (launcher/token/retry, UI+E2E, N+1, jobs,
-otimizações de mídia/render) e o histórico em
+Release atual: `v0.6.2` (instalador/atualizador acelerado com `uv` +
+fallback `pip`, skips idempotentes e `--dev` opcional). Veja `PLANO_V7.md`
+para o plano de correções P0/P1 da auditoria da v0.6.0 e o histórico em
 `PLANO.md`/`PLANO_V2.md`/`PLANO_V3.md`/`PLANO_V4.md`/`PLANO_V5.md`/`PLANO_V6.md`.
