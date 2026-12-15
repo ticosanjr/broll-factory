@@ -166,6 +166,7 @@ class JobsIngestRequest(BaseModel):
     extra_tags: list[str] = Field(default_factory=list)
     alpha: bool = False
     include_ken_burns: bool = False
+    fit_mode: FitMode = "auto"
 
 
 class JobSliceRequest(BaseModel):
@@ -173,6 +174,7 @@ class JobSliceRequest(BaseModel):
     entity_slug: str
     max_clips: int = 30
     auto_approve: bool = False
+    fit_mode: FitMode = "auto"
 
 
 class BatchStatusRequest(BaseModel):
@@ -546,11 +548,18 @@ def create_app(
         min_duration_sec: float | None = None,
         max_duration_sec: float | None = None,
     ) -> list[AssetRecord]:
+        normalized_tags: list[str] = []
+        for tag_item in tags or []:
+            for part in str(tag_item).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    normalized_tags.append(cleaned)
+        effective_tags: list[str] | None = normalized_tags or None
         try:
             total = resolved_repo.count_assets(
                 status=status,
                 media_type=media_type,
-                tags=tags,
+                tags=effective_tags,
                 search_text=q,
                 orientation=orientation,
                 min_duration_sec=min_duration_sec,
@@ -558,7 +567,7 @@ def create_app(
             )
             assets = resolved_repo.list_assets(
                 status=status,
-                tags=tags,
+                tags=effective_tags,
                 limit=limit,
                 offset=offset,
                 media_type=media_type,
@@ -764,6 +773,7 @@ def create_app(
                 extra_tags=list(body.extra_tags),
                 alpha=bool(body.alpha),
                 include_ken_burns=bool(body.include_ken_burns),
+                fit_mode=body.fit_mode,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -776,6 +786,7 @@ def create_app(
                 body.entity_slug,
                 max_clips=int(body.max_clips),
                 auto_approve=bool(body.auto_approve),
+                fit_mode=body.fit_mode,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1005,7 +1016,7 @@ def create_app(
         title: str = Form(default=""),
         description: str = Form(default=""),
         tags: str = Form(default=""),
-        bpm: float | None = Form(default=None),
+        bpm: str = Form(default=""),
         musical_key: str = Form(default=""),
         auto_approve: bool = Form(default=False),
     ) -> AssetRecord:
@@ -1015,8 +1026,17 @@ def create_app(
                 status_code=400,
                 detail=f"extensão de áudio não suportada: {suffix or '<sem extensão>'}",
             )
-        if bpm is not None and not (30.0 <= float(bpm) <= 300.0):
-            raise HTTPException(status_code=400, detail="bpm fora do intervalo [30, 300]")
+        bpm_text = str(bpm or "").strip()
+        resolved_bpm: float | None = None
+        if bpm_text:
+            try:
+                resolved_bpm = float(bpm_text)
+            except ValueError:
+                raise HTTPException(
+                    status_code=400, detail="bpm inválido: informe número ou deixe vazio"
+                ) from None
+            if not (30.0 <= float(resolved_bpm) <= 300.0):
+                raise HTTPException(status_code=400, detail="bpm fora do intervalo [30, 300]")
         parsed_tags = [part.strip() for part in tags.replace(",", " ").split() if part.strip()]
         validated_tags = _validate_extra_tags(parsed_tags)
         content = await file.read()
@@ -1037,7 +1057,7 @@ def create_app(
                 temp_path,
                 title=title or None,
                 description=description,
-                bpm=bpm,
+                bpm=resolved_bpm,
                 musical_key=musical_key,
                 extra_tags=validated_tags,
                 auto_approve=bool(auto_approve),

@@ -5,15 +5,13 @@ from __future__ import annotations
 import contextlib
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
 from broll_factory.config import Settings
 from broll_factory.db import AssetCreate, AssetRecord, AssetRepository, normalize_tag
-from broll_factory.extractors.video import VideoExtractionError, build_ytdlp_auth_args
+from broll_factory.extractors.video import download_audio_section
 from broll_factory.http_utils import clean_source_url
 from broll_factory.io_utils import move_atomic
 from broll_factory.media.audio import (
@@ -223,58 +221,16 @@ class SfxIngestPipeline:
         tmp_root = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
         work_dir = Path(tempfile.mkdtemp(prefix="sfx-url-", dir=str(tmp_root)))
         try:
-            auth_args = build_ytdlp_auth_args(
-                self.settings.ytdlp_cookies_file,
-                self.settings.ytdlp_cookies_from_browser,
-                self.settings.ytdlp_js_runtime,
-            )
-            cmd: list[str] = [
-                sys.executable,
-                "-m",
-                "yt_dlp",
-                "-x",
-                "--audio-format",
-                "wav",
-                *auth_args,
-            ]
-            if start_sec is not None and end_sec is not None:
-                cmd += [
-                    "--download-sections",
-                    f"*{start_sec}-{end_sec}",
-                    "--force-keyframes-at-cuts",
-                ]
-            cmd += [
-                "-o",
-                str(work_dir / "%(title).200B [%(id)s].%(ext)s"),
-                "--print",
-                "after_move:filepath",
+            downloaded = download_audio_section(
                 target_url,
-            ]
-            try:
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    timeout=600,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
-            if result.returncode != 0:
-                detail = result.stderr.strip()[-4000:]
-                raise VideoExtractionError(
-                    f"yt-dlp falhou (exit {result.returncode}): {detail}"
-                )
-            lines = [
-                line.strip() for line in result.stdout.splitlines() if line.strip()
-            ]
-            if not lines:
-                raise VideoExtractionError(
-                    "yt-dlp concluiu sem retornar o caminho do áudio baixado"
-                )
-            downloaded = Path(lines[-1])
+                work_dir,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                cookies_file=self.settings.ytdlp_cookies_file,
+                cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
+                js_runtime=self.settings.ytdlp_js_runtime,
+                timeout=600,
+            )
             return self.ingest_file(
                 downloaded,
                 title=title,

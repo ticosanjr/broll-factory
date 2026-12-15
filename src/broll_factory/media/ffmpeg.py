@@ -373,12 +373,15 @@ def normalize_video(
     height: int = 1080,
     fps: int = 30,
     fit_mode: FitMode = "auto",
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
 ) -> MediaInfo:
     """Normaliza para ``width``x``height``/``fps`` sem áudio.
 
     ``fit_mode``: ``auto`` (cover ou blur_bg conforme o aspect da origem),
     ``cover`` (corta), ``blur_bg`` (fundo desfocado, sem barras pretas) ou
-    ``pad`` (legado, barras pretas). Saída atômica via temporário.
+    ``pad`` (legado, barras pretas). ``start_sec``/``duration_sec`` opcionais
+    fazem seek/limite na mesma passada (single-pass). Saída atômica.
     """
     source = Path(input_path)
     destination = Path(output_path)
@@ -388,6 +391,10 @@ def normalize_video(
         raise ValueError("width, height e fps devem ser > 0")
     if fit_mode not in _FIT_MODES:
         raise ValueError(f"fit_mode inválido: {fit_mode!r}")
+    if start_sec is not None and float(start_sec) < 0:
+        raise ValueError("start_sec deve ser >= 0.0 quando informado")
+    if duration_sec is not None and float(duration_sec) <= 0:
+        raise ValueError("duration_sec deve ser > 0.0 quando informado")
     resolved_fit: FitMode = fit_mode
     if fit_mode == "auto":
         src_info = probe_media(source)
@@ -434,16 +441,13 @@ def normalize_video(
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
             )
             filter_args = ["-vf", video_filter]
-        cmd = [
-            ffmpeg,
-            "-hide_banner",
-            "-y",
-            "-i",
-            str(source),
-            "-an",
-            *filter_args,
-            *tail,
-        ]
+        cmd = [ffmpeg, "-hide_banner", "-y"]
+        if start_sec is not None:
+            cmd += ["-ss", f"{float(start_sec):.6f}"]
+        cmd += ["-i", str(source)]
+        if duration_sec is not None:
+            cmd += ["-t", f"{float(duration_sec):.6f}"]
+        cmd += ["-an", *filter_args, *tail]
         run_ffmpeg(cmd, cleanup=tmp_path)
         os.replace(tmp_path, destination)
     finally:
@@ -487,16 +491,6 @@ def extract_middle_frame(
     finally:
         remove_partial(tmp_path)
     return destination
-
-
-def _image_size(path: Path) -> tuple[int, int]:
-    try:
-        with Image.open(path) as image:
-            image.load()
-            transposed = ImageOps.exif_transpose(image)
-            return int(transposed.size[0]), int(transposed.size[1])
-    except Exception as exc:
-        raise ValueError(f"imagem inválida ou ilegível: {path}: {exc}") from exc
 
 
 def _ken_burns_zoompan(
@@ -769,7 +763,10 @@ def encode_png_stream(
             raise MediaProcessingError(
                 f"falha ao executar ffmpeg: {exc}"
             ) from exc
-    os.replace(tmp_path, destination)
+    try:
+        os.replace(tmp_path, destination)
+    finally:
+        remove_partial(tmp_path)
     return probe_media(destination)
 
 

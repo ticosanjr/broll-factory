@@ -9,7 +9,7 @@
 <body>
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">broll-factory <span>v0.5</span></div>
+    <div class="brand">broll-factory <span>v0.6</span></div>
     <nav id="tabs">
       <button type="button" class="tab-btn active" data-tab="inbox">Inbox</button>
       <button type="button" class="tab-btn" data-tab="gallery">Acervo</button>
@@ -84,6 +84,11 @@
           <option value="inbox">inbox</option>
           <option value="rejected">rejected</option>
         </select>
+        <select id="gallery-orientation">
+          <option value="any">orientation: any</option>
+          <option value="landscape">landscape</option>
+          <option value="portrait">portrait</option>
+        </select>
         <input type="text" id="gallery-tag" placeholder="tag (ex.: ent:sam-altman)">
         <input type="text" id="gallery-q" placeholder="busca textual">
         <select id="gallery-sort">
@@ -133,6 +138,21 @@
       <div class="row">
         <input type="text" id="upload-tags" placeholder="tags do upload (vírgula)">
         <input type="number" id="upload-music-bpm" placeholder="BPM (música, opcional)" step="0.1">
+      </div>
+      <div class="row">
+        <select id="upload-fit-mode">
+          <option value="auto">fit_mode: auto</option>
+          <option value="cover">cover</option>
+          <option value="blur_bg">blur_bg</option>
+          <option value="pad">pad</option>
+        </select>
+        <select id="upload-motion">
+          <option value="zoom_in">motion: zoom_in</option>
+          <option value="zoom_out">zoom_out</option>
+          <option value="pan_left">pan_left</option>
+          <option value="pan_right">pan_right</option>
+          <option value="diagonal_kb">diagonal_kb</option>
+        </select>
       </div>
       <div class="row">
         <button type="button" id="upload-media-btn" data-endpoint="/api/upload/media">Enviar vídeo/imagem</button>

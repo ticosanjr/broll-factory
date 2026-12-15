@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import json
 import math
 import re
 from pathlib import Path
@@ -92,16 +91,31 @@ def extract_tweet_id(url_or_id: str) -> str:
     return match.group(1)
 
 
+def _to_base36(value: int) -> str:
+    if int(value) == 0:
+        return "0"
+    encoded = ""
+    remaining = int(value)
+    while remaining > 0:
+        remaining, remainder = divmod(remaining, 36)
+        encoded = _BASE36_DIGITS[remainder] + encoded
+    return encoded
+
+
 def _syndication_token(tweet_id: str) -> str:
     value = abs((int(tweet_id) / 1e15) * math.pi)
-    integer = int(value)
-    if integer <= 0:
-        return "1"
-    encoded = ""
-    while integer > 0:
-        integer, remainder = divmod(integer, 36)
-        encoded = _BASE36_DIGITS[remainder] + encoded
-    token = encoded.replace("0", "").replace(".", "")
+    int_part = int(value)
+    frac = value - int_part
+    frac_digits = ""
+    for _ in range(11):
+        if frac <= 0:
+            break
+        frac *= 36
+        digit = int(frac)
+        frac_digits += _BASE36_DIGITS[digit]
+        frac -= digit
+    raw = f"{_to_base36(int_part)}.{frac_digits}"
+    token = re.sub(r"(0+|\.)", "", raw)
     return token or "1"
 
 
@@ -526,9 +540,6 @@ def resolve_tweet_provider(settings: Settings) -> TweetProvider:
     raise ValueError(f"tweet_provider inválido: {provider_name!r}")
 
 
-_MAX_IMAGE_BYTES = 10 * 1024 * 1024
-
-
 def download_image_as_data_uri(
     url: str, max_bytes: int = 10 * 1024 * 1024
 ) -> str | None:
@@ -557,6 +568,13 @@ def download_image_as_data_uri(
         ):
             if response.status_code != 200:
                 return None
+            length_header = response.headers.get("content-length")
+            if length_header is not None:
+                try:
+                    if int(length_header) > int(max_bytes):
+                        return None
+                except ValueError:
+                    pass
             content_type = response.headers.get("content-type", "")
             mime = content_type.split(";")[0].strip().lower()
             if not mime.startswith("image/"):
@@ -574,21 +592,6 @@ def download_image_as_data_uri(
         return None
     encoded = base64.b64encode(bytes(data)).decode("ascii")
     return f"data:{mime};base64,{encoded}"
-
-
-def parse_manual_tweet_json(content: str) -> TweetData:
-    """Valida JSON manual (utilitário; ``ManualTweetProvider`` usa o mesmo caminho)."""
-    try:
-        return TweetData.model_validate_json(content)
-    except Exception as exc:
-        raise TweetExtractionError(f"JSON manual inválido: {exc}") from exc
-
-
-def loads_tweet_json(content: str) -> dict[str, object]:
-    parsed: object = json.loads(content)
-    if not isinstance(parsed, dict):
-        raise TweetExtractionError("JSON de tweet deve ser um objeto")
-    return parsed
 
 
 __all__ = [

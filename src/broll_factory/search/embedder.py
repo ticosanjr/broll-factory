@@ -18,6 +18,7 @@ from broll_factory.db import (
     AssetRecord,
     AssetRepository,
     AssetStatus,
+    EmbeddingRow,
     MediaType,
     OrientationFilter,
     normalize_tag,
@@ -268,8 +269,16 @@ def _asset_passes_filters(
     orientation: OrientationFilter,
     min_duration_sec: float | None,
     max_duration_sec: float | None,
+    min_bpm: float | None = None,
+    max_bpm: float | None = None,
 ) -> bool:
-    if orientation == "any" and min_duration_sec is None and max_duration_sec is None:
+    if (
+        orientation == "any"
+        and min_duration_sec is None
+        and max_duration_sec is None
+        and min_bpm is None
+        and max_bpm is None
+    ):
         return True
     if asset is None:
         return False
@@ -279,9 +288,18 @@ def _asset_passes_filters(
         min_duration_sec
     ):
         return False
-    return max_duration_sec is None or float(asset.duration_sec) <= float(
+    if max_duration_sec is not None and float(asset.duration_sec) > float(
         max_duration_sec
-    )
+    ):
+        return False
+    if min_bpm is not None or max_bpm is not None:
+        if asset.bpm is None:
+            return False
+        if min_bpm is not None and float(asset.bpm) < float(min_bpm):
+            return False
+        if max_bpm is not None and float(asset.bpm) > float(max_bpm):
+            return False
+    return True
 
 
 def _normalized_iso(value: datetime | None) -> str:
@@ -374,8 +392,12 @@ class SemanticSearchEngine:
         orientation: OrientationFilter = "any",
         min_duration_sec: float | None = None,
         max_duration_sec: float | None = None,
+        min_bpm: float | None = None,
+        max_bpm: float | None = None,
     ) -> list[SearchHit]:
         _validate_duration_range(min_duration_sec, max_duration_sec)
+        if min_bpm is not None and max_bpm is not None and float(min_bpm) > float(max_bpm):
+            raise ValueError("min_bpm deve ser <= max_bpm")
         if orientation not in ("landscape", "portrait", "any"):
             raise ValueError(f"orientation inválida: {orientation!r}")
         excluded: set[int] = {int(item) for item in exclude_ids} if exclude_ids else set()
@@ -411,9 +433,8 @@ class SemanticSearchEngine:
         if query_vector.size == 0:
             return []
 
-        scored: list[
-            tuple[float, bool, str, int, float, float, AssetRecord | None]
-        ] = []
+        # Etapa 1 (zero SQL extra): pré-filtra semântica/excluídos/dimensão.
+        passed: list[tuple[EmbeddingRow, float]] = []
         for row in rows:
             if int(row.asset_id) in excluded:
                 continue
@@ -428,12 +449,34 @@ class SemanticSearchEngine:
             base_sim = float(np.dot(query_vector, asset_vector))
             if base_sim < float(min_score):
                 continue
-            asset = self.repo.get_asset(int(row.asset_id))
+            passed.append((row, base_sim))
+
+        # Etapa 2 (1 consulta em lote): carrega todos os assets sobreviventes.
+        assets_by_id: dict[int, AssetRecord] = {}
+        if passed:
+            get_batch = getattr(self.repo, "get_assets_by_ids", None)
+            passed_ids = [int(row.asset_id) for row, _sim in passed]
+            if callable(get_batch):
+                assets_by_id = get_batch(passed_ids)
+            else:  # mock de repositório sem o método em lote
+                for passed_id in passed_ids:
+                    record = self.repo.get_asset(passed_id)
+                    if record is not None:
+                        assets_by_id[passed_id] = record
+
+        # Etapa 3: filtros de asset (orientation/duração/BPM) antes do limit.
+        scored: list[
+            tuple[float, bool, str, int, float, float, AssetRecord | None]
+        ] = []
+        for row, base_sim in passed:
+            asset = assets_by_id.get(int(row.asset_id))
             if not _asset_passes_filters(
                 asset,
                 orientation=orientation,
                 min_duration_sec=min_duration_sec,
                 max_duration_sec=max_duration_sec,
+                min_bpm=min_bpm,
+                max_bpm=max_bpm,
             ):
                 continue
             db_last_used = (
@@ -596,13 +639,12 @@ class SemanticSearchEngine:
                 min_duration_sec=min_duration_sec,
                 max_duration_sec=max_duration_sec,
             )
-        internal_limit = int(limit) if int(limit) < 0 else max(int(limit) * 5, int(limit) + 10)
-        hits = self.search(
+        return self.search(
             query,
             tags=tags,
             prefer_tags=prefer_tags,
             min_score=float(min_score),
-            limit=internal_limit,
+            limit=limit,
             status=status,
             recency_weight=float(recency_weight),
             cooldown_hours=float(cooldown_hours),
@@ -612,20 +654,9 @@ class SemanticSearchEngine:
             exclude_ids=exclude_ids,
             min_duration_sec=min_duration_sec,
             max_duration_sec=max_duration_sec,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
         )
-        if min_bpm is None and max_bpm is None:
-            return hits[: int(limit)] if int(limit) >= 0 else hits
-        filtered: list[SearchHit] = []
-        for hit in hits:
-            asset_bpm = hit.asset.bpm if hit.asset is not None else None
-            if asset_bpm is None:
-                continue
-            if min_bpm is not None and float(asset_bpm) < float(min_bpm):
-                continue
-            if max_bpm is not None and float(asset_bpm) > float(max_bpm):
-                continue
-            filtered.append(hit)
-        return filtered[: int(limit)]
 
     def search_batch(
         self,

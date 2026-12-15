@@ -78,8 +78,11 @@ def test_mode_mcp_is_silent() -> None:
         if line.strip().lower().startswith("echo"):
             assert "1>&2" in line
     assert "shift" in segment
-    assert 'broll-factory.exe" mcp' in segment
+    assert "%*" not in segment
+    assert "MCP_ARGS" in segment
+    assert 'broll-factory.exe" mcp!MCP_ARGS!' in segment
     assert "exit /b %errorlevel%" in segment
+    assert "[mcp install install-lite open update doctor mcp-config stats]" in text
 
 
 def test_install_lite_segment_skips_gpu_and_torch() -> None:
@@ -105,6 +108,11 @@ def test_install_common_contents() -> None:
     assert "seed-music" in segment
     assert "seed-music --no-embed" in segment
     assert "doctor" in segment
+    # errorlevel checado logo após CADA seed (ambos os ramos).
+    assert segment.count("if errorlevel 1 goto :fail") >= 4
+    assert 'seed-sfx --no-embed\n  if errorlevel 1 goto :fail' in segment
+    assert 'seed-sfx\n  if errorlevel 1 goto :fail' in segment
+    assert 'set "TORCH_CUDA_INDEX_URL=%%a"' in segment
 
 
 def test_update_mode_without_no_deps() -> None:
@@ -124,6 +132,9 @@ def test_open_mode_waits_on_health() -> None:
     assert "webbrowser.open" in segment
     assert "serve --host" in segment
     assert "urllib.request" in segment
+    assert 'set "BROWSER_HOST=%API_HOST%"' in segment
+    assert 'set "BROWSER_HOST=127.0.0.1"' in segment
+    assert 'set "URL=http://%BROWSER_HOST%:%API_PORT%"' in segment
 
 
 def test_stats_mode_present() -> None:
@@ -132,6 +143,25 @@ def test_stats_mode_present() -> None:
     segment = _segment(text, "\n:mode_stats\n", "\n:missing_exe\n")
     assert "stats" in segment
     assert "broll-factory.exe" in segment
+
+
+def test_cli_mode_pause_and_exit_preserved() -> None:
+    _raw, text = _read()
+    assert 'if not "%~1"=="" set "CLI_MODE=1"' in text
+    menu_segment = _segment(text, "\n:menu\n", "\n:usage_error\n")
+    assert 'set "CLI_MODE="' in menu_segment
+    segments = {
+        "install_common": _segment(text, "\n:install_common\n", "\n:mode_open\n"),
+        "open": _segment(text, "\n:mode_open\n", "\n:mode_update\n"),
+        "update": _segment(text, "\n:mode_update\n", "\n:mode_doctor\n"),
+        "doctor": _segment(text, "\n:mode_doctor\n", "\n:mode_mcp_config\n"),
+        "mcp_config": _segment(text, "\n:mode_mcp_config\n", "\n:mode_stats\n"),
+        "stats": _segment(text, "\n:mode_stats\n", "\n:missing_exe\n"),
+        "missing_exe": _segment(text, "\n:missing_exe\n", "\n:no_python\n"),
+    }
+    for name, segment in segments.items():
+        assert "pause" in segment, name
+        assert "if defined CLI_MODE exit /b %RC%" in segment, name
 
 
 @pytest.mark.parametrize(

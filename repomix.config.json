@@ -8,11 +8,9 @@
   },
   "include": [
     "src/**/*",
-    "tests/**/*",
     "pyproject.toml",
     "README.md",
     "broll-factory.bat",
-    "repomix.config.json",
     ".env.example",
     ".gitignore"
   ],

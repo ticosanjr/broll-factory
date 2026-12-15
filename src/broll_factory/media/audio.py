@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from broll_factory.media.ffmpeg import (
     MediaProcessingError,
+    _tmp_output_path,
     remove_partial,
     require_binary,
     run_ffmpeg,
@@ -455,7 +456,22 @@ def normalize_sfx(
                 str(final_tmp),
             ]
             run_ffmpeg(final_cmd, cleanup=final_tmp)
-            lufs, peak = _measure_loudnorm(final_tmp)
+            if input_i is None or input_tp is None:
+                lufs, peak = None, None
+            else:
+                lufs = round(float(input_i) + float(gain_db), 2)
+                final_samples, _final_rate = _load_mono_samples(final_tmp)
+                if final_samples.size:
+                    peak_sample = float(np.max(np.abs(final_samples)))
+                    peak = (
+                        round(20.0 * math.log10(peak_sample), 2)
+                        if peak_sample > 0
+                        else None
+                    )
+                else:
+                    peak = round(
+                        min(float(true_peak_db), float(input_tp) + float(gain_db)), 2
+                    )
         else:
             filters = [
                 *segment_filters,
@@ -656,6 +672,7 @@ def generate_waveform_png(
         raise ValueError("width e height devem ser > 0")
     ffmpeg = require_binary("ffmpeg")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = _tmp_output_path(destination)
     cmd = [
         ffmpeg,
         "-hide_banner",
@@ -666,9 +683,13 @@ def generate_waveform_png(
         f"showwavespic=s={int(width)}x{int(height)}:colors=0x38bdf8",
         "-frames:v",
         "1",
-        str(destination),
+        str(tmp_path),
     ]
-    run_ffmpeg(cmd, cleanup=destination)
+    try:
+        run_ffmpeg(cmd, cleanup=tmp_path)
+        os.replace(tmp_path, destination)
+    finally:
+        remove_partial(tmp_path)
     return destination
 
 

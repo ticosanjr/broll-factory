@@ -500,7 +500,9 @@ def _cmd_reindex(args: argparse.Namespace) -> int:
     repo = _build_repo(settings)
     engine = _build_engine(settings, repo)
     dhash_report = backfill_dhashes(repo)
-    report = reindex_embeddings(repo, engine, force=bool(args.force))
+    report = reindex_embeddings(
+        repo, engine, force=bool(args.force), run_backfill=False
+    )
     if getattr(args, "json", False):
         payload = report.model_dump(mode="json")
         payload["dhashes_updated"] = int(dhash_report.updated)

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from conftest import FakeEmbedder
+from conftest import FakePipeline as ConftestFakePipeline
 from PIL import Image
 
 import broll_factory.cli as cli_module
@@ -16,7 +16,6 @@ from broll_factory.cli import main
 from broll_factory.config import Settings
 from broll_factory.db import AssetCreate, AssetRepository
 from broll_factory.extractors.tweet import TweetData
-from broll_factory.pipeline.ingest import BatchIngestReport
 from broll_factory.search.embedder import SemanticSearchEngine
 
 ALL_COMMANDS = [
@@ -107,26 +106,11 @@ def test_search_invalid_tag_returns_2(
     assert "bogus" in capsys.readouterr().err
 
 
-class FakePipeline:
-    embedder = None
-
-    def __init__(self, settings: Settings, repo: AssetRepository, embedder: object = None) -> None:
-        _ = (settings, repo, embedder)
-
-    def ingest_urls_batch(
-        self,
-        urls: Sequence[str],
-        extra_tags: Sequence[str] = (),
-        alpha: bool = False,
-        **kwargs: object,
-    ) -> BatchIngestReport:
-        _ = (extra_tags, alpha, kwargs)
-        report = BatchIngestReport()
-        for url in urls:
-            if url.startswith("http"):
-                continue
-            report.errors.append((str(url), "ValueError", "url inválida"))
-        return report
+def _fake_pipeline_factory(
+    settings: Settings, repo: AssetRepository, embedder: object = None
+) -> ConftestFakePipeline:
+    _ = (settings, embedder)
+    return ConftestFakePipeline(repo)
 
 
 def test_ingest_success_and_partial_exit_codes(
@@ -134,7 +118,7 @@ def test_ingest_success_and_partial_exit_codes(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(cli_module, "IngestPipeline", FakePipeline)
+    monkeypatch.setattr(cli_module, "IngestPipeline", _fake_pipeline_factory)
     data_dir = str(tmp_path / "data")
 
     ok = main(

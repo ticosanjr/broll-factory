@@ -84,9 +84,12 @@ def reindex_embeddings(
     repo: AssetRepository,
     search_engine: SemanticSearchEngine,
     force: bool = False,
+    *,
+    run_backfill: bool = True,
 ) -> ReindexReport:
     """Indexa assets inbox/approved sem embedding válido (ou todos se force)."""
-    backfill_dhashes(repo)
+    if run_backfill:
+        backfill_dhashes(repo)
     report = ReindexReport()
     try:
         existing_rows = repo.load_embeddings(status=None)

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import mimetypes
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-import httpx
 from pydantic import BaseModel
 
+from broll_factory.extractors.tweet import download_image_as_data_uri
+from broll_factory.io_utils import write_bytes_atomic
 from broll_factory.media.ffmpeg import (
     AlphaFormat,
     MediaInfo,
@@ -134,21 +136,65 @@ def _ensure_data_uri(value: str | None) -> str | None:
     if uri.startswith("data:"):
         return uri
     if uri.startswith(("http://", "https://")):
-        try:
-            response = httpx.get(uri, timeout=10.0, follow_redirects=True)
-            response.raise_for_status()
-            content_type = response.headers.get("content-type", "")
-            mime = content_type.split(";")[0].strip()
-            if not mime.startswith("image/"):
-                return None
-            encoded = base64.b64encode(response.content).decode("ascii")
-            return f"data:{mime};base64,{encoded}"
-        except Exception:  # avatar/mídia opcional: falha não bloqueia o render
-            return None
+        # download_image_as_data_uri: User-Agent + limite de 10MB em stream.
+        return download_image_as_data_uri(uri)
     local = Path(uri)
     if local.exists():
         return _data_uri_for_file(local)
     return uri
+
+
+@contextlib.contextmanager
+def _open_template_page(
+    browser: Any,
+    template: Path,
+    payload: dict[str, object],
+    width: int,
+    height: int,
+    alpha: bool,
+) -> Iterator[Any]:
+    """Abre página do template já inicializada (contexto novo por chamada)."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    payload_for_template: dict[str, object] = dict(payload)
+    payload_for_template.setdefault("alpha", bool(alpha))
+    payload_json = json.dumps(payload_for_template, ensure_ascii=False, default=str)
+    context = browser.new_context(
+        viewport={"width": int(width), "height": int(height)},
+        device_scale_factor=1,
+    )
+    page = context.new_page()
+    try:
+        try:
+            page.goto(template.resolve().as_uri(), wait_until="load")
+            has_init = bool(
+                page.evaluate("typeof window.__initTemplate === 'function'")
+            )
+            has_render = bool(
+                page.evaluate("typeof window.__renderFrame === 'function'")
+            )
+            if not has_init or not has_render:
+                raise RenderTemplateError(
+                    "template sem o contrato JS obrigatório "
+                    "(__initTemplate/__renderFrame): " + str(template)
+                )
+            init_result = page.evaluate(
+                "(json) => window.__initTemplate(JSON.parse(json))",
+                payload_json,
+            )
+        except RenderTemplateError:
+            raise
+        except PlaywrightError as exc:
+            raise RenderTemplateError(
+                f"falha ao carregar/inicializar template: {exc}"
+            ) from exc
+        if init_result is not True:
+            raise RenderTemplateError(
+                "__initTemplate não retornou true: " + str(template)
+            )
+        yield page
+    finally:
+        context.close()
 
 
 def render_html_template(
@@ -176,7 +222,6 @@ def render_html_template(
 
     payload_for_template: dict[str, object] = dict(payload)
     payload_for_template.setdefault("alpha", effective_alpha)
-    payload_json = json.dumps(payload_for_template, ensure_ascii=False, default=str)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -189,41 +234,14 @@ def render_html_template(
                     "'playwright install chromium': " + str(exc)
                 ) from exc
             try:
-                with browser.new_context(
-                    viewport={"width": options.width, "height": options.height},
-                    device_scale_factor=1,
-                ) as context, context.new_page() as page:
-                    try:
-                        page.goto(template.resolve().as_uri(), wait_until="load")
-                        has_init = bool(
-                            page.evaluate(
-                                "typeof window.__initTemplate === 'function'"
-                            )
-                        )
-                        has_render = bool(
-                            page.evaluate(
-                                "typeof window.__renderFrame === 'function'"
-                            )
-                        )
-                        if not has_init or not has_render:
-                            raise RenderTemplateError(
-                                "template sem o contrato JS obrigatório "
-                                "(__initTemplate/__renderFrame): " + str(template)
-                            )
-                        init_result = page.evaluate(
-                            "(json) => window.__initTemplate(JSON.parse(json))",
-                            payload_json,
-                        )
-                    except RenderTemplateError:
-                        raise
-                    except PlaywrightError as exc:
-                        raise RenderTemplateError(
-                            f"falha ao carregar/inicializar template: {exc}"
-                        ) from exc
-                    if init_result is not True:
-                        raise RenderTemplateError(
-                            "__initTemplate não retornou true: " + str(template)
-                        )
+                with _open_template_page(
+                    browser,
+                    template,
+                    payload_for_template,
+                    options.width,
+                    options.height,
+                    effective_alpha,
+                ) as page:
 
                     def frame_pngs() -> Iterator[bytes]:
                         for index in range(total_frames):
@@ -373,8 +391,6 @@ def render_preview_png(
         ) from exc
     payload_for_template: dict[str, object] = dict(payload)
     payload_for_template.setdefault("alpha", bool(alpha))
-    payload_json = json.dumps(payload_for_template, ensure_ascii=False, default=str)
-    destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with sync_playwright() as driver:
             try:
@@ -385,50 +401,23 @@ def render_preview_png(
                     "'playwright install chromium': " + str(exc)
                 ) from exc
             try:
-                with browser.new_context(
-                    viewport={"width": int(width), "height": int(height)},
-                    device_scale_factor=1,
-                ) as context, context.new_page() as page:
+                with _open_template_page(
+                    browser, template, payload_for_template, width, height, alpha
+                ) as page:
                     try:
-                        page.goto(template.resolve().as_uri(), wait_until="load")
-                        has_init = bool(
-                            page.evaluate(
-                                "typeof window.__initTemplate === 'function'"
-                            )
-                        )
-                        has_render = bool(
-                            page.evaluate(
-                                "typeof window.__renderFrame === 'function'"
-                            )
-                        )
-                        if not has_init or not has_render:
-                            raise RenderTemplateError(
-                                "template sem o contrato JS obrigatório "
-                                "(__initTemplate/__renderFrame): " + str(template)
-                            )
-                        init_result = page.evaluate(
-                            "(json) => window.__initTemplate(JSON.parse(json))",
-                            payload_json,
-                        )
-                        if init_result is not True:
-                            raise RenderTemplateError(
-                                "__initTemplate não retornou true: " + str(template)
-                            )
                         page.evaluate(
                             "([i, n]) => window.__renderFrame(i, n)",
                             [int(float(sample_t) * 100), 101],
                         )
-                        page.screenshot(
-                            path=str(destination),
+                        png_bytes = page.screenshot(
                             type="png",
                             omit_background=bool(alpha),
                         )
-                    except RenderTemplateError:
-                        raise
                     except PlaywrightError as exc:
                         raise RenderTemplateError(
                             f"falha ao gerar preview de {template}: {exc}"
                         ) from exc
+                    write_bytes_atomic(destination, bytes(png_bytes))
             finally:
                 browser.close()
     except RenderTemplateError:
@@ -474,20 +463,136 @@ def _run_render_job(job_json: str) -> str:
     return result.model_dump_json()
 
 
+def _render_job_with_browser(browser: Any, job: RenderJob) -> MediaInfo:
+    """Renderiza um job reutilizando o Chromium do worker (novo contexto/página)."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    template = Path(job.template_path)
+    if not template.exists():
+        raise FileNotFoundError(f"template não encontrado: {template}")
+    total_frames = _validate_options(job.options)
+    effective_alpha = bool(job.options.alpha)
+    with _open_template_page(
+        browser,
+        template,
+        dict(job.payload),
+        job.options.width,
+        job.options.height,
+        effective_alpha,
+    ) as page:
+
+        def frame_pngs() -> Iterator[bytes]:
+            for index in range(total_frames):
+                try:
+                    page.evaluate(
+                        "([i, n]) => window.__renderFrame(i, n)",
+                        [index, total_frames],
+                    )
+                    png = page.screenshot(type="png", omit_background=effective_alpha)
+                except PlaywrightError as exc:
+                    raise RenderTemplateError(
+                        f"falha ao renderizar frame {index}: {exc}"
+                    ) from exc
+                yield bytes(png)
+
+        return encode_png_stream(
+            frame_pngs(),
+            Path(job.output_path),
+            fps=job.options.fps,
+            alpha=effective_alpha,
+            alpha_format=job.options.alpha_format,
+            encoder=job.options.encoder,
+        )
+
+
+def _run_render_chunk(chunk_json: str) -> str:
+    """Executa um chunk com UM Chromium por worker; top-level e picklable."""
+    raw_indexed = json.loads(chunk_json)
+    indexed: list[tuple[int, str]] = [
+        (int(pair[0]), str(pair[1])) for pair in raw_indexed
+    ]
+    results: list[tuple[int, str]] = []
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        sync_playwright = None  # type: ignore[assignment]
+    if sync_playwright is None:
+        for index, job_json in indexed:
+            job = RenderJob.model_validate_json(job_json)
+            failed = RenderJobResult(
+                job_id=job.job_id,
+                output_path=job.output_path,
+                error=(
+                    "RenderTemplateError: Playwright não instalado; "
+                    "instale com 'pip install playwright'"
+                ),
+            )
+            results.append((index, failed.model_dump_json()))
+        return json.dumps(results)
+    with sync_playwright() as driver:
+        try:
+            browser = driver.chromium.launch()
+        except Exception as exc:
+            for index, job_json in indexed:
+                job = RenderJob.model_validate_json(job_json)
+                failed = RenderJobResult(
+                    job_id=job.job_id,
+                    output_path=job.output_path,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                results.append((index, failed.model_dump_json()))
+            return json.dumps(results)
+        try:
+            for index, job_json in indexed:
+                job = RenderJob.model_validate_json(job_json)
+                try:
+                    info = _render_job_with_browser(browser, job)
+                    result = RenderJobResult(
+                        job_id=job.job_id, output_path=job.output_path, info=info
+                    )
+                except Exception as exc:
+                    result = RenderJobResult(
+                        job_id=job.job_id,
+                        output_path=job.output_path,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                results.append((index, result.model_dump_json()))
+        finally:
+            browser.close()
+    return json.dumps(results)
+
+
 def render_batch_parallel(
     jobs: Sequence[RenderJob], max_workers: int = 2
 ) -> list[RenderJobResult]:
-    """Renderiza jobs em paralelo por processo, preservando a ordem."""
+    """Renderiza jobs em paralelo (1 Chromium por worker), preservando a ordem."""
     if isinstance(max_workers, bool) or not (1 <= int(max_workers) <= 4):
         raise ValueError("max_workers deve estar entre 1 e 4")
     job_list = list(jobs)
+    if not job_list:
+        return []
     job_jsons = [job.model_dump_json() for job in job_list]
-    if int(max_workers) == 1 or len(job_list) <= 1:
-        json_results = [_run_render_job(job_json) for job_json in job_jsons]
+    worker_count = min(int(max_workers), len(job_list))
+    chunk_size = -(-len(job_list) // worker_count)
+    chunks: list[str] = []
+    for start in range(0, len(job_list), chunk_size):
+        indexed_chunk = [
+            [index, job_jsons[index]]
+            for index in range(start, min(start + chunk_size, len(job_list)))
+        ]
+        chunks.append(json.dumps(indexed_chunk))
+    if worker_count == 1:
+        chunk_results = [_run_render_chunk(chunk) for chunk in chunks]
     else:
-        with ProcessPoolExecutor(max_workers=int(max_workers)) as executor:
-            json_results = list(executor.map(_run_render_job, job_jsons))
-    return [RenderJobResult.model_validate_json(item) for item in json_results]
+        with ProcessPoolExecutor(max_workers=worker_count) as executor:
+            chunk_results = list(executor.map(_run_render_chunk, chunks))
+    by_index: dict[int, RenderJobResult] = {}
+    for chunk_result in chunk_results:
+        for index, result_json in json.loads(chunk_result):
+            by_index[int(index)] = RenderJobResult.model_validate_json(
+                str(result_json)
+            )
+    return [by_index[index] for index in range(len(job_list))]
 
 
 __all__ = [

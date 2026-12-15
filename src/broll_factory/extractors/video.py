@@ -14,12 +14,10 @@ from pydantic import BaseModel
 
 from broll_factory.media.ffmpeg import (
     FitMode,
-    MediaProcessingError,
     VideoEncoder,
     extract_middle_frame,
     normalize_video,
     probe_media,
-    require_binary,
 )
 from broll_factory.media.quality import evaluate_frame_quality, is_visual_duplicate
 
@@ -156,6 +154,75 @@ def download_video_section(
     if not lines:
         raise VideoExtractionError(
             "yt-dlp concluiu sem retornar o caminho do arquivo baixado"
+        )
+    return Path(lines[-1])
+
+
+def download_audio_section(
+    url: str,
+    output_dir: Path,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    cookies_file: Path | None = None,
+    cookies_from_browser: str | None = None,
+    js_runtime: str | None = None,
+    timeout: int = 600,
+) -> Path:
+    """Baixa (trecho de) áudio com ``yt_dlp -x``; DRY das pipelines SFX/música."""
+    target_url = str(url).strip()
+    if not target_url:
+        raise ValueError("url não pode ser vazia")
+    if (start_sec is None) != (end_sec is None):
+        raise ValueError("start_sec e end_sec devem ser informados juntos")
+    if start_sec is not None and end_sec is not None and (
+        start_sec < 0 or not start_sec < end_sec
+    ):
+        raise ValueError("esperado 0 <= start_sec < end_sec")
+    destination_dir = Path(output_dir)
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    auth_args = build_ytdlp_auth_args(cookies_file, cookies_from_browser, js_runtime)
+    cmd: list[str] = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "-x",
+        "--audio-format",
+        "wav",
+        *auth_args,
+    ]
+    if start_sec is not None and end_sec is not None:
+        cmd += [
+            "--download-sections",
+            f"*{start_sec}-{end_sec}",
+            "--force-keyframes-at-cuts",
+        ]
+    cmd += [
+        "-o",
+        str(destination_dir / "%(title).200B [%(id)s].%(ext)s"),
+        "--print",
+        "after_move:filepath",
+        target_url,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=int(timeout),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
+    if result.returncode != 0:
+        raise VideoExtractionError(
+            f"yt-dlp falhou (exit {result.returncode}): {_stderr_tail(result.stderr)}"
+        )
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise VideoExtractionError(
+            "yt-dlp concluiu sem retornar o caminho do áudio baixado"
         )
     return Path(lines[-1])
 
@@ -352,48 +419,6 @@ def _build_intervals(
     return intervals[:max_clips]
 
 
-def _cut_segment(
-    input_video: Path, segment_path: Path, start_sec: float, duration_sec: float
-) -> None:
-    ffmpeg = require_binary("ffmpeg")
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-y",
-        "-ss",
-        f"{start_sec:.3f}",
-        "-i",
-        str(input_video),
-        "-t",
-        f"{duration_sec:.3f}",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-pix_fmt",
-        "yuv420p",
-        str(segment_path),
-    ]
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=600,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise MediaProcessingError(f"falha ao recortar segmento: {exc}") from exc
-    if result.returncode != 0:
-        raise MediaProcessingError(
-            f"ffmpeg falhou ao recortar segmento "
-            f"(exit {result.returncode}): {_stderr_tail(result.stderr)}"
-        )
-
-
 def slice_video_into_brolls(
     input_video: Path,
     output_dir: Path,
@@ -435,20 +460,21 @@ def slice_video_into_brolls(
         duration = end_sec - start_sec
         if duration <= 0:
             continue
-        segment_path = destination_dir / f".segment_{index:03d}.tmp.mp4"
         output_path = destination_dir / f"clip_{index:03d}.mp4"
-        try:
-            _cut_segment(source, segment_path, float(start_sec), float(duration))
-            normalize_video(
-                segment_path, output_path, encoder=encoder, fit_mode=fit_mode
-            )
-        finally:
-            with contextlib.suppress(OSError):
-                segment_path.unlink(missing_ok=True)
+        normalize_video(
+            source,
+            output_path,
+            encoder=encoder,
+            fit_mode=fit_mode,
+            start_sec=float(start_sec),
+            duration_sec=float(duration),
+        )
         if filter_quality:
             thumb_path = destination_dir / f".clip_{index:03d}.quality.png"
             try:
-                extract_middle_frame(output_path, thumb_path)
+                extract_middle_frame(
+                    output_path, thumb_path, duration_sec=float(duration)
+                )
                 quality = evaluate_frame_quality(
                     thumb_path,
                     min_luma=float(min_luma),
@@ -473,6 +499,7 @@ def slice_video_into_brolls(
 __all__ = [
     "DiscoveredVideo",
     "VideoExtractionError",
+    "download_audio_section",
     "download_video_section",
     "search_youtube_urls",
     "slice_video_into_brolls",

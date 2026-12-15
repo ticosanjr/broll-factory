@@ -120,6 +120,31 @@ def test_request_with_retry_timeout_then_200() -> None:
     assert state["calls"] == 2
 
 
+def test_request_with_retry_respects_retry_after_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(float(seconds))
+
+    monkeypatch.setattr("time.sleep", fake_sleep)
+    state = {"calls": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return httpx.Response(503, headers={"Retry-After": "30"})
+        return httpx.Response(200, text="ok")
+
+    client = build_http_client(transport=httpx.MockTransport(handler))
+    response = request_with_retry(
+        client, "https://example.com/x", retry_delays=(0.4,)
+    )
+    assert response.status_code == 200
+    assert sleeps == [5.0]
+
+
 def test_rate_limit_breaker_opens_on_third_429() -> None:
     breaker = RateLimitBreaker()
     assert breaker.record_rate_limit("prov") is False
@@ -176,6 +201,58 @@ def test_download_with_limit_success(tmp_path: Path) -> None:
     )
     assert total == len(payload)
     assert dest.read_bytes() == payload
+
+
+def test_download_with_limit_retries_on_503(tmp_path: Path) -> None:
+    payload = b"payload-after-retry"
+    state = {"gets": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(
+                200, headers={"Content-Length": str(len(payload))}
+            )
+        state["gets"] += 1
+        if state["gets"] == 1:
+            return httpx.Response(503, text="busy")
+        return httpx.Response(200, content=payload)
+
+    client = build_http_client(transport=httpx.MockTransport(handler))
+    dest = tmp_path / "file.bin"
+    total = download_with_limit(
+        client,
+        "https://example.com/flaky",
+        dest,
+        max_bytes=100,
+        retry_delays=(0.0, 0.0),
+    )
+    assert total == len(payload)
+    assert dest.read_bytes() == payload
+    assert state["gets"] == 2
+    assert [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_download_with_limit_no_retry_when_too_large(tmp_path: Path) -> None:
+    state = {"gets": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(200, headers={"Content-Length": "5"})
+        state["gets"] += 1
+        return httpx.Response(200, content=b"x" * 100)
+
+    client = build_http_client(transport=httpx.MockTransport(handler))
+    dest = tmp_path / "file.bin"
+    with pytest.raises(DownloadTooLargeError):
+        download_with_limit(
+            client,
+            "https://example.com/big",
+            dest,
+            max_bytes=10,
+            retry_delays=(0.0, 0.0),
+        )
+    assert state["gets"] == 1
+    assert not dest.exists()
 
 
 def test_clean_source_url_cases() -> None:

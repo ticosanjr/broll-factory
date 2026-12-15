@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from broll_factory.db import normalize_tag
+from broll_factory.media.ffmpeg import FitMode
 from broll_factory.pipeline.ingest import IngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 
@@ -43,9 +44,13 @@ class JobManager:
         pipeline: IngestPipeline,
         sfx_pipeline: SfxIngestPipeline | None = None,
         max_workers: int = 2,
+        max_history: int = 200,
     ) -> None:
         if isinstance(max_workers, bool) or not (1 <= int(max_workers) <= 4):
             raise ValueError("max_workers deve estar entre 1 e 4")
+        if isinstance(max_history, bool) or int(max_history) < 1:
+            raise ValueError("max_history deve ser >= 1")
+        self.max_history = int(max_history)
         self.pipeline = pipeline
         self.sfx_pipeline = sfx_pipeline
         self._executor = ThreadPoolExecutor(
@@ -68,7 +73,23 @@ class JobManager:
         )
         with self._lock:
             self._jobs[record.job_id] = record
+            self._prune_history_locked()
         return record
+
+    def _prune_history_locked(self) -> None:
+        """Remove jobs finalizados mais antigos além de ``max_history`` (lock preso)."""
+        while len(self._jobs) > self.max_history:
+            oldest_finished = next(
+                (
+                    job_id
+                    for job_id, job in self._jobs.items()
+                    if job.status in ("completed", "failed")
+                ),
+                None,
+            )
+            if oldest_finished is None:
+                return
+            del self._jobs[oldest_finished]
 
     def _snapshot(self, record: JobRecord) -> JobRecord:
         with self._lock:
@@ -113,6 +134,7 @@ class JobManager:
                 current.progress_pct = round(
                     (current.completed / current.total) * 100.0, 1
                 )
+            self._prune_history_locked()
 
     # -- submissões -----------------------------------------------------------
 
@@ -122,6 +144,7 @@ class JobManager:
         extra_tags: Sequence[str] = (),
         alpha: bool = False,
         include_ken_burns: bool = False,
+        fit_mode: FitMode = "auto",
     ) -> JobRecord:
         url_list = [str(url) for url in urls]
         if not url_list:
@@ -135,6 +158,7 @@ class JobManager:
             validated_tags,
             bool(alpha),
             bool(include_ken_burns),
+            fit_mode,
         )
         return self._snapshot(record)
 
@@ -145,6 +169,7 @@ class JobManager:
         extra_tags: list[str],
         alpha: bool,
         include_ken_burns: bool,
+        fit_mode: FitMode = "auto",
     ) -> None:
         self._set_running(job_id)
         try:
@@ -155,6 +180,7 @@ class JobManager:
                         extra_tags=extra_tags,
                         alpha=alpha,
                         include_ken_burns=include_ken_burns,
+                        fit_mode=fit_mode,
                     )
                     self._advance(
                         job_id,
@@ -175,6 +201,7 @@ class JobManager:
         entity_slug: str,
         max_clips: int = 30,
         auto_approve: bool = False,
+        fit_mode: FitMode = "auto",
     ) -> JobRecord:
         normalize_tag(f"ent:{entity_slug}")
         record = self._new_job("slice_entity", 1)
@@ -185,6 +212,7 @@ class JobManager:
             str(entity_slug),
             int(max_clips),
             bool(auto_approve),
+            fit_mode,
         )
         return self._snapshot(record)
 
@@ -195,6 +223,7 @@ class JobManager:
         entity_slug: str,
         max_clips: int,
         auto_approve: bool,
+        fit_mode: FitMode = "auto",
     ) -> None:
         self._set_running(job_id)
         try:
@@ -203,6 +232,7 @@ class JobManager:
                 entity_slug,
                 max_clips=max_clips,
                 auto_approve=auto_approve,
+                fit_mode=fit_mode,
             )
             self._advance(
                 job_id, created_ids=[int(record.id) for record in records]
@@ -212,6 +242,8 @@ class JobManager:
                 job_id,
                 error=(url_or_path, type(exc).__name__, str(exc)),
             )
+            self._finish(job_id, "failed")
+            return
         self._finish(job_id, "completed")
 
     def submit_ingest_sfx_folder(
@@ -265,31 +297,47 @@ class JobManager:
         self._set_running(job_id)
         assert self.sfx_pipeline is not None
         try:
-            report = self.sfx_pipeline.ingest_folder(
-                folder,
-                extra_tags=extra_tags,
-                auto_approve=auto_approve,
-                recursive=recursive,
-            )
-            with self._lock:
-                current = self._jobs.get(job_id)
-                if current is not None:
-                    current.created_ids.extend(
-                        int(record.id) for record in report.created
-                    )
-                    current.errors.extend(report.errors)
-                    current.completed = int(total_files)
-                    current.total = int(total_files) if total_files else current.total
-                    current.progress_pct = 100.0
+            from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
+
+            if recursive:
+                candidates = sorted(folder.rglob("*"), key=lambda item: str(item))
+            else:
+                candidates = sorted(folder.iterdir(), key=lambda item: str(item))
+            files = [
+                candidate
+                for candidate in candidates
+                if candidate.is_file()
+                and candidate.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
+            ]
         except Exception as exc:
             self._advance(
                 job_id, error=(str(folder), type(exc).__name__, str(exc))
             )
+            self._finish(job_id, "failed")
+            return
+        if not files:
             with self._lock:
                 current = self._jobs.get(job_id)
                 if current is not None:
-                    current.completed = current.total
+                    current.total = 0
+                    current.completed = 0
                     current.progress_pct = 100.0
+            self._finish(job_id, "completed")
+            return
+        _ = total_files  # contagem do submit; o loop avança por arquivo real
+        for file_path in files:
+            try:
+                record = self.sfx_pipeline.ingest_file(
+                    file_path,
+                    extra_tags=extra_tags,
+                    auto_approve=auto_approve,
+                )
+                self._advance(job_id, created_ids=[int(record.id)])
+            except Exception as exc:
+                self._advance(
+                    job_id,
+                    error=(str(file_path), type(exc).__name__, str(exc)),
+                )
         self._finish(job_id, "completed")
 
     # -- consulta / ciclo de vida -----------------------------------------------

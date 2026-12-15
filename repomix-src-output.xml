@@ -33,7 +33,7 @@ The content is organized as follows:
 - Some files may have been excluded based on .gitignore rules and Repomix's configuration
 - Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
 - Only files matching these patterns are included: src/**/*, pyproject.toml
-- Files matching these patterns are excluded: .venv, data, dist, *.mp4, *.webm, *.db, *.mov, *.wav, *.mp3, *.ogg, *.flac, *.fcpxml, __pycache__, *.pyc, .pytest_cache, .mypy_cache, .ruff_cache, repomix-output.xml, .git
+- Files matching these patterns are excluded: .venv, data, dist, *.mp4, *.webm, *.db, *.mov, *.wav, *.mp3, *.ogg, *.flac, *.fcpxml, __pycache__, *.pyc, .pytest_cache, .mypy_cache, .ruff_cache, repomix-output.xml, repomix-src-output.xml, .git
 - Files matching patterns in .gitignore are excluded
 - Files matching default ignore patterns are excluded
 - Files are sorted by Git change count (files with more changes are at the bottom)
@@ -227,10 +227,14 @@ This section contains the contents of the repository's files.
   function activeAsset() { return state.assets[state.activeIndex] || null; }
 
   function setActive(index) {
+    var previousAsset = activeAsset();
+    var previousId = previousAsset ? previousAsset.id : null;
     state.activeIndex = Math.max(0, Math.min(index, Math.max(0, state.assets.length - 1)));
-    renderQueue();
+    queueEl.querySelectorAll(".card").forEach(function (node, i) {
+      node.classList.toggle("active", i === state.activeIndex);
+    });
     var asset = activeAsset();
-    if (asset) { tagsInput.value = (asset.tags || []).join(", "); }
+    if (asset && asset.id !== previousId) { tagsInput.value = (asset.tags || []).join(", "); }
   }
 
   async function act(assetId, action, query, method) {
@@ -299,13 +303,22 @@ This section contains the contents of the repository's files.
       video.playsInline = true;
       video.setAttribute("muted", "");
       video.setAttribute("playsinline", "");
-      card.addEventListener("mouseenter", function () { setActive(index); playCardMedia(card); });
       card.addEventListener("mouseleave", function () { video.pause(); });
       card.addEventListener("focusin", function () { setActive(index); playCardMedia(card); });
       card.appendChild(video);
     }
-    card.addEventListener("mouseenter", function () { setActive(index); });
-    card.addEventListener("click", function () { setActive(index); });
+    card.addEventListener("mouseenter", function () {
+      setActive(index);
+      if (asset.media_type !== "sfx" && asset.media_type !== "music") { playCardMedia(card); }
+    });
+    card.addEventListener("click", function (event) {
+      var tag = event.target && event.target.tagName ? event.target.tagName : "";
+      if (["INPUT", "BUTTON", "A", "AUDIO", "VIDEO"].indexOf(tag) !== -1) {
+        setActive(index);
+        return;
+      }
+      setActive(index);
+    });
 
     var meta = el("div", "meta");
     var titleText = ["#" + asset.id, asset.title || asset.source_type || "", formatBadge(asset)]
@@ -507,9 +520,16 @@ This section contains the contents of the repository's files.
     var form = new FormData();
     form.append("file", file);
     form.append("tags", $("upload-tags").value);
-    if (endpoint === "/api/upload/media") { form.append("ken_burns", "true"); }
+    if (endpoint === "/api/upload/media") {
+      form.append("ken_burns", "true");
+      var fitSelect = $("upload-fit-mode");
+      if (fitSelect && fitSelect.value) { form.append("fit_mode", fitSelect.value); }
+      var motionSelect = $("upload-motion");
+      if (motionSelect && motionSelect.value) { form.append("motion", motionSelect.value); }
+    }
     if (endpoint === "/api/upload/music") {
-      form.append("bpm", $("upload-music-bpm").value || "");
+      var bpmVal = $("upload-music-bpm").value || "";
+      if (bpmVal.trim() !== "") { form.append("bpm", bpmVal); }
     }
     try {
       var response = await apiFetch(endpoint, { method: "POST", body: form });
@@ -562,6 +582,8 @@ This section contains the contents of the repository's files.
     };
   }
 
+  var lastPreviewObjectUrl = null;
+
   var manualPreviewBtn = $("manual-preview-btn");
   if (manualPreviewBtn) {
     manualPreviewBtn.addEventListener("click", async function () {
@@ -574,7 +596,9 @@ This section contains the contents of the repository's files.
         });
         var blob = await response.blob();
         var img = $("manual-preview-img");
-        img.src = URL.createObjectURL(blob);
+        if (lastPreviewObjectUrl) { URL.revokeObjectURL(lastPreviewObjectUrl); }
+        lastPreviewObjectUrl = URL.createObjectURL(blob);
+        img.src = lastPreviewObjectUrl;
         img.style.display = "block";
         reportEl.textContent = "Preview gerado.";
       } catch (e) { reportEl.textContent = "Erro no preview: " + e.message; }
@@ -685,6 +709,18 @@ This section contains the contents of the repository's files.
     keyInput.placeholder = "Tom (ex.: Am)";
     card.appendChild(keyInput);
 
+    var creatorInput = document.createElement("input");
+    creatorInput.type = "text";
+    creatorInput.value = asset.creator || "";
+    creatorInput.placeholder = "Creator (@handle)";
+    card.appendChild(creatorInput);
+
+    var licenseInput = document.createElement("input");
+    licenseInput.type = "text";
+    licenseInput.value = asset.license || "";
+    licenseInput.placeholder = "Licença (ex.: cc-by)";
+    card.appendChild(licenseInput);
+
     addBadges(card, asset);
     tagChips(card, asset.tags);
 
@@ -693,7 +729,13 @@ This section contains the contents of the repository's files.
     saveBtn.type = "button";
     saveBtn.addEventListener("click", async function () {
       try {
-        var body = { title: titleInput.value, description: descInput.value, musical_key: keyInput.value };
+        var body = {
+          title: titleInput.value,
+          description: descInput.value,
+          musical_key: keyInput.value,
+          creator: creatorInput.value,
+          license: licenseInput.value
+        };
         if (bpmInput.value !== "") { body.bpm = Number(bpmInput.value); }
         await apiFetch("/api/assets/" + asset.id, {
           method: "PATCH",
@@ -735,7 +777,13 @@ This section contains the contents of the repository's files.
     if (mediaType) { params.set("media_type", mediaType); }
     if (status) { params.set("status", status); }
     var tagText = $("gallery-tag").value.trim();
-    if (tagText) { params.set("tags", parseTags(tagText)[0] || tagText); }
+    if (tagText) {
+      parseTags(tagText).forEach(function (tag) { params.append("tags", tag); });
+    }
+    var orientationInput = $("gallery-orientation");
+    if (orientationInput && orientationInput.value && orientationInput.value !== "any") {
+      params.set("orientation", orientationInput.value);
+    }
     var q = $("gallery-q").value.trim();
     if (q) { params.set("q", q); }
     params.set("sort_by", $("gallery-sort").value);
@@ -820,6 +868,27 @@ This section contains the contents of the repository's files.
           box.appendChild(img);
           var score = typeof hit.score === "number" ? hit.score : 0;
           box.appendChild(el("div", null, "#" + assetId + " · score " + score.toFixed(3)));
+          var hitPath = (hit.asset && hit.asset.file_path) || hit.file_path || "";
+          var copyHitBtn = el("button", "secondary", "Copiar caminho");
+          copyHitBtn.type = "button";
+          copyHitBtn.addEventListener("click", async function () {
+            try {
+              await navigator.clipboard.writeText(String(hitPath));
+              toast("Caminho copiado.");
+            } catch (e) { toast("Caminho: " + hitPath); }
+          });
+          var downloadHitBtn = el("button", "secondary", "Baixar");
+          downloadHitBtn.type = "button";
+          downloadHitBtn.addEventListener("click", function () {
+            var anchor = document.createElement("a");
+            anchor.href = mediaUrl("media", assetId);
+            anchor.download = "";
+            document.body.appendChild(anchor);
+            anchor.click();
+            anchor.remove();
+          });
+          box.appendChild(copyHitBtn);
+          box.appendChild(downloadHitBtn);
           resultsEl.appendChild(box);
         });
       } catch (e) { toast(e.message); }
@@ -876,6 +945,16 @@ This section contains the contents of the repository's files.
         });
         var job = await response.json();
         pollJob(job.job_id, { wrap: $("slice-progress-wrap"), bar: $("slice-progress-bar"), label: $("slice-progress-label") }, async function (current) {
+          var jobErrors = current.errors || [];
+          if (current.status === "failed" || jobErrors.length > 0) {
+            var firstError = jobErrors.length ? String(jobErrors[0]) : "erro desconhecido";
+            var message = "Fatiamento falhou (" + jobErrors.length + " erro(s)): " + firstError;
+            toast(message);
+            var label = $("slice-progress-label");
+            if (label) { label.textContent = message; }
+            await loadQueue();
+            return;
+          }
           toast("Fatiamento concluído: " + (current.created_ids || []).length + " clipes.");
           await loadQueue();
         });
@@ -1030,6 +1109,8 @@ This section contains the contents of the repository's files.
       if (help) { help.hidden = !help.hidden; }
       return;
     }
+    var inboxPanel = $("tab-inbox");
+    if (!inboxPanel || !inboxPanel.classList.contains("active")) { return; }
     var asset = activeAsset();
     if (!asset) { return; }
     if (event.code === "Space" && (asset.media_type === "sfx" || asset.media_type === "music")) {
@@ -1754,6 +1835,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from broll_factory.db import normalize_tag
+from broll_factory.media.ffmpeg import FitMode
 from broll_factory.pipeline.ingest import IngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 
@@ -1784,9 +1866,13 @@ class JobManager:
         pipeline: IngestPipeline,
         sfx_pipeline: SfxIngestPipeline | None = None,
         max_workers: int = 2,
+        max_history: int = 200,
     ) -> None:
         if isinstance(max_workers, bool) or not (1 <= int(max_workers) <= 4):
             raise ValueError("max_workers deve estar entre 1 e 4")
+        if isinstance(max_history, bool) or int(max_history) < 1:
+            raise ValueError("max_history deve ser >= 1")
+        self.max_history = int(max_history)
         self.pipeline = pipeline
         self.sfx_pipeline = sfx_pipeline
         self._executor = ThreadPoolExecutor(
@@ -1809,7 +1895,23 @@ class JobManager:
         )
         with self._lock:
             self._jobs[record.job_id] = record
+            self._prune_history_locked()
         return record
+
+    def _prune_history_locked(self) -> None:
+        """Remove jobs finalizados mais antigos além de ``max_history`` (lock preso)."""
+        while len(self._jobs) > self.max_history:
+            oldest_finished = next(
+                (
+                    job_id
+                    for job_id, job in self._jobs.items()
+                    if job.status in ("completed", "failed")
+                ),
+                None,
+            )
+            if oldest_finished is None:
+                return
+            del self._jobs[oldest_finished]
 
     def _snapshot(self, record: JobRecord) -> JobRecord:
         with self._lock:
@@ -1854,6 +1956,7 @@ class JobManager:
                 current.progress_pct = round(
                     (current.completed / current.total) * 100.0, 1
                 )
+            self._prune_history_locked()
 
     # -- submissões -----------------------------------------------------------
 
@@ -1863,6 +1966,7 @@ class JobManager:
         extra_tags: Sequence[str] = (),
         alpha: bool = False,
         include_ken_burns: bool = False,
+        fit_mode: FitMode = "auto",
     ) -> JobRecord:
         url_list = [str(url) for url in urls]
         if not url_list:
@@ -1876,6 +1980,7 @@ class JobManager:
             validated_tags,
             bool(alpha),
             bool(include_ken_burns),
+            fit_mode,
         )
         return self._snapshot(record)
 
@@ -1886,6 +1991,7 @@ class JobManager:
         extra_tags: list[str],
         alpha: bool,
         include_ken_burns: bool,
+        fit_mode: FitMode = "auto",
     ) -> None:
         self._set_running(job_id)
         try:
@@ -1896,6 +2002,7 @@ class JobManager:
                         extra_tags=extra_tags,
                         alpha=alpha,
                         include_ken_burns=include_ken_burns,
+                        fit_mode=fit_mode,
                     )
                     self._advance(
                         job_id,
@@ -1916,6 +2023,7 @@ class JobManager:
         entity_slug: str,
         max_clips: int = 30,
         auto_approve: bool = False,
+        fit_mode: FitMode = "auto",
     ) -> JobRecord:
         normalize_tag(f"ent:{entity_slug}")
         record = self._new_job("slice_entity", 1)
@@ -1926,6 +2034,7 @@ class JobManager:
             str(entity_slug),
             int(max_clips),
             bool(auto_approve),
+            fit_mode,
         )
         return self._snapshot(record)
 
@@ -1936,6 +2045,7 @@ class JobManager:
         entity_slug: str,
         max_clips: int,
         auto_approve: bool,
+        fit_mode: FitMode = "auto",
     ) -> None:
         self._set_running(job_id)
         try:
@@ -1944,6 +2054,7 @@ class JobManager:
                 entity_slug,
                 max_clips=max_clips,
                 auto_approve=auto_approve,
+                fit_mode=fit_mode,
             )
             self._advance(
                 job_id, created_ids=[int(record.id) for record in records]
@@ -1953,6 +2064,8 @@ class JobManager:
                 job_id,
                 error=(url_or_path, type(exc).__name__, str(exc)),
             )
+            self._finish(job_id, "failed")
+            return
         self._finish(job_id, "completed")
 
     def submit_ingest_sfx_folder(
@@ -2006,31 +2119,47 @@ class JobManager:
         self._set_running(job_id)
         assert self.sfx_pipeline is not None
         try:
-            report = self.sfx_pipeline.ingest_folder(
-                folder,
-                extra_tags=extra_tags,
-                auto_approve=auto_approve,
-                recursive=recursive,
-            )
-            with self._lock:
-                current = self._jobs.get(job_id)
-                if current is not None:
-                    current.created_ids.extend(
-                        int(record.id) for record in report.created
-                    )
-                    current.errors.extend(report.errors)
-                    current.completed = int(total_files)
-                    current.total = int(total_files) if total_files else current.total
-                    current.progress_pct = 100.0
+            from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
+
+            if recursive:
+                candidates = sorted(folder.rglob("*"), key=lambda item: str(item))
+            else:
+                candidates = sorted(folder.iterdir(), key=lambda item: str(item))
+            files = [
+                candidate
+                for candidate in candidates
+                if candidate.is_file()
+                and candidate.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
+            ]
         except Exception as exc:
             self._advance(
                 job_id, error=(str(folder), type(exc).__name__, str(exc))
             )
+            self._finish(job_id, "failed")
+            return
+        if not files:
             with self._lock:
                 current = self._jobs.get(job_id)
                 if current is not None:
-                    current.completed = current.total
+                    current.total = 0
+                    current.completed = 0
                     current.progress_pct = 100.0
+            self._finish(job_id, "completed")
+            return
+        _ = total_files  # contagem do submit; o loop avança por arquivo real
+        for file_path in files:
+            try:
+                record = self.sfx_pipeline.ingest_file(
+                    file_path,
+                    extra_tags=extra_tags,
+                    auto_approve=auto_approve,
+                )
+                self._advance(job_id, created_ids=[int(record.id)])
+            except Exception as exc:
+                self._advance(
+                    job_id,
+                    error=(str(file_path), type(exc).__name__, str(exc)),
+                )
         self._finish(job_id, "completed")
 
     # -- consulta / ciclo de vida -----------------------------------------------
@@ -2175,6 +2304,7 @@ __all__ = [
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -2237,6 +2367,21 @@ def build_http_client(
     )
 
 
+def _retry_delay_for(
+    response: httpx.Response, fallback: float, max_retry_after: float = 5.0
+) -> float:
+    """Delay de retry: respeita ``Retry-After`` numérico positivo (teto 5s)."""
+    raw = response.headers.get("retry-after")
+    if raw is not None:
+        try:
+            value = float(raw)
+        except ValueError:
+            return float(fallback)
+        if math.isfinite(value) and value > 0:
+            return min(value, float(max_retry_after))
+    return float(fallback)
+
+
 def request_with_retry(
     client: httpx.Client,
     url: str,
@@ -2265,7 +2410,7 @@ def request_with_retry(
             time.sleep(delays[attempt])
             continue
         if response.status_code in RETRY_STATUS_CODES and attempt < len(delays):
-            time.sleep(delays[attempt])
+            time.sleep(_retry_delay_for(response, delays[attempt]))
             continue
         return response
     raise RuntimeError("request_with_retry sem resposta")  # pragma: no cover
@@ -2278,8 +2423,13 @@ def download_with_limit(
     *,
     max_bytes: int = MAX_DOWNLOAD_BYTES,
     timeout: float = 60.0,
+    retry_delays: Sequence[float] | None = None,
 ) -> int:
-    """Baixa ``url`` para ``dest`` abortando acima de ``max_bytes`` (sem parcial)."""
+    """Baixa ``url`` para ``dest`` abortando acima de ``max_bytes`` (sem parcial).
+
+    Retry (com ``Retry-After``) em timeout/429/5xx limpando o temporário entre
+    tentativas; exceder ``max_bytes`` aborta sem retry.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         head = client.head(url, timeout=timeout)
@@ -2295,25 +2445,46 @@ def download_with_limit(
         raise
     except (httpx.HTTPError, ValueError):
         pass
-    tmp = dest.parent / f".{dest.name}.{uuid4().hex}.tmp"
-    total = 0
-    try:
-        with client.stream("GET", url, timeout=timeout) as response:
-            response.raise_for_status()
-            with tmp.open("wb") as handle:
-                for chunk in response.iter_bytes():
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > int(max_bytes):
-                        raise DownloadTooLargeError(
-                            f"download excede o limite de {max_bytes} bytes: {url}"
-                        )
-                    handle.write(chunk)
-        os.replace(tmp, dest)
-        return total
-    finally:
-        tmp.unlink(missing_ok=True)
+    delays: tuple[float, ...] = (
+        RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
+    )
+    for attempt in range(len(delays) + 1):
+        tmp = dest.parent / f".{dest.name}.{uuid4().hex}.tmp"
+        total = 0
+        retry_delay: float | None = None
+        try:
+            with client.stream("GET", url, timeout=timeout) as response:
+                if (
+                    response.status_code in RETRY_STATUS_CODES
+                    and attempt < len(delays)
+                ):
+                    retry_delay = _retry_delay_for(response, delays[attempt])
+                else:
+                    response.raise_for_status()
+                    with tmp.open("wb") as handle:
+                        for chunk in response.iter_bytes():
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > int(max_bytes):
+                                raise DownloadTooLargeError(
+                                    f"download excede o limite de {max_bytes} bytes: {url}"
+                                )
+                            handle.write(chunk)
+                    os.replace(tmp, dest)
+                    return total
+        except httpx.TimeoutException:
+            tmp.unlink(missing_ok=True)
+            if attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+            continue
+        finally:
+            tmp.unlink(missing_ok=True)
+        if retry_delay is not None:
+            time.sleep(retry_delay)
+            continue
+    raise RuntimeError("download_with_limit sem resposta")  # pragma: no cover
 
 
 def clean_source_url(value: object) -> str:
@@ -2424,6 +2595,7 @@ from broll_factory.extractors.video import (
     DiscoveredVideo,
     VideoExtractionError,
     build_ytdlp_auth_args,
+    download_audio_section,
     download_video_section,
     search_youtube_urls,
     slice_video_into_brolls,
@@ -2451,6 +2623,7 @@ __all__ = [
     "build_ytdlp_auth_args",
     "capture_website",
     "capture_website_fullpage",
+    "download_audio_section",
     "download_image_as_data_uri",
     "download_video_section",
     "extract_large_images",
@@ -2469,15 +2642,13 @@ from __future__ import annotations
 import contextlib
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
 from broll_factory.config import Settings
 from broll_factory.db import AssetCreate, AssetRecord, AssetRepository, normalize_tag
-from broll_factory.extractors.video import VideoExtractionError, build_ytdlp_auth_args
+from broll_factory.extractors.video import download_audio_section
 from broll_factory.http_utils import clean_source_url
 from broll_factory.io_utils import move_atomic
 from broll_factory.media.audio import (
@@ -2690,58 +2861,16 @@ class MusicIngestPipeline:
         tmp_root.mkdir(parents=True, exist_ok=True)
         work_dir = Path(tempfile.mkdtemp(prefix="music-url-", dir=str(tmp_root)))
         try:
-            auth_args = build_ytdlp_auth_args(
-                self.settings.ytdlp_cookies_file,
-                self.settings.ytdlp_cookies_from_browser,
-                self.settings.ytdlp_js_runtime,
-            )
-            cmd: list[str] = [
-                sys.executable,
-                "-m",
-                "yt_dlp",
-                "-x",
-                "--audio-format",
-                "wav",
-                *auth_args,
-            ]
-            if start_sec is not None and end_sec is not None:
-                cmd += [
-                    "--download-sections",
-                    f"*{start_sec}-{end_sec}",
-                    "--force-keyframes-at-cuts",
-                ]
-            cmd += [
-                "-o",
-                str(work_dir / "%(title).200B [%(id)s].%(ext)s"),
-                "--print",
-                "after_move:filepath",
+            downloaded = download_audio_section(
                 target_url,
-            ]
-            try:
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    timeout=900,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
-            if result.returncode != 0:
-                detail = result.stderr.strip()[-4000:]
-                raise VideoExtractionError(
-                    f"yt-dlp falhou (exit {result.returncode}): {detail}"
-                )
-            lines = [
-                line.strip() for line in result.stdout.splitlines() if line.strip()
-            ]
-            if not lines:
-                raise VideoExtractionError(
-                    "yt-dlp concluiu sem retornar o caminho do áudio baixado"
-                )
-            downloaded = Path(lines[-1])
+                work_dir,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                cookies_file=self.settings.ytdlp_cookies_file,
+                cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
+                js_runtime=self.settings.ytdlp_js_runtime,
+                timeout=900,
+            )
             return self.ingest_file(
                 downloaded,
                 title=title,
@@ -2856,9 +2985,6 @@ __all__ = [
   var markEl = null;
   var cameraPreset = "zoom_in";
   var Common = window.__BrollCommon;
-  var clamp01 = Common.clamp01;
-  var easeOutBack = Common.easeOutBack;
-  var easeInOut = Common.easeInOut;
   var el = Common.el;
   var waitForImages = Common.waitForImages;
 
@@ -2991,11 +3117,7 @@ __all__ = [
   var markEl = null;
   var cameraPreset = "zoom_in";
   var Common = window.__BrollCommon;
-  var clamp01 = Common.clamp01;
-  var easeOutBack = Common.easeOutBack;
-  var easeInOut = Common.easeInOut;
   var el = Common.el;
-  var waitForImages = Common.waitForImages;
 
 
 
@@ -3104,16 +3226,18 @@ __all__ = [
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import mimetypes
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-import httpx
 from pydantic import BaseModel
 
+from broll_factory.extractors.tweet import download_image_as_data_uri
+from broll_factory.io_utils import write_bytes_atomic
 from broll_factory.media.ffmpeg import (
     AlphaFormat,
     MediaInfo,
@@ -3235,21 +3359,65 @@ def _ensure_data_uri(value: str | None) -> str | None:
     if uri.startswith("data:"):
         return uri
     if uri.startswith(("http://", "https://")):
-        try:
-            response = httpx.get(uri, timeout=10.0, follow_redirects=True)
-            response.raise_for_status()
-            content_type = response.headers.get("content-type", "")
-            mime = content_type.split(";")[0].strip()
-            if not mime.startswith("image/"):
-                return None
-            encoded = base64.b64encode(response.content).decode("ascii")
-            return f"data:{mime};base64,{encoded}"
-        except Exception:  # avatar/mídia opcional: falha não bloqueia o render
-            return None
+        # download_image_as_data_uri: User-Agent + limite de 10MB em stream.
+        return download_image_as_data_uri(uri)
     local = Path(uri)
     if local.exists():
         return _data_uri_for_file(local)
     return uri
+
+
+@contextlib.contextmanager
+def _open_template_page(
+    browser: Any,
+    template: Path,
+    payload: dict[str, object],
+    width: int,
+    height: int,
+    alpha: bool,
+) -> Iterator[Any]:
+    """Abre página do template já inicializada (contexto novo por chamada)."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    payload_for_template: dict[str, object] = dict(payload)
+    payload_for_template.setdefault("alpha", bool(alpha))
+    payload_json = json.dumps(payload_for_template, ensure_ascii=False, default=str)
+    context = browser.new_context(
+        viewport={"width": int(width), "height": int(height)},
+        device_scale_factor=1,
+    )
+    page = context.new_page()
+    try:
+        try:
+            page.goto(template.resolve().as_uri(), wait_until="load")
+            has_init = bool(
+                page.evaluate("typeof window.__initTemplate === 'function'")
+            )
+            has_render = bool(
+                page.evaluate("typeof window.__renderFrame === 'function'")
+            )
+            if not has_init or not has_render:
+                raise RenderTemplateError(
+                    "template sem o contrato JS obrigatório "
+                    "(__initTemplate/__renderFrame): " + str(template)
+                )
+            init_result = page.evaluate(
+                "(json) => window.__initTemplate(JSON.parse(json))",
+                payload_json,
+            )
+        except RenderTemplateError:
+            raise
+        except PlaywrightError as exc:
+            raise RenderTemplateError(
+                f"falha ao carregar/inicializar template: {exc}"
+            ) from exc
+        if init_result is not True:
+            raise RenderTemplateError(
+                "__initTemplate não retornou true: " + str(template)
+            )
+        yield page
+    finally:
+        context.close()
 
 
 def render_html_template(
@@ -3277,7 +3445,6 @@ def render_html_template(
 
     payload_for_template: dict[str, object] = dict(payload)
     payload_for_template.setdefault("alpha", effective_alpha)
-    payload_json = json.dumps(payload_for_template, ensure_ascii=False, default=str)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -3290,41 +3457,14 @@ def render_html_template(
                     "'playwright install chromium': " + str(exc)
                 ) from exc
             try:
-                with browser.new_context(
-                    viewport={"width": options.width, "height": options.height},
-                    device_scale_factor=1,
-                ) as context, context.new_page() as page:
-                    try:
-                        page.goto(template.resolve().as_uri(), wait_until="load")
-                        has_init = bool(
-                            page.evaluate(
-                                "typeof window.__initTemplate === 'function'"
-                            )
-                        )
-                        has_render = bool(
-                            page.evaluate(
-                                "typeof window.__renderFrame === 'function'"
-                            )
-                        )
-                        if not has_init or not has_render:
-                            raise RenderTemplateError(
-                                "template sem o contrato JS obrigatório "
-                                "(__initTemplate/__renderFrame): " + str(template)
-                            )
-                        init_result = page.evaluate(
-                            "(json) => window.__initTemplate(JSON.parse(json))",
-                            payload_json,
-                        )
-                    except RenderTemplateError:
-                        raise
-                    except PlaywrightError as exc:
-                        raise RenderTemplateError(
-                            f"falha ao carregar/inicializar template: {exc}"
-                        ) from exc
-                    if init_result is not True:
-                        raise RenderTemplateError(
-                            "__initTemplate não retornou true: " + str(template)
-                        )
+                with _open_template_page(
+                    browser,
+                    template,
+                    payload_for_template,
+                    options.width,
+                    options.height,
+                    effective_alpha,
+                ) as page:
 
                     def frame_pngs() -> Iterator[bytes]:
                         for index in range(total_frames):
@@ -3474,8 +3614,6 @@ def render_preview_png(
         ) from exc
     payload_for_template: dict[str, object] = dict(payload)
     payload_for_template.setdefault("alpha", bool(alpha))
-    payload_json = json.dumps(payload_for_template, ensure_ascii=False, default=str)
-    destination.parent.mkdir(parents=True, exist_ok=True)
     try:
         with sync_playwright() as driver:
             try:
@@ -3486,50 +3624,23 @@ def render_preview_png(
                     "'playwright install chromium': " + str(exc)
                 ) from exc
             try:
-                with browser.new_context(
-                    viewport={"width": int(width), "height": int(height)},
-                    device_scale_factor=1,
-                ) as context, context.new_page() as page:
+                with _open_template_page(
+                    browser, template, payload_for_template, width, height, alpha
+                ) as page:
                     try:
-                        page.goto(template.resolve().as_uri(), wait_until="load")
-                        has_init = bool(
-                            page.evaluate(
-                                "typeof window.__initTemplate === 'function'"
-                            )
-                        )
-                        has_render = bool(
-                            page.evaluate(
-                                "typeof window.__renderFrame === 'function'"
-                            )
-                        )
-                        if not has_init or not has_render:
-                            raise RenderTemplateError(
-                                "template sem o contrato JS obrigatório "
-                                "(__initTemplate/__renderFrame): " + str(template)
-                            )
-                        init_result = page.evaluate(
-                            "(json) => window.__initTemplate(JSON.parse(json))",
-                            payload_json,
-                        )
-                        if init_result is not True:
-                            raise RenderTemplateError(
-                                "__initTemplate não retornou true: " + str(template)
-                            )
                         page.evaluate(
                             "([i, n]) => window.__renderFrame(i, n)",
                             [int(float(sample_t) * 100), 101],
                         )
-                        page.screenshot(
-                            path=str(destination),
+                        png_bytes = page.screenshot(
                             type="png",
                             omit_background=bool(alpha),
                         )
-                    except RenderTemplateError:
-                        raise
                     except PlaywrightError as exc:
                         raise RenderTemplateError(
                             f"falha ao gerar preview de {template}: {exc}"
                         ) from exc
+                    write_bytes_atomic(destination, bytes(png_bytes))
             finally:
                 browser.close()
     except RenderTemplateError:
@@ -3575,20 +3686,136 @@ def _run_render_job(job_json: str) -> str:
     return result.model_dump_json()
 
 
+def _render_job_with_browser(browser: Any, job: RenderJob) -> MediaInfo:
+    """Renderiza um job reutilizando o Chromium do worker (novo contexto/página)."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    template = Path(job.template_path)
+    if not template.exists():
+        raise FileNotFoundError(f"template não encontrado: {template}")
+    total_frames = _validate_options(job.options)
+    effective_alpha = bool(job.options.alpha)
+    with _open_template_page(
+        browser,
+        template,
+        dict(job.payload),
+        job.options.width,
+        job.options.height,
+        effective_alpha,
+    ) as page:
+
+        def frame_pngs() -> Iterator[bytes]:
+            for index in range(total_frames):
+                try:
+                    page.evaluate(
+                        "([i, n]) => window.__renderFrame(i, n)",
+                        [index, total_frames],
+                    )
+                    png = page.screenshot(type="png", omit_background=effective_alpha)
+                except PlaywrightError as exc:
+                    raise RenderTemplateError(
+                        f"falha ao renderizar frame {index}: {exc}"
+                    ) from exc
+                yield bytes(png)
+
+        return encode_png_stream(
+            frame_pngs(),
+            Path(job.output_path),
+            fps=job.options.fps,
+            alpha=effective_alpha,
+            alpha_format=job.options.alpha_format,
+            encoder=job.options.encoder,
+        )
+
+
+def _run_render_chunk(chunk_json: str) -> str:
+    """Executa um chunk com UM Chromium por worker; top-level e picklable."""
+    raw_indexed = json.loads(chunk_json)
+    indexed: list[tuple[int, str]] = [
+        (int(pair[0]), str(pair[1])) for pair in raw_indexed
+    ]
+    results: list[tuple[int, str]] = []
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        sync_playwright = None  # type: ignore[assignment]
+    if sync_playwright is None:
+        for index, job_json in indexed:
+            job = RenderJob.model_validate_json(job_json)
+            failed = RenderJobResult(
+                job_id=job.job_id,
+                output_path=job.output_path,
+                error=(
+                    "RenderTemplateError: Playwright não instalado; "
+                    "instale com 'pip install playwright'"
+                ),
+            )
+            results.append((index, failed.model_dump_json()))
+        return json.dumps(results)
+    with sync_playwright() as driver:
+        try:
+            browser = driver.chromium.launch()
+        except Exception as exc:
+            for index, job_json in indexed:
+                job = RenderJob.model_validate_json(job_json)
+                failed = RenderJobResult(
+                    job_id=job.job_id,
+                    output_path=job.output_path,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                results.append((index, failed.model_dump_json()))
+            return json.dumps(results)
+        try:
+            for index, job_json in indexed:
+                job = RenderJob.model_validate_json(job_json)
+                try:
+                    info = _render_job_with_browser(browser, job)
+                    result = RenderJobResult(
+                        job_id=job.job_id, output_path=job.output_path, info=info
+                    )
+                except Exception as exc:
+                    result = RenderJobResult(
+                        job_id=job.job_id,
+                        output_path=job.output_path,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                results.append((index, result.model_dump_json()))
+        finally:
+            browser.close()
+    return json.dumps(results)
+
+
 def render_batch_parallel(
     jobs: Sequence[RenderJob], max_workers: int = 2
 ) -> list[RenderJobResult]:
-    """Renderiza jobs em paralelo por processo, preservando a ordem."""
+    """Renderiza jobs em paralelo (1 Chromium por worker), preservando a ordem."""
     if isinstance(max_workers, bool) or not (1 <= int(max_workers) <= 4):
         raise ValueError("max_workers deve estar entre 1 e 4")
     job_list = list(jobs)
+    if not job_list:
+        return []
     job_jsons = [job.model_dump_json() for job in job_list]
-    if int(max_workers) == 1 or len(job_list) <= 1:
-        json_results = [_run_render_job(job_json) for job_json in job_jsons]
+    worker_count = min(int(max_workers), len(job_list))
+    chunk_size = -(-len(job_list) // worker_count)
+    chunks: list[str] = []
+    for start in range(0, len(job_list), chunk_size):
+        indexed_chunk = [
+            [index, job_jsons[index]]
+            for index in range(start, min(start + chunk_size, len(job_list)))
+        ]
+        chunks.append(json.dumps(indexed_chunk))
+    if worker_count == 1:
+        chunk_results = [_run_render_chunk(chunk) for chunk in chunks]
     else:
-        with ProcessPoolExecutor(max_workers=int(max_workers)) as executor:
-            json_results = list(executor.map(_run_render_job, job_jsons))
-    return [RenderJobResult.model_validate_json(item) for item in json_results]
+        with ProcessPoolExecutor(max_workers=worker_count) as executor:
+            chunk_results = list(executor.map(_run_render_chunk, chunks))
+    by_index: dict[int, RenderJobResult] = {}
+    for chunk_result in chunk_results:
+        for index, result_json in json.loads(chunk_result):
+            by_index[int(index)] = RenderJobResult.model_validate_json(
+                str(result_json)
+            )
+    return [by_index[index] for index in range(len(job_list))]
 
 
 __all__ = [
@@ -3619,7 +3846,6 @@ __all__ = [
 from __future__ import annotations
 
 import base64
-import json
 import math
 import re
 from pathlib import Path
@@ -3708,16 +3934,31 @@ def extract_tweet_id(url_or_id: str) -> str:
     return match.group(1)
 
 
+def _to_base36(value: int) -> str:
+    if int(value) == 0:
+        return "0"
+    encoded = ""
+    remaining = int(value)
+    while remaining > 0:
+        remaining, remainder = divmod(remaining, 36)
+        encoded = _BASE36_DIGITS[remainder] + encoded
+    return encoded
+
+
 def _syndication_token(tweet_id: str) -> str:
     value = abs((int(tweet_id) / 1e15) * math.pi)
-    integer = int(value)
-    if integer <= 0:
-        return "1"
-    encoded = ""
-    while integer > 0:
-        integer, remainder = divmod(integer, 36)
-        encoded = _BASE36_DIGITS[remainder] + encoded
-    token = encoded.replace("0", "").replace(".", "")
+    int_part = int(value)
+    frac = value - int_part
+    frac_digits = ""
+    for _ in range(11):
+        if frac <= 0:
+            break
+        frac *= 36
+        digit = int(frac)
+        frac_digits += _BASE36_DIGITS[digit]
+        frac -= digit
+    raw = f"{_to_base36(int_part)}.{frac_digits}"
+    token = re.sub(r"(0+|\.)", "", raw)
     return token or "1"
 
 
@@ -4142,9 +4383,6 @@ def resolve_tweet_provider(settings: Settings) -> TweetProvider:
     raise ValueError(f"tweet_provider inválido: {provider_name!r}")
 
 
-_MAX_IMAGE_BYTES = 10 * 1024 * 1024
-
-
 def download_image_as_data_uri(
     url: str, max_bytes: int = 10 * 1024 * 1024
 ) -> str | None:
@@ -4173,6 +4411,13 @@ def download_image_as_data_uri(
         ):
             if response.status_code != 200:
                 return None
+            length_header = response.headers.get("content-length")
+            if length_header is not None:
+                try:
+                    if int(length_header) > int(max_bytes):
+                        return None
+                except ValueError:
+                    pass
             content_type = response.headers.get("content-type", "")
             mime = content_type.split(";")[0].strip().lower()
             if not mime.startswith("image/"):
@@ -4190,21 +4435,6 @@ def download_image_as_data_uri(
         return None
     encoded = base64.b64encode(bytes(data)).decode("ascii")
     return f"data:{mime};base64,{encoded}"
-
-
-def parse_manual_tweet_json(content: str) -> TweetData:
-    """Valida JSON manual (utilitário; ``ManualTweetProvider`` usa o mesmo caminho)."""
-    try:
-        return TweetData.model_validate_json(content)
-    except Exception as exc:
-        raise TweetExtractionError(f"JSON manual inválido: {exc}") from exc
-
-
-def loads_tweet_json(content: str) -> dict[str, object]:
-    parsed: object = json.loads(content)
-    if not isinstance(parsed, dict):
-        raise TweetExtractionError("JSON de tweet deve ser um objeto")
-    return parsed
 
 
 __all__ = [
@@ -4939,12 +5169,15 @@ def normalize_video(
     height: int = 1080,
     fps: int = 30,
     fit_mode: FitMode = "auto",
+    start_sec: float | None = None,
+    duration_sec: float | None = None,
 ) -> MediaInfo:
     """Normaliza para ``width``x``height``/``fps`` sem áudio.
 
     ``fit_mode``: ``auto`` (cover ou blur_bg conforme o aspect da origem),
     ``cover`` (corta), ``blur_bg`` (fundo desfocado, sem barras pretas) ou
-    ``pad`` (legado, barras pretas). Saída atômica via temporário.
+    ``pad`` (legado, barras pretas). ``start_sec``/``duration_sec`` opcionais
+    fazem seek/limite na mesma passada (single-pass). Saída atômica.
     """
     source = Path(input_path)
     destination = Path(output_path)
@@ -4954,6 +5187,10 @@ def normalize_video(
         raise ValueError("width, height e fps devem ser > 0")
     if fit_mode not in _FIT_MODES:
         raise ValueError(f"fit_mode inválido: {fit_mode!r}")
+    if start_sec is not None and float(start_sec) < 0:
+        raise ValueError("start_sec deve ser >= 0.0 quando informado")
+    if duration_sec is not None and float(duration_sec) <= 0:
+        raise ValueError("duration_sec deve ser > 0.0 quando informado")
     resolved_fit: FitMode = fit_mode
     if fit_mode == "auto":
         src_info = probe_media(source)
@@ -5000,16 +5237,13 @@ def normalize_video(
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
             )
             filter_args = ["-vf", video_filter]
-        cmd = [
-            ffmpeg,
-            "-hide_banner",
-            "-y",
-            "-i",
-            str(source),
-            "-an",
-            *filter_args,
-            *tail,
-        ]
+        cmd = [ffmpeg, "-hide_banner", "-y"]
+        if start_sec is not None:
+            cmd += ["-ss", f"{float(start_sec):.6f}"]
+        cmd += ["-i", str(source)]
+        if duration_sec is not None:
+            cmd += ["-t", f"{float(duration_sec):.6f}"]
+        cmd += ["-an", *filter_args, *tail]
         run_ffmpeg(cmd, cleanup=tmp_path)
         os.replace(tmp_path, destination)
     finally:
@@ -5053,16 +5287,6 @@ def extract_middle_frame(
     finally:
         remove_partial(tmp_path)
     return destination
-
-
-def _image_size(path: Path) -> tuple[int, int]:
-    try:
-        with Image.open(path) as image:
-            image.load()
-            transposed = ImageOps.exif_transpose(image)
-            return int(transposed.size[0]), int(transposed.size[1])
-    except Exception as exc:
-        raise ValueError(f"imagem inválida ou ilegível: {path}: {exc}") from exc
 
 
 def _ken_burns_zoompan(
@@ -5335,7 +5559,10 @@ def encode_png_stream(
             raise MediaProcessingError(
                 f"falha ao executar ffmpeg: {exc}"
             ) from exc
-    os.replace(tmp_path, destination)
+    try:
+        os.replace(tmp_path, destination)
+    finally:
+        remove_partial(tmp_path)
     return probe_media(destination)
 
 
@@ -6582,15 +6809,13 @@ from __future__ import annotations
 import contextlib
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
 from broll_factory.config import Settings
 from broll_factory.db import AssetCreate, AssetRecord, AssetRepository, normalize_tag
-from broll_factory.extractors.video import VideoExtractionError, build_ytdlp_auth_args
+from broll_factory.extractors.video import download_audio_section
 from broll_factory.http_utils import clean_source_url
 from broll_factory.io_utils import move_atomic
 from broll_factory.media.audio import (
@@ -6800,58 +7025,16 @@ class SfxIngestPipeline:
         tmp_root = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
         work_dir = Path(tempfile.mkdtemp(prefix="sfx-url-", dir=str(tmp_root)))
         try:
-            auth_args = build_ytdlp_auth_args(
-                self.settings.ytdlp_cookies_file,
-                self.settings.ytdlp_cookies_from_browser,
-                self.settings.ytdlp_js_runtime,
-            )
-            cmd: list[str] = [
-                sys.executable,
-                "-m",
-                "yt_dlp",
-                "-x",
-                "--audio-format",
-                "wav",
-                *auth_args,
-            ]
-            if start_sec is not None and end_sec is not None:
-                cmd += [
-                    "--download-sections",
-                    f"*{start_sec}-{end_sec}",
-                    "--force-keyframes-at-cuts",
-                ]
-            cmd += [
-                "-o",
-                str(work_dir / "%(title).200B [%(id)s].%(ext)s"),
-                "--print",
-                "after_move:filepath",
+            downloaded = download_audio_section(
                 target_url,
-            ]
-            try:
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    timeout=600,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
-            if result.returncode != 0:
-                detail = result.stderr.strip()[-4000:]
-                raise VideoExtractionError(
-                    f"yt-dlp falhou (exit {result.returncode}): {detail}"
-                )
-            lines = [
-                line.strip() for line in result.stdout.splitlines() if line.strip()
-            ]
-            if not lines:
-                raise VideoExtractionError(
-                    "yt-dlp concluiu sem retornar o caminho do áudio baixado"
-                )
-            downloaded = Path(lines[-1])
+                work_dir,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                cookies_file=self.settings.ytdlp_cookies_file,
+                cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
+                js_runtime=self.settings.ytdlp_js_runtime,
+                timeout=600,
+            )
             return self.ingest_file(
                 downloaded,
                 title=title,
@@ -7137,9 +7320,6 @@ __all__ = [
   var markEl = null;
   var cameraPreset = "zoom_in";
   var Common = window.__BrollCommon;
-  var clamp01 = Common.clamp01;
-  var easeOutBack = Common.easeOutBack;
-  var easeInOut = Common.easeInOut;
   var el = Common.el;
   var waitForImages = Common.waitForImages;
 
@@ -7693,12 +7873,10 @@ from pydantic import BaseModel
 
 from broll_factory.media.ffmpeg import (
     FitMode,
-    MediaProcessingError,
     VideoEncoder,
     extract_middle_frame,
     normalize_video,
     probe_media,
-    require_binary,
 )
 from broll_factory.media.quality import evaluate_frame_quality, is_visual_duplicate
 
@@ -7835,6 +8013,75 @@ def download_video_section(
     if not lines:
         raise VideoExtractionError(
             "yt-dlp concluiu sem retornar o caminho do arquivo baixado"
+        )
+    return Path(lines[-1])
+
+
+def download_audio_section(
+    url: str,
+    output_dir: Path,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    cookies_file: Path | None = None,
+    cookies_from_browser: str | None = None,
+    js_runtime: str | None = None,
+    timeout: int = 600,
+) -> Path:
+    """Baixa (trecho de) áudio com ``yt_dlp -x``; DRY das pipelines SFX/música."""
+    target_url = str(url).strip()
+    if not target_url:
+        raise ValueError("url não pode ser vazia")
+    if (start_sec is None) != (end_sec is None):
+        raise ValueError("start_sec e end_sec devem ser informados juntos")
+    if start_sec is not None and end_sec is not None and (
+        start_sec < 0 or not start_sec < end_sec
+    ):
+        raise ValueError("esperado 0 <= start_sec < end_sec")
+    destination_dir = Path(output_dir)
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    auth_args = build_ytdlp_auth_args(cookies_file, cookies_from_browser, js_runtime)
+    cmd: list[str] = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "-x",
+        "--audio-format",
+        "wav",
+        *auth_args,
+    ]
+    if start_sec is not None and end_sec is not None:
+        cmd += [
+            "--download-sections",
+            f"*{start_sec}-{end_sec}",
+            "--force-keyframes-at-cuts",
+        ]
+    cmd += [
+        "-o",
+        str(destination_dir / "%(title).200B [%(id)s].%(ext)s"),
+        "--print",
+        "after_move:filepath",
+        target_url,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=int(timeout),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
+    if result.returncode != 0:
+        raise VideoExtractionError(
+            f"yt-dlp falhou (exit {result.returncode}): {_stderr_tail(result.stderr)}"
+        )
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise VideoExtractionError(
+            "yt-dlp concluiu sem retornar o caminho do áudio baixado"
         )
     return Path(lines[-1])
 
@@ -8031,48 +8278,6 @@ def _build_intervals(
     return intervals[:max_clips]
 
 
-def _cut_segment(
-    input_video: Path, segment_path: Path, start_sec: float, duration_sec: float
-) -> None:
-    ffmpeg = require_binary("ffmpeg")
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-y",
-        "-ss",
-        f"{start_sec:.3f}",
-        "-i",
-        str(input_video),
-        "-t",
-        f"{duration_sec:.3f}",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-pix_fmt",
-        "yuv420p",
-        str(segment_path),
-    ]
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=600,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise MediaProcessingError(f"falha ao recortar segmento: {exc}") from exc
-    if result.returncode != 0:
-        raise MediaProcessingError(
-            f"ffmpeg falhou ao recortar segmento "
-            f"(exit {result.returncode}): {_stderr_tail(result.stderr)}"
-        )
-
-
 def slice_video_into_brolls(
     input_video: Path,
     output_dir: Path,
@@ -8114,20 +8319,21 @@ def slice_video_into_brolls(
         duration = end_sec - start_sec
         if duration <= 0:
             continue
-        segment_path = destination_dir / f".segment_{index:03d}.tmp.mp4"
         output_path = destination_dir / f"clip_{index:03d}.mp4"
-        try:
-            _cut_segment(source, segment_path, float(start_sec), float(duration))
-            normalize_video(
-                segment_path, output_path, encoder=encoder, fit_mode=fit_mode
-            )
-        finally:
-            with contextlib.suppress(OSError):
-                segment_path.unlink(missing_ok=True)
+        normalize_video(
+            source,
+            output_path,
+            encoder=encoder,
+            fit_mode=fit_mode,
+            start_sec=float(start_sec),
+            duration_sec=float(duration),
+        )
         if filter_quality:
             thumb_path = destination_dir / f".clip_{index:03d}.quality.png"
             try:
-                extract_middle_frame(output_path, thumb_path)
+                extract_middle_frame(
+                    output_path, thumb_path, duration_sec=float(duration)
+                )
                 quality = evaluate_frame_quality(
                     thumb_path,
                     min_luma=float(min_luma),
@@ -8152,6 +8358,7 @@ def slice_video_into_brolls(
 __all__ = [
     "DiscoveredVideo",
     "VideoExtractionError",
+    "download_audio_section",
     "download_video_section",
     "search_youtube_urls",
     "slice_video_into_brolls",
@@ -8178,6 +8385,7 @@ from pydantic import BaseModel
 
 from broll_factory.media.ffmpeg import (
     MediaProcessingError,
+    _tmp_output_path,
     remove_partial,
     require_binary,
     run_ffmpeg,
@@ -8616,7 +8824,22 @@ def normalize_sfx(
                 str(final_tmp),
             ]
             run_ffmpeg(final_cmd, cleanup=final_tmp)
-            lufs, peak = _measure_loudnorm(final_tmp)
+            if input_i is None or input_tp is None:
+                lufs, peak = None, None
+            else:
+                lufs = round(float(input_i) + float(gain_db), 2)
+                final_samples, _final_rate = _load_mono_samples(final_tmp)
+                if final_samples.size:
+                    peak_sample = float(np.max(np.abs(final_samples)))
+                    peak = (
+                        round(20.0 * math.log10(peak_sample), 2)
+                        if peak_sample > 0
+                        else None
+                    )
+                else:
+                    peak = round(
+                        min(float(true_peak_db), float(input_tp) + float(gain_db)), 2
+                    )
         else:
             filters = [
                 *segment_filters,
@@ -8817,6 +9040,7 @@ def generate_waveform_png(
         raise ValueError("width e height devem ser > 0")
     ffmpeg = require_binary("ffmpeg")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = _tmp_output_path(destination)
     cmd = [
         ffmpeg,
         "-hide_banner",
@@ -8827,9 +9051,13 @@ def generate_waveform_png(
         f"showwavespic=s={int(width)}x{int(height)}:colors=0x38bdf8",
         "-frames:v",
         "1",
-        str(destination),
+        str(tmp_path),
     ]
-    run_ffmpeg(cmd, cleanup=destination)
+    try:
+        run_ffmpeg(cmd, cleanup=tmp_path)
+        os.replace(tmp_path, destination)
+    finally:
+        remove_partial(tmp_path)
     return destination
 
 
@@ -9003,7 +9231,7 @@ class IngestPipeline:
         best_id: int | None = None
         best_sim = -2.0
         for status in ("inbox", "approved"):
-            for row in self.repo.load_embeddings(status=status):
+            for row in self.repo.load_embeddings(status=status, media_type="video"):
                 if row.model_id != self.embedder.model_id:
                     continue
                 existing = np.frombuffer(row.vector, dtype=np.float32)
@@ -9051,7 +9279,9 @@ class IngestPipeline:
 
         info = probe_media(final_path)
         thumb_path = thumb_dir / f"{stem}.png"
-        extract_middle_frame(final_path, thumb_path)
+        extract_middle_frame(
+            final_path, thumb_path, duration_sec=float(info.duration_sec)
+        )
         candidate_dhash = compute_dhash(thumb_path)
         candidate_dhash_hex = format_dhash(candidate_dhash)
         if max_dhash_distance is not None:
@@ -9182,12 +9412,17 @@ class IngestPipeline:
             retweets=tweet.retweets,
             alpha=bool(alpha),
         )
-        suffix = "webm" if alpha else "mp4"
+        alpha_fmt = self.settings.default_alpha_format
+        suffix = alpha_fmt if alpha else "mp4"
         temp_output = work_dir / f"tweet.{suffix}"
         render_tweet_card(
             payload,
             temp_output,
-            RenderOptions(alpha=bool(alpha), encoder=self.settings.video_encoder),
+            RenderOptions(
+                alpha=bool(alpha),
+                alpha_format=alpha_fmt,
+                encoder=self.settings.video_encoder,
+            ),
         )
         uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
         tags = _merged_tags(["tipo:tweet", uso_tag], extra_tags)
@@ -9224,7 +9459,8 @@ class IngestPipeline:
             result = capture_website(url, capture_dir)
         screenshot_path = Path(result.screenshot_path)
         title = str(getattr(result, "title", "") or "")
-        suffix = "webm" if alpha else "mp4"
+        alpha_fmt = self.settings.default_alpha_format
+        suffix = alpha_fmt if alpha else "mp4"
         temp_output = work_dir / f"site3d.{suffix}"
         site_payload = Site3DPayload(
             screenshot_path=screenshot_path,
@@ -9235,7 +9471,11 @@ class IngestPipeline:
         render_site_3d(
             site_payload,
             temp_output,
-            RenderOptions(alpha=bool(alpha), encoder=self.settings.video_encoder),
+            RenderOptions(
+                alpha=bool(alpha),
+                alpha_format=alpha_fmt,
+                encoder=self.settings.video_encoder,
+            ),
         )
         uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
         site_tags = _merged_tags(["tipo:site3d", uso_tag], extra_tags)
@@ -9577,9 +9817,12 @@ def reindex_embeddings(
     repo: AssetRepository,
     search_engine: SemanticSearchEngine,
     force: bool = False,
+    *,
+    run_backfill: bool = True,
 ) -> ReindexReport:
     """Indexa assets inbox/approved sem embedding válido (ou todos se force)."""
-    backfill_dhashes(repo)
+    if run_backfill:
+        backfill_dhashes(repo)
     report = ReindexReport()
     try:
         existing_rows = repo.load_embeddings(status=None)
@@ -9912,7 +10155,7 @@ class Settings(BaseSettings):
 <body>
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">broll-factory <span>v0.5</span></div>
+    <div class="brand">broll-factory <span>v0.6</span></div>
     <nav id="tabs">
       <button type="button" class="tab-btn active" data-tab="inbox">Inbox</button>
       <button type="button" class="tab-btn" data-tab="gallery">Acervo</button>
@@ -9987,6 +10230,11 @@ class Settings(BaseSettings):
           <option value="inbox">inbox</option>
           <option value="rejected">rejected</option>
         </select>
+        <select id="gallery-orientation">
+          <option value="any">orientation: any</option>
+          <option value="landscape">landscape</option>
+          <option value="portrait">portrait</option>
+        </select>
         <input type="text" id="gallery-tag" placeholder="tag (ex.: ent:sam-altman)">
         <input type="text" id="gallery-q" placeholder="busca textual">
         <select id="gallery-sort">
@@ -10036,6 +10284,21 @@ class Settings(BaseSettings):
       <div class="row">
         <input type="text" id="upload-tags" placeholder="tags do upload (vírgula)">
         <input type="number" id="upload-music-bpm" placeholder="BPM (música, opcional)" step="0.1">
+      </div>
+      <div class="row">
+        <select id="upload-fit-mode">
+          <option value="auto">fit_mode: auto</option>
+          <option value="cover">cover</option>
+          <option value="blur_bg">blur_bg</option>
+          <option value="pad">pad</option>
+        </select>
+        <select id="upload-motion">
+          <option value="zoom_in">motion: zoom_in</option>
+          <option value="zoom_out">zoom_out</option>
+          <option value="pan_left">pan_left</option>
+          <option value="pan_right">pan_right</option>
+          <option value="diagonal_kb">diagonal_kb</option>
+        </select>
       </div>
       <div class="row">
         <button type="button" id="upload-media-btn" data-endpoint="/api/upload/media">Enviar vídeo/imagem</button>
@@ -10229,6 +10492,7 @@ from broll_factory.db import (
     AssetRecord,
     AssetRepository,
     AssetStatus,
+    EmbeddingRow,
     MediaType,
     OrientationFilter,
     normalize_tag,
@@ -10479,8 +10743,16 @@ def _asset_passes_filters(
     orientation: OrientationFilter,
     min_duration_sec: float | None,
     max_duration_sec: float | None,
+    min_bpm: float | None = None,
+    max_bpm: float | None = None,
 ) -> bool:
-    if orientation == "any" and min_duration_sec is None and max_duration_sec is None:
+    if (
+        orientation == "any"
+        and min_duration_sec is None
+        and max_duration_sec is None
+        and min_bpm is None
+        and max_bpm is None
+    ):
         return True
     if asset is None:
         return False
@@ -10490,9 +10762,18 @@ def _asset_passes_filters(
         min_duration_sec
     ):
         return False
-    return max_duration_sec is None or float(asset.duration_sec) <= float(
+    if max_duration_sec is not None and float(asset.duration_sec) > float(
         max_duration_sec
-    )
+    ):
+        return False
+    if min_bpm is not None or max_bpm is not None:
+        if asset.bpm is None:
+            return False
+        if min_bpm is not None and float(asset.bpm) < float(min_bpm):
+            return False
+        if max_bpm is not None and float(asset.bpm) > float(max_bpm):
+            return False
+    return True
 
 
 def _normalized_iso(value: datetime | None) -> str:
@@ -10585,8 +10866,12 @@ class SemanticSearchEngine:
         orientation: OrientationFilter = "any",
         min_duration_sec: float | None = None,
         max_duration_sec: float | None = None,
+        min_bpm: float | None = None,
+        max_bpm: float | None = None,
     ) -> list[SearchHit]:
         _validate_duration_range(min_duration_sec, max_duration_sec)
+        if min_bpm is not None and max_bpm is not None and float(min_bpm) > float(max_bpm):
+            raise ValueError("min_bpm deve ser <= max_bpm")
         if orientation not in ("landscape", "portrait", "any"):
             raise ValueError(f"orientation inválida: {orientation!r}")
         excluded: set[int] = {int(item) for item in exclude_ids} if exclude_ids else set()
@@ -10622,9 +10907,8 @@ class SemanticSearchEngine:
         if query_vector.size == 0:
             return []
 
-        scored: list[
-            tuple[float, bool, str, int, float, float, AssetRecord | None]
-        ] = []
+        # Etapa 1 (zero SQL extra): pré-filtra semântica/excluídos/dimensão.
+        passed: list[tuple[EmbeddingRow, float]] = []
         for row in rows:
             if int(row.asset_id) in excluded:
                 continue
@@ -10639,12 +10923,34 @@ class SemanticSearchEngine:
             base_sim = float(np.dot(query_vector, asset_vector))
             if base_sim < float(min_score):
                 continue
-            asset = self.repo.get_asset(int(row.asset_id))
+            passed.append((row, base_sim))
+
+        # Etapa 2 (1 consulta em lote): carrega todos os assets sobreviventes.
+        assets_by_id: dict[int, AssetRecord] = {}
+        if passed:
+            get_batch = getattr(self.repo, "get_assets_by_ids", None)
+            passed_ids = [int(row.asset_id) for row, _sim in passed]
+            if callable(get_batch):
+                assets_by_id = get_batch(passed_ids)
+            else:  # mock de repositório sem o método em lote
+                for passed_id in passed_ids:
+                    record = self.repo.get_asset(passed_id)
+                    if record is not None:
+                        assets_by_id[passed_id] = record
+
+        # Etapa 3: filtros de asset (orientation/duração/BPM) antes do limit.
+        scored: list[
+            tuple[float, bool, str, int, float, float, AssetRecord | None]
+        ] = []
+        for row, base_sim in passed:
+            asset = assets_by_id.get(int(row.asset_id))
             if not _asset_passes_filters(
                 asset,
                 orientation=orientation,
                 min_duration_sec=min_duration_sec,
                 max_duration_sec=max_duration_sec,
+                min_bpm=min_bpm,
+                max_bpm=max_bpm,
             ):
                 continue
             db_last_used = (
@@ -10807,13 +11113,12 @@ class SemanticSearchEngine:
                 min_duration_sec=min_duration_sec,
                 max_duration_sec=max_duration_sec,
             )
-        internal_limit = int(limit) if int(limit) < 0 else max(int(limit) * 5, int(limit) + 10)
-        hits = self.search(
+        return self.search(
             query,
             tags=tags,
             prefer_tags=prefer_tags,
             min_score=float(min_score),
-            limit=internal_limit,
+            limit=limit,
             status=status,
             recency_weight=float(recency_weight),
             cooldown_hours=float(cooldown_hours),
@@ -10823,20 +11128,9 @@ class SemanticSearchEngine:
             exclude_ids=exclude_ids,
             min_duration_sec=min_duration_sec,
             max_duration_sec=max_duration_sec,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
         )
-        if min_bpm is None and max_bpm is None:
-            return hits[: int(limit)] if int(limit) >= 0 else hits
-        filtered: list[SearchHit] = []
-        for hit in hits:
-            asset_bpm = hit.asset.bpm if hit.asset is not None else None
-            if asset_bpm is None:
-                continue
-            if min_bpm is not None and float(asset_bpm) < float(min_bpm):
-                continue
-            if max_bpm is not None and float(asset_bpm) > float(max_bpm):
-                continue
-            filtered.append(hit)
-        return filtered[: int(limit)]
 
     def search_batch(
         self,
@@ -11649,6 +11943,31 @@ class AssetRepository:
             if row is None:
                 return None
             return self._record_from_row(conn, row)
+
+    def get_assets_by_ids(
+        self, asset_ids: Sequence[int]
+    ) -> dict[int, AssetRecord]:
+        """Carrega assets em lote (uma conexão, chunks de até 500 IDs)."""
+        ids = list(dict.fromkeys(int(item) for item in asset_ids))
+        if not ids:
+            return {}
+        result: dict[int, AssetRecord] = {}
+        with closing(self._connect()) as conn:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT * FROM assets WHERE id IN ({placeholders})", chunk
+                ).fetchall()
+                if not rows:
+                    continue
+                tags_by_id = self._tags_for(conn, [int(row["id"]) for row in rows])
+                for row in rows:
+                    asset_id = int(row["id"])
+                    result[asset_id] = self._row_to_record(
+                        row, tags_by_id.get(asset_id, [])
+                    )
+        return result
 
     def get_by_sha256(self, sha256: str) -> AssetRecord | None:
         with closing(self._connect()) as conn:
@@ -13131,6 +13450,7 @@ class JobsIngestRequest(BaseModel):
     extra_tags: list[str] = Field(default_factory=list)
     alpha: bool = False
     include_ken_burns: bool = False
+    fit_mode: FitMode = "auto"
 
 
 class JobSliceRequest(BaseModel):
@@ -13138,6 +13458,7 @@ class JobSliceRequest(BaseModel):
     entity_slug: str
     max_clips: int = 30
     auto_approve: bool = False
+    fit_mode: FitMode = "auto"
 
 
 class BatchStatusRequest(BaseModel):
@@ -13511,11 +13832,18 @@ def create_app(
         min_duration_sec: float | None = None,
         max_duration_sec: float | None = None,
     ) -> list[AssetRecord]:
+        normalized_tags: list[str] = []
+        for tag_item in tags or []:
+            for part in str(tag_item).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    normalized_tags.append(cleaned)
+        effective_tags: list[str] | None = normalized_tags or None
         try:
             total = resolved_repo.count_assets(
                 status=status,
                 media_type=media_type,
-                tags=tags,
+                tags=effective_tags,
                 search_text=q,
                 orientation=orientation,
                 min_duration_sec=min_duration_sec,
@@ -13523,7 +13851,7 @@ def create_app(
             )
             assets = resolved_repo.list_assets(
                 status=status,
-                tags=tags,
+                tags=effective_tags,
                 limit=limit,
                 offset=offset,
                 media_type=media_type,
@@ -13729,6 +14057,7 @@ def create_app(
                 extra_tags=list(body.extra_tags),
                 alpha=bool(body.alpha),
                 include_ken_burns=bool(body.include_ken_burns),
+                fit_mode=body.fit_mode,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -13741,6 +14070,7 @@ def create_app(
                 body.entity_slug,
                 max_clips=int(body.max_clips),
                 auto_approve=bool(body.auto_approve),
+                fit_mode=body.fit_mode,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -13970,7 +14300,7 @@ def create_app(
         title: str = Form(default=""),
         description: str = Form(default=""),
         tags: str = Form(default=""),
-        bpm: float | None = Form(default=None),
+        bpm: str = Form(default=""),
         musical_key: str = Form(default=""),
         auto_approve: bool = Form(default=False),
     ) -> AssetRecord:
@@ -13980,8 +14310,17 @@ def create_app(
                 status_code=400,
                 detail=f"extensão de áudio não suportada: {suffix or '<sem extensão>'}",
             )
-        if bpm is not None and not (30.0 <= float(bpm) <= 300.0):
-            raise HTTPException(status_code=400, detail="bpm fora do intervalo [30, 300]")
+        bpm_text = str(bpm or "").strip()
+        resolved_bpm: float | None = None
+        if bpm_text:
+            try:
+                resolved_bpm = float(bpm_text)
+            except ValueError:
+                raise HTTPException(
+                    status_code=400, detail="bpm inválido: informe número ou deixe vazio"
+                ) from None
+            if not (30.0 <= float(resolved_bpm) <= 300.0):
+                raise HTTPException(status_code=400, detail="bpm fora do intervalo [30, 300]")
         parsed_tags = [part.strip() for part in tags.replace(",", " ").split() if part.strip()]
         validated_tags = _validate_extra_tags(parsed_tags)
         content = await file.read()
@@ -14002,7 +14341,7 @@ def create_app(
                 temp_path,
                 title=title or None,
                 description=description,
-                bpm=bpm,
+                bpm=resolved_bpm,
                 musical_key=musical_key,
                 extra_tags=validated_tags,
                 auto_approve=bool(auto_approve),
@@ -14434,7 +14773,7 @@ __all__ = [
 <file path="src/broll_factory/__init__.py">
 """broll-factory: biblioteca local de B-rolls com busca semântica."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 __all__ = ["__version__"]
 </file>
@@ -14942,7 +15281,9 @@ def _cmd_reindex(args: argparse.Namespace) -> int:
     repo = _build_repo(settings)
     engine = _build_engine(settings, repo)
     dhash_report = backfill_dhashes(repo)
-    report = reindex_embeddings(repo, engine, force=bool(args.force))
+    report = reindex_embeddings(
+        repo, engine, force=bool(args.force), run_backfill=False
+    )
     if getattr(args, "json", False):
         payload = report.model_dump(mode="json")
         payload["dhashes_updated"] = int(dhash_report.updated)
@@ -15665,7 +16006,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "broll-factory"
-version = "0.6.0"
+version = "0.6.1"
 description = "Plataforma local custo 0 para biblioteca de B-rolls: SQLite + busca semântica SigLIP, motor HTML determinístico para vídeo, extratores yt-dlp/PySceneDetect, UI de aprovação, API FastAPI e servidor MCP"
 readme = "README.md"
 requires-python = ">=3.11"

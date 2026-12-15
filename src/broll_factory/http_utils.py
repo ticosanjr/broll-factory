@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -64,6 +65,21 @@ def build_http_client(
     )
 
 
+def _retry_delay_for(
+    response: httpx.Response, fallback: float, max_retry_after: float = 5.0
+) -> float:
+    """Delay de retry: respeita ``Retry-After`` numérico positivo (teto 5s)."""
+    raw = response.headers.get("retry-after")
+    if raw is not None:
+        try:
+            value = float(raw)
+        except ValueError:
+            return float(fallback)
+        if math.isfinite(value) and value > 0:
+            return min(value, float(max_retry_after))
+    return float(fallback)
+
+
 def request_with_retry(
     client: httpx.Client,
     url: str,
@@ -92,7 +108,7 @@ def request_with_retry(
             time.sleep(delays[attempt])
             continue
         if response.status_code in RETRY_STATUS_CODES and attempt < len(delays):
-            time.sleep(delays[attempt])
+            time.sleep(_retry_delay_for(response, delays[attempt]))
             continue
         return response
     raise RuntimeError("request_with_retry sem resposta")  # pragma: no cover
@@ -105,8 +121,13 @@ def download_with_limit(
     *,
     max_bytes: int = MAX_DOWNLOAD_BYTES,
     timeout: float = 60.0,
+    retry_delays: Sequence[float] | None = None,
 ) -> int:
-    """Baixa ``url`` para ``dest`` abortando acima de ``max_bytes`` (sem parcial)."""
+    """Baixa ``url`` para ``dest`` abortando acima de ``max_bytes`` (sem parcial).
+
+    Retry (com ``Retry-After``) em timeout/429/5xx limpando o temporário entre
+    tentativas; exceder ``max_bytes`` aborta sem retry.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         head = client.head(url, timeout=timeout)
@@ -122,25 +143,46 @@ def download_with_limit(
         raise
     except (httpx.HTTPError, ValueError):
         pass
-    tmp = dest.parent / f".{dest.name}.{uuid4().hex}.tmp"
-    total = 0
-    try:
-        with client.stream("GET", url, timeout=timeout) as response:
-            response.raise_for_status()
-            with tmp.open("wb") as handle:
-                for chunk in response.iter_bytes():
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > int(max_bytes):
-                        raise DownloadTooLargeError(
-                            f"download excede o limite de {max_bytes} bytes: {url}"
-                        )
-                    handle.write(chunk)
-        os.replace(tmp, dest)
-        return total
-    finally:
-        tmp.unlink(missing_ok=True)
+    delays: tuple[float, ...] = (
+        RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
+    )
+    for attempt in range(len(delays) + 1):
+        tmp = dest.parent / f".{dest.name}.{uuid4().hex}.tmp"
+        total = 0
+        retry_delay: float | None = None
+        try:
+            with client.stream("GET", url, timeout=timeout) as response:
+                if (
+                    response.status_code in RETRY_STATUS_CODES
+                    and attempt < len(delays)
+                ):
+                    retry_delay = _retry_delay_for(response, delays[attempt])
+                else:
+                    response.raise_for_status()
+                    with tmp.open("wb") as handle:
+                        for chunk in response.iter_bytes():
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > int(max_bytes):
+                                raise DownloadTooLargeError(
+                                    f"download excede o limite de {max_bytes} bytes: {url}"
+                                )
+                            handle.write(chunk)
+                    os.replace(tmp, dest)
+                    return total
+        except httpx.TimeoutException:
+            tmp.unlink(missing_ok=True)
+            if attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+            continue
+        finally:
+            tmp.unlink(missing_ok=True)
+        if retry_delay is not None:
+            time.sleep(retry_delay)
+            continue
+    raise RuntimeError("download_with_limit sem resposta")  # pragma: no cover
 
 
 def clean_source_url(value: object) -> str:

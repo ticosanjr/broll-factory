@@ -18,7 +18,7 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.6.0-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.6.1-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -28,7 +28,10 @@ O instalador cria `.venv`, instala o pacote, o Chromium do Playwright, copia
 `.env.example` para `.env` (se não existir), roda `init` + `seed-sfx` +
 `seed-music` e o `doctor`. Alternativamente, os modos diretos funcionam por
 linha de comando: `broll-factory.bat install`, `install-lite`, `open`,
-`update`, `doctor`, `mcp-config` e `stats`.
+`update`, `doctor`, `mcp-config` e `stats`. Todos os modos (exceto `mcp`,
+que é silencioso para clientes MCP) mantêm `pause` ao final quando abertos
+interativamente; no modo CLI o launcher encerra com o código de saída do
+comando (`CLI_MODE`).
 
 ## Instalação manual
 
@@ -103,6 +106,7 @@ ruff check . && mypy src tests && pytest -q
 npx -y repomix --style markdown -o repomix-output.md
 ```
 
-Release atual: `v0.6.0`. Veja `PLANO_V6.md` para o plano de produção
-(blur_bg/EXIF/envelope SFX/busca em lote/MCP guard) e o histórico em
-`PLANO.md`/`PLANO_V2.md`/`PLANO_V3.md`/`PLANO_V4.md`/`PLANO_V5.md`.
+Release atual: `v0.6.1`. Veja `PLANO_V7.md` para o plano de correções
+P0/P1 da auditoria da v0.6.0 (launcher/token/retry, UI+E2E, N+1, jobs,
+otimizações de mídia/render) e o histórico em
+`PLANO.md`/`PLANO_V2.md`/`PLANO_V3.md`/`PLANO_V4.md`/`PLANO_V5.md`/`PLANO_V6.md`.

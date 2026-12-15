@@ -126,10 +126,14 @@
   function activeAsset() { return state.assets[state.activeIndex] || null; }
 
   function setActive(index) {
+    var previousAsset = activeAsset();
+    var previousId = previousAsset ? previousAsset.id : null;
     state.activeIndex = Math.max(0, Math.min(index, Math.max(0, state.assets.length - 1)));
-    renderQueue();
+    queueEl.querySelectorAll(".card").forEach(function (node, i) {
+      node.classList.toggle("active", i === state.activeIndex);
+    });
     var asset = activeAsset();
-    if (asset) { tagsInput.value = (asset.tags || []).join(", "); }
+    if (asset && asset.id !== previousId) { tagsInput.value = (asset.tags || []).join(", "); }
   }
 
   async function act(assetId, action, query, method) {
@@ -198,13 +202,22 @@
       video.playsInline = true;
       video.setAttribute("muted", "");
       video.setAttribute("playsinline", "");
-      card.addEventListener("mouseenter", function () { setActive(index); playCardMedia(card); });
       card.addEventListener("mouseleave", function () { video.pause(); });
       card.addEventListener("focusin", function () { setActive(index); playCardMedia(card); });
       card.appendChild(video);
     }
-    card.addEventListener("mouseenter", function () { setActive(index); });
-    card.addEventListener("click", function () { setActive(index); });
+    card.addEventListener("mouseenter", function () {
+      setActive(index);
+      if (asset.media_type !== "sfx" && asset.media_type !== "music") { playCardMedia(card); }
+    });
+    card.addEventListener("click", function (event) {
+      var tag = event.target && event.target.tagName ? event.target.tagName : "";
+      if (["INPUT", "BUTTON", "A", "AUDIO", "VIDEO"].indexOf(tag) !== -1) {
+        setActive(index);
+        return;
+      }
+      setActive(index);
+    });
 
     var meta = el("div", "meta");
     var titleText = ["#" + asset.id, asset.title || asset.source_type || "", formatBadge(asset)]
@@ -406,9 +419,16 @@
     var form = new FormData();
     form.append("file", file);
     form.append("tags", $("upload-tags").value);
-    if (endpoint === "/api/upload/media") { form.append("ken_burns", "true"); }
+    if (endpoint === "/api/upload/media") {
+      form.append("ken_burns", "true");
+      var fitSelect = $("upload-fit-mode");
+      if (fitSelect && fitSelect.value) { form.append("fit_mode", fitSelect.value); }
+      var motionSelect = $("upload-motion");
+      if (motionSelect && motionSelect.value) { form.append("motion", motionSelect.value); }
+    }
     if (endpoint === "/api/upload/music") {
-      form.append("bpm", $("upload-music-bpm").value || "");
+      var bpmVal = $("upload-music-bpm").value || "";
+      if (bpmVal.trim() !== "") { form.append("bpm", bpmVal); }
     }
     try {
       var response = await apiFetch(endpoint, { method: "POST", body: form });
@@ -461,6 +481,8 @@
     };
   }
 
+  var lastPreviewObjectUrl = null;
+
   var manualPreviewBtn = $("manual-preview-btn");
   if (manualPreviewBtn) {
     manualPreviewBtn.addEventListener("click", async function () {
@@ -473,7 +495,9 @@
         });
         var blob = await response.blob();
         var img = $("manual-preview-img");
-        img.src = URL.createObjectURL(blob);
+        if (lastPreviewObjectUrl) { URL.revokeObjectURL(lastPreviewObjectUrl); }
+        lastPreviewObjectUrl = URL.createObjectURL(blob);
+        img.src = lastPreviewObjectUrl;
         img.style.display = "block";
         reportEl.textContent = "Preview gerado.";
       } catch (e) { reportEl.textContent = "Erro no preview: " + e.message; }
@@ -584,6 +608,18 @@
     keyInput.placeholder = "Tom (ex.: Am)";
     card.appendChild(keyInput);
 
+    var creatorInput = document.createElement("input");
+    creatorInput.type = "text";
+    creatorInput.value = asset.creator || "";
+    creatorInput.placeholder = "Creator (@handle)";
+    card.appendChild(creatorInput);
+
+    var licenseInput = document.createElement("input");
+    licenseInput.type = "text";
+    licenseInput.value = asset.license || "";
+    licenseInput.placeholder = "Licença (ex.: cc-by)";
+    card.appendChild(licenseInput);
+
     addBadges(card, asset);
     tagChips(card, asset.tags);
 
@@ -592,7 +628,13 @@
     saveBtn.type = "button";
     saveBtn.addEventListener("click", async function () {
       try {
-        var body = { title: titleInput.value, description: descInput.value, musical_key: keyInput.value };
+        var body = {
+          title: titleInput.value,
+          description: descInput.value,
+          musical_key: keyInput.value,
+          creator: creatorInput.value,
+          license: licenseInput.value
+        };
         if (bpmInput.value !== "") { body.bpm = Number(bpmInput.value); }
         await apiFetch("/api/assets/" + asset.id, {
           method: "PATCH",
@@ -634,7 +676,13 @@
     if (mediaType) { params.set("media_type", mediaType); }
     if (status) { params.set("status", status); }
     var tagText = $("gallery-tag").value.trim();
-    if (tagText) { params.set("tags", parseTags(tagText)[0] || tagText); }
+    if (tagText) {
+      parseTags(tagText).forEach(function (tag) { params.append("tags", tag); });
+    }
+    var orientationInput = $("gallery-orientation");
+    if (orientationInput && orientationInput.value && orientationInput.value !== "any") {
+      params.set("orientation", orientationInput.value);
+    }
     var q = $("gallery-q").value.trim();
     if (q) { params.set("q", q); }
     params.set("sort_by", $("gallery-sort").value);
@@ -719,6 +767,27 @@
           box.appendChild(img);
           var score = typeof hit.score === "number" ? hit.score : 0;
           box.appendChild(el("div", null, "#" + assetId + " · score " + score.toFixed(3)));
+          var hitPath = (hit.asset && hit.asset.file_path) || hit.file_path || "";
+          var copyHitBtn = el("button", "secondary", "Copiar caminho");
+          copyHitBtn.type = "button";
+          copyHitBtn.addEventListener("click", async function () {
+            try {
+              await navigator.clipboard.writeText(String(hitPath));
+              toast("Caminho copiado.");
+            } catch (e) { toast("Caminho: " + hitPath); }
+          });
+          var downloadHitBtn = el("button", "secondary", "Baixar");
+          downloadHitBtn.type = "button";
+          downloadHitBtn.addEventListener("click", function () {
+            var anchor = document.createElement("a");
+            anchor.href = mediaUrl("media", assetId);
+            anchor.download = "";
+            document.body.appendChild(anchor);
+            anchor.click();
+            anchor.remove();
+          });
+          box.appendChild(copyHitBtn);
+          box.appendChild(downloadHitBtn);
           resultsEl.appendChild(box);
         });
       } catch (e) { toast(e.message); }
@@ -775,6 +844,16 @@
         });
         var job = await response.json();
         pollJob(job.job_id, { wrap: $("slice-progress-wrap"), bar: $("slice-progress-bar"), label: $("slice-progress-label") }, async function (current) {
+          var jobErrors = current.errors || [];
+          if (current.status === "failed" || jobErrors.length > 0) {
+            var firstError = jobErrors.length ? String(jobErrors[0]) : "erro desconhecido";
+            var message = "Fatiamento falhou (" + jobErrors.length + " erro(s)): " + firstError;
+            toast(message);
+            var label = $("slice-progress-label");
+            if (label) { label.textContent = message; }
+            await loadQueue();
+            return;
+          }
           toast("Fatiamento concluído: " + (current.created_ids || []).length + " clipes.");
           await loadQueue();
         });
@@ -929,6 +1008,8 @@
       if (help) { help.hidden = !help.hidden; }
       return;
     }
+    var inboxPanel = $("tab-inbox");
+    if (!inboxPanel || !inboxPanel.classList.contains("active")) { return; }
     var asset = activeAsset();
     if (!asset) { return; }
     if (event.code === "Space" && (asset.media_type === "sfx" || asset.media_type === "music")) {

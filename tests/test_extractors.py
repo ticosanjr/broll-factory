@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from broll_factory.extractors.tweet import (
     TweetData,
     TweetExtractionError,
     TwitterApiIoProvider,
+    _syndication_token,
     download_image_as_data_uri,
     extract_tweet_id,
     resolve_tweet_provider,
@@ -121,6 +123,30 @@ def test_syndication_provider_ok() -> None:
     assert tweet.source_url == "https://x.com/sama/status/123456789"
     assert seen["id"] == "123456789"
     assert seen["token"]
+
+
+def _int_only_base36_token(tweet_id: str) -> str:
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    value = abs((int(tweet_id) / 1e15) * math.pi)
+    remaining = int(value)
+    encoded = ""
+    while remaining > 0:
+        remaining, remainder = divmod(remaining, 36)
+        encoded = digits[remainder] + encoded
+    return encoded.replace("0", "") or "1"
+
+
+def test_syndication_token_includes_fraction() -> None:
+    real_id = "1234567890123456789"
+    token = _syndication_token(real_id)
+    int_only = _int_only_base36_token(real_id)
+    assert token != int_only
+    assert len(token) > len(int_only)
+    assert "." not in token
+    assert token != "1"
+    # ID minúsculo (parte inteira 0): dígitos vêm da fração, nunca "1" fixo.
+    assert _syndication_token("20") != "1"
+    assert _syndication_token("20")
 
 
 @pytest.mark.parametrize("status", [403, 404])

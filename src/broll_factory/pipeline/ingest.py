@@ -152,7 +152,7 @@ class IngestPipeline:
         best_id: int | None = None
         best_sim = -2.0
         for status in ("inbox", "approved"):
-            for row in self.repo.load_embeddings(status=status):
+            for row in self.repo.load_embeddings(status=status, media_type="video"):
                 if row.model_id != self.embedder.model_id:
                     continue
                 existing = np.frombuffer(row.vector, dtype=np.float32)
@@ -200,7 +200,9 @@ class IngestPipeline:
 
         info = probe_media(final_path)
         thumb_path = thumb_dir / f"{stem}.png"
-        extract_middle_frame(final_path, thumb_path)
+        extract_middle_frame(
+            final_path, thumb_path, duration_sec=float(info.duration_sec)
+        )
         candidate_dhash = compute_dhash(thumb_path)
         candidate_dhash_hex = format_dhash(candidate_dhash)
         if max_dhash_distance is not None:
@@ -331,12 +333,17 @@ class IngestPipeline:
             retweets=tweet.retweets,
             alpha=bool(alpha),
         )
-        suffix = "webm" if alpha else "mp4"
+        alpha_fmt = self.settings.default_alpha_format
+        suffix = alpha_fmt if alpha else "mp4"
         temp_output = work_dir / f"tweet.{suffix}"
         render_tweet_card(
             payload,
             temp_output,
-            RenderOptions(alpha=bool(alpha), encoder=self.settings.video_encoder),
+            RenderOptions(
+                alpha=bool(alpha),
+                alpha_format=alpha_fmt,
+                encoder=self.settings.video_encoder,
+            ),
         )
         uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
         tags = _merged_tags(["tipo:tweet", uso_tag], extra_tags)
@@ -373,7 +380,8 @@ class IngestPipeline:
             result = capture_website(url, capture_dir)
         screenshot_path = Path(result.screenshot_path)
         title = str(getattr(result, "title", "") or "")
-        suffix = "webm" if alpha else "mp4"
+        alpha_fmt = self.settings.default_alpha_format
+        suffix = alpha_fmt if alpha else "mp4"
         temp_output = work_dir / f"site3d.{suffix}"
         site_payload = Site3DPayload(
             screenshot_path=screenshot_path,
@@ -384,7 +392,11 @@ class IngestPipeline:
         render_site_3d(
             site_payload,
             temp_output,
-            RenderOptions(alpha=bool(alpha), encoder=self.settings.video_encoder),
+            RenderOptions(
+                alpha=bool(alpha),
+                alpha_format=alpha_fmt,
+                encoder=self.settings.video_encoder,
+            ),
         )
         uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
         site_tags = _merged_tags(["tipo:site3d", uso_tag], extra_tags)

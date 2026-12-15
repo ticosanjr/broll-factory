@@ -247,7 +247,6 @@ def test_mcp_v3_sfx_tools_and_export(env: EnvTuple, tmp_path: Path) -> None:
     folder.mkdir()
     synthesize_sfx("riser", folder / "riser.wav")
     folder_report = ingest_sfx(str(folder), auto_approve=True)
-    assert len(str(folder_report["created"])) >= 0
     assert folder_report["created"]
 
     out_fcpxml = tmp_path / "timeline.fcpxml"

@@ -533,6 +533,31 @@ class AssetRepository:
                 return None
             return self._record_from_row(conn, row)
 
+    def get_assets_by_ids(
+        self, asset_ids: Sequence[int]
+    ) -> dict[int, AssetRecord]:
+        """Carrega assets em lote (uma conexão, chunks de até 500 IDs)."""
+        ids = list(dict.fromkeys(int(item) for item in asset_ids))
+        if not ids:
+            return {}
+        result: dict[int, AssetRecord] = {}
+        with closing(self._connect()) as conn:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT * FROM assets WHERE id IN ({placeholders})", chunk
+                ).fetchall()
+                if not rows:
+                    continue
+                tags_by_id = self._tags_for(conn, [int(row["id"]) for row in rows])
+                for row in rows:
+                    asset_id = int(row["id"])
+                    result[asset_id] = self._row_to_record(
+                        row, tags_by_id.get(asset_id, [])
+                    )
+        return result
+
     def get_by_sha256(self, sha256: str) -> AssetRecord | None:
         with closing(self._connect()) as conn:
             row = conn.execute(
