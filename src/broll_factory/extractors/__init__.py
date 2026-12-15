@@ -34,9 +34,11 @@ from broll_factory.extractors.web import (
 )
 from broll_factory.extractors.web_utils import (
     DATA_URI_MIME_EXT,
+    canonicalize_url,
     decode_data_uri_to_file,
     detect_block_reason,
     infer_locale_from_url,
+    normalize_anchor_key,
     parse_text_fragment,
     parse_text_fragment_parts,
 )
@@ -57,6 +59,7 @@ __all__ = [
     "WebCaptureResult",
     "WebSessionConfig",
     "build_ytdlp_auth_args",
+    "canonicalize_url",
     "capture_website",
     "decode_data_uri_to_file",
     "detect_block_reason",
@@ -68,6 +71,7 @@ __all__ = [
     "extract_large_images",
     "extract_tweet_id",
     "infer_locale_from_url",
+    "normalize_anchor_key",
     "open_interactive_login_session",
     "parse_text_fragment",
     "parse_text_fragment_parts",

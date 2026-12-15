@@ -9,11 +9,12 @@
 <body>
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">broll-factory <span>v0.7</span></div>
+    <div class="brand">broll-factory <span>v0.10</span></div>
     <div class="status-line">
       <span id="api-status-dot" data-tooltip="Saúde da conexão com a API local (atualizado pela UI)"></span>
       <span>Jobs ativos:</span><span class="badge-count" id="badge-jobs-count">0</span>
     </div>
+    <button type="button" id="cmd-palette-btn" class="secondary cmd-palette-btn" data-tooltip="Paleta de comandos: navegue e crie cards sem o mouse">Busca rápida (Ctrl+K)</button>
     <nav id="tabs">
       <button type="button" class="tab-btn active" data-tab="inbox" data-tooltip="Fila de curadoria: aprove, rejeite e edite tags dos itens recém-ingresados">Inbox <span class="badge-count" id="badge-inbox-count">0</span></button>
       <button type="button" class="tab-btn" data-tab="gallery" data-tooltip="Acervo completo: busque, filtre e edite metadados de qualquer asset">Acervo</button>
@@ -208,10 +209,16 @@
             </div>
             <div class="row">
               <label class="field-label" for="ingest-site-duration">Duração do site (s)
-                <input type="number" id="ingest-site-duration" value="10" min="1" max="60" step="0.5" data-tooltip="Quanto tempo dura cada B-roll gerado a partir de uma página">
+                <input type="number" id="ingest-site-duration" value="8" min="1" max="60" step="0.5" data-tooltip="Quanto tempo dura cada B-roll gerado a partir de uma página">
               </label>
               <label class="field-label" for="ingest-site-camera">Câmera do site
-                <select id="ingest-site-camera" data-tooltip="full_turn gira e volta; spin_360 dá a volta completa; flat é plano 2D; static fica parado">
+                <select id="ingest-site-camera" data-tooltip="Órbita suave é o padrão elegante; full_turn gira e volta; spin_360 dá a volta completa; flat é plano 2D; static fica parado">
+                  <option value="gentle_orbit" selected>Órbita suave 3D — padrão elegante</option>
+                  <option value="auto_rotate">Rotação automática elegante</option>
+                  <option value="cinematic_push">Empurrão cinematográfico</option>
+                  <option value="drift_left">Deriva à esquerda</option>
+                  <option value="drift_right">Deriva à direita</option>
+                  <option value="showcase_reveal">Revelação showcase</option>
                   <option value="full_turn">Giro completo 3D</option>
                   <option value="spin_360">Giro 360°</option>
                   <option value="tilt_left">Inclinação esquerda</option>
@@ -223,12 +230,20 @@
                 </select>
               </label>
               <label class="field-label" for="ingest-site-scroll">Scroll da página
-                <select id="ingest-site-scroll" data-tooltip="Desce e sobe percorre a página e volta; none mantém a página parada">
+                <select id="ingest-site-scroll" data-tooltip="Desce suavemente é o padrão; desce e sobe percorre a página e volta; none mantém a página parada">
+                  <option value="down" selected>Desce suavemente — padrão</option>
                   <option value="down_up">Desce e sobe</option>
                   <option value="up_down">Sobe e desce</option>
-                  <option value="down">Só para baixo</option>
                   <option value="up">Só para cima</option>
                   <option value="none">Sem scroll (parado)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-site-window-fit">Janela do site
+                <select id="ingest-site-window-fit" data-tooltip="Adaptativa abraça o tamanho da página sem bordas mortas; tela quase cheia ocupa quase todo o quadro">
+                  <option value="adaptive" selected>Adaptativa ao tamanho da página</option>
+                  <option value="wide">Ampla</option>
+                  <option value="fullscreen">Tela quase cheia</option>
+                  <option value="compact">Compacta</option>
                 </select>
               </label>
             </div>
@@ -240,13 +255,41 @@
               <label class="field-label" for="ingest-clips-per-video">Clipes por vídeo
                 <input type="number" id="ingest-clips-per-video" value="5" min="1" max="40" data-tooltip="Quantidade máxima de clipes gerados por vídeo longo">
               </label>
+              <label class="field-label" for="ingest-look-effect">Cor do vídeo
+                <select id="ingest-look-effect" data-tooltip="Look de cor aplicado na normalização (passada única)">
+                  <option value="none">look: none</option>
+                  <option value="cinematic_warm">cinematic_warm</option>
+                  <option value="cinematic_cool">cinematic_cool</option>
+                  <option value="noir_bw">noir_bw</option>
+                  <option value="high_contrast">high_contrast</option>
+                  <option value="vignette">vignette</option>
+                  <option value="tech_cyan">tech_cyan</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-transition-effect">Transição
+                <select id="ingest-transition-effect" data-tooltip="Fade de entrada/saída aplicado na normalização">
+                  <option value="none">transition: none</option>
+                  <option value="fade_in">fade_in</option>
+                  <option value="fade_out">fade_out</option>
+                  <option value="fade_in_out">fade_in_out</option>
+                </select>
+              </label>
             </div>
           </div>
+          <div class="row">
+            <button type="button" id="ingest-group-btn" class="secondary" data-tooltip="Organiza os links por tipo e prevê criação, reúso e duplicados sem baixar nada">Organizar links por tipo</button>
+          </div>
+          <p class="muted">Regra de páginas: no modo animado, cada página gera 1 B-roll e os links repetidos são reutilizados; no modo estático com âncora localizada na tela, cada trecho distinto gera o seu.</p>
+          <div id="ingest-groups" aria-live="polite"></div>
           <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest" data-tooltip="Enfileira a ingestão em segundo plano e mostra o progresso">Ingerir em lote</button>
           <div id="job-progress-wrap" style="display:none">
             <div id="job-progress-bar"></div>
           </div>
           <div id="job-progress-label"></div>
+          <div id="job-progress-meta" class="progress-meta muted"></div>
+          <div class="row">
+            <button type="button" id="job-cancel-btn" class="danger secondary" style="display:none" data-tooltip="Cancela o job em andamento (cooperativo, entre itens/páginas)">Parar</button>
+          </div>
           <div id="ingest-report" class="muted"></div>
         </div>
       </div>
@@ -281,6 +324,32 @@
                 <option value="pan_left">pan_left</option>
                 <option value="pan_right">pan_right</option>
                 <option value="diagonal_kb">diagonal_kb</option>
+                <option value="zoom_in_slow">zoom_in_slow</option>
+                <option value="zoom_out_slow">zoom_out_slow</option>
+                <option value="diagonal_tl_br">diagonal_tl_br</option>
+                <option value="diagonal_br_tl">diagonal_br_tl</option>
+                <option value="pan_up">pan_up</option>
+                <option value="pan_down">pan_down</option>
+                <option value="static">static</option>
+              </select>
+            </label>
+            <label class="field-label" for="upload-look-effect">Cor do vídeo
+              <select id="upload-look-effect" data-tooltip="Look de cor aplicado na normalização (passada única)">
+                <option value="none">look: none</option>
+                <option value="cinematic_warm">cinematic_warm</option>
+                <option value="cinematic_cool">cinematic_cool</option>
+                <option value="noir_bw">noir_bw</option>
+                <option value="high_contrast">high_contrast</option>
+                <option value="vignette">vignette</option>
+                <option value="tech_cyan">tech_cyan</option>
+              </select>
+            </label>
+            <label class="field-label" for="upload-transition-effect">Transição
+              <select id="upload-transition-effect" data-tooltip="Fade de entrada/saída aplicado na normalização do upload">
+                <option value="none">transition: none</option>
+                <option value="fade_in">fade_in</option>
+                <option value="fade_out">fade_out</option>
+                <option value="fade_in_out">fade_in_out</option>
               </select>
             </label>
           </div>
@@ -407,6 +476,176 @@
             <h3>Preview</h3>
             <p class="muted">O PNG aparece aqui antes de você gerar o vídeo.</p>
             <img id="manual-preview-img" alt="Preview do tweet" style="display:none;width:100%;border-radius:12px">
+          </div>
+        </div>
+        <div class="surface studio-visual">
+          <h3>Estúdio Visual de Cards</h3>
+          <p class="muted">9 tipos de card com estilo, efeitos e proporção — preview rápido com scrubber e geração direto para o acervo.</p>
+          <div id="studio-card-types" class="card-type-grid"></div>
+          <div class="two-col">
+            <div>
+              <div id="studio-dynamic-fields"></div>
+              <details class="accordion" open>
+                <summary>Preset &amp; Tema</summary>
+                <div class="row">
+                  <label class="field-label" for="studio-preset">Preset de estilo
+                    <select id="studio-preset" data-tooltip="Presets built-in e os seus estilos salvos"></select>
+                  </label>
+                  <label class="field-label" for="studio-preset-name">Nome do preset
+                    <input type="text" id="studio-preset-name" placeholder="meu-estilo">
+                  </label>
+                  <button type="button" id="studio-save-preset-btn" class="secondary">Salvar estilo atual</button>
+                  <button type="button" id="studio-delete-preset-btn" class="secondary">Excluir preset</button>
+                </div>
+                <div class="row">
+                  <label class="field-label" for="studio-style-theme">Tema
+                    <select id="studio-style-theme">
+                      <option value="dark">dark</option>
+                      <option value="light">light</option>
+                      <option value="midnight">midnight</option>
+                      <option value="slate">slate</option>
+                      <option value="paper">paper</option>
+                      <option value="neon">neon</option>
+                      <option value="glass">glass</option>
+                    </select>
+                  </label>
+                  <span class="field-label">Cor de destaque
+                    <span id="studio-accent-swatches" class="color-swatches"></span>
+                    <input type="color" id="studio-accent-color" value="#1d9bf0">
+                  </span>
+                </div>
+                <div class="row">
+                  <label class="field-label" for="studio-bg-style">Fundo
+                    <select id="studio-bg-style">
+                      <option value="radial">radial</option>
+                      <option value="mesh">mesh</option>
+                      <option value="grid">grid</option>
+                      <option value="dots">dots</option>
+                      <option value="solid">solid</option>
+                      <option value="transparent">transparent</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-font-family">Fonte
+                    <select id="studio-font-family">
+                      <option value="sans">sans</option>
+                      <option value="serif">serif</option>
+                      <option value="mono">mono</option>
+                      <option value="editorial">editorial</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-corner-radius">Borda
+                    <select id="studio-corner-radius">
+                      <option value="sharp">sharp</option>
+                      <option value="rounded" selected>rounded</option>
+                      <option value="pill">pill</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-shadow-intensity">Sombra
+                    <select id="studio-shadow-intensity">
+                      <option value="none">none</option>
+                      <option value="soft">soft</option>
+                      <option value="deep" selected>deep</option>
+                      <option value="glow">glow</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="row">
+                  <label class="check"><input type="checkbox" id="studio-border-glow"> Brilho na borda</label>
+                  <label class="field-label" for="studio-badge-label">Kicker/Badge
+                    <input type="text" id="studio-badge-label" placeholder="ex.: NOVO" maxlength="48">
+                  </label>
+                  <label class="field-label" for="studio-watermark-text">Marca d'água
+                    <input type="text" id="studio-watermark-text" placeholder="ex.: broll-factory" maxlength="48">
+                  </label>
+                </div>
+              </details>
+              <details class="accordion" open>
+                <summary>Efeitos &amp; Animação</summary>
+                <div class="row">
+                  <label class="field-label" for="studio-entry-effect">Entrada
+                    <select id="studio-entry-effect">
+                      <option value="pop_back">pop_back</option>
+                      <option value="slide_up">slide_up</option>
+                      <option value="slide_left">slide_left</option>
+                      <option value="slide_right">slide_right</option>
+                      <option value="fade_scale">fade_scale</option>
+                      <option value="flip_in">flip_in</option>
+                      <option value="blur_reveal">blur_reveal</option>
+                      <option value="typewriter">typewriter</option>
+                      <option value="none">none</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-motion-effect">Movimento
+                    <select id="studio-motion-effect">
+                      <option value="gentle_float">gentle_float</option>
+                      <option value="zoom_in">zoom_in</option>
+                      <option value="zoom_out">zoom_out</option>
+                      <option value="pan_left">pan_left</option>
+                      <option value="pan_right">pan_right</option>
+                      <option value="tilt_3d">tilt_3d</option>
+                      <option value="breathe">breathe</option>
+                      <option value="ken_burns_subtle">ken_burns_subtle</option>
+                      <option value="static">static</option>
+                      <option value="center">center</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-exit-effect">Saída
+                    <select id="studio-exit-effect">
+                      <option value="none">none</option>
+                      <option value="fade_out">fade_out</option>
+                      <option value="slide_down">slide_down</option>
+                      <option value="zoom_out">zoom_out</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-highlight-style">Estilo de destaque
+                    <select id="studio-highlight-style">
+                      <option value="marker">marker</option>
+                      <option value="underline">underline</option>
+                      <option value="box">box</option>
+                      <option value="glow">glow</option>
+                    </select>
+                  </label>
+                </div>
+              </details>
+              <details class="accordion" open>
+                <summary>Formato &amp; Exportação</summary>
+                <div class="row">
+                  <label class="field-label" for="studio-aspect">Proporção
+                    <select id="studio-aspect">
+                      <option value="landscape_16_9">16:9 YouTube</option>
+                      <option value="portrait_9_16">9:16 Shorts/Reels</option>
+                      <option value="square_1_1">1:1 Feed</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-gen-duration">Duração (s)
+                    <input type="number" id="studio-gen-duration" value="5" step="0.5" min="0.5">
+                  </label>
+                  <label class="field-label" for="studio-gen-fps">FPS
+                    <input type="number" id="studio-gen-fps" value="30" min="1" max="120">
+                  </label>
+                  <label class="check"><input type="checkbox" id="studio-gen-alpha"> Fundo transparente (Alpha)</label>
+                  <label class="field-label" for="studio-gen-tags">Tags extras
+                    <input type="text" id="studio-gen-tags" placeholder="tema:tech, ent:exemplo">
+                  </label>
+                  <label class="check"><input type="checkbox" id="studio-auto-approve"> Aprovar automaticamente</label>
+                </div>
+              </details>
+              <div class="row">
+                <button type="button" id="studio-load-example-btn" class="secondary">Carregar Exemplo</button>
+                <button type="button" id="studio-generate-btn">Gerar B-roll</button>
+              </div>
+              <div id="studio-report" class="muted"></div>
+            </div>
+            <div class="surface studio-preview-panel">
+              <h3>Preview</h3>
+              <div id="studio-preview-stage" class="preview-stage">
+                <img id="studio-preview-img" alt="Preview do card selecionado" style="display:none;width:100%">
+              </div>
+              <label class="field-label" for="studio-sample-t"><span id="studio-sample-t-label">Quadro do preview: 50%</span>
+                <input type="range" id="studio-sample-t" min="0" max="100" value="50" step="1">
+              </label>
+              <button type="button" id="studio-preview-btn">Preview PNG</button>
+            </div>
           </div>
         </div>
       </div>
@@ -574,6 +813,31 @@
         </div>
         <div class="muted">O token é salvo no navegador (localStorage) e enviado como X-API-Key nas chamadas e como ?token= nas URLs de mídia.</div>
       </div>
+      <div class="surface">
+        <h3>Logs &amp; Debug (Exportar)</h3>
+        <p class="muted">Logs estruturados JSONL com segredos redigidos. Exporte para depuração ou baixe o pacote completo (logs + stats + jobs + doctor).</p>
+        <div class="row">
+          <label class="field-label" for="logs-level">Nível
+            <select id="logs-level" data-tooltip="Filtra por nível de severidade">
+              <option value="">Todos</option>
+              <option value="DEBUG">DEBUG</option>
+              <option value="INFO">INFO</option>
+              <option value="WARNING">WARNING</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+          </label>
+          <input type="text" id="logs-job-id" placeholder="job_id (opcional)" data-tooltip="Filtra logs de um job específico">
+          <input type="text" id="logs-q" placeholder="buscar nos logs" data-tooltip="Busca textual em evento, mensagem, URLs e detalhes">
+          <button type="button" id="logs-refresh" class="secondary">Atualizar logs</button>
+        </div>
+        <div class="row">
+          <button type="button" id="logs-export-jsonl" class="secondary">Exportar JSONL</button>
+          <button type="button" id="logs-export-txt" class="secondary">Exportar TXT</button>
+          <button type="button" id="logs-export-zip">Exportar Pacote Debug (.zip)</button>
+          <button type="button" id="logs-clear" class="danger secondary">Limpar logs</button>
+        </div>
+        <div id="logs-viewer" class="log-viewer" aria-live="polite"></div>
+      </div>
     </section>
   </main>
 </div>
@@ -652,7 +916,14 @@
   <kbd>J</kbd>/<kbd>K</kbd> próximo/anterior · <kbd>T</kbd> editar tags · <kbd>Space</kbd> tocar/pausar · <kbd>Esc</kbd> fechar painel · <kbd>?</kbd> ajuda
 </div>
 <div id="toast" role="status"></div>
+<div id="cmd-palette" class="cmd-palette" style="display:none" role="dialog" aria-label="Paleta de comandos">
+  <div class="cmd-palette-box">
+    <input type="text" id="cmd-palette-input" placeholder="Digite um comando... (Esc fecha)" autocomplete="off">
+    <div id="cmd-palette-results"></div>
+  </div>
+</div>
 <script src="/static/ui_helpers.js"></script>
+<script src="/static/card_studio.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import json
 import mimetypes
 import shutil
 import tempfile
@@ -28,6 +29,7 @@ from broll_factory.db import (
     AssetRepository,
     AssetSortBy,
     AssetStatus,
+    CardPresetRecord,
     DuplicateAssetError,
     LibraryStats,
     MediaType,
@@ -40,15 +42,29 @@ from broll_factory.extractors.video import (
     VideoExtractionError,
     search_youtube_urls,
 )
+from broll_factory.logging_utils import (
+    ExportFormat,
+    LogEntry,
+    LogLevel,
+    configure_log_store,
+    redact_secrets,
+)
 from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
 from broll_factory.media.ffmpeg import (
     FitMode,
     KenBurnsMotion,
+    VideoLookEffect,
+    VideoTransitionEffect,
     image_to_ken_burns,
     normalize_video,
 )
 from broll_factory.pipeline.export import export_match_plan_fcpxml
-from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
+from broll_factory.pipeline.ingest import (
+    BatchIngestReport,
+    IngestPipeline,
+    UrlGroupingPlan,
+    group_urls_for_ingest,
+)
 from broll_factory.pipeline.jobs import JobManager, JobRecord
 from broll_factory.pipeline.maintenance import (
     GcReport,
@@ -68,6 +84,13 @@ from broll_factory.pipeline.matcher import (
 )
 from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
+from broll_factory.render.cards import (
+    CARD_REGISTRY,
+    CardKind,
+    get_card_catalog,
+    render_card,
+)
+from broll_factory.render.cards import preview_card_png as preview_card_png_unified
 from broll_factory.render.renderer import (
     HeadlineCardPayload,
     QuoteCardPayload,
@@ -78,6 +101,11 @@ from broll_factory.render.renderer import (
     render_preview_png,
     render_quote_card,
     render_tweet_card,
+)
+from broll_factory.render.styles_config import (
+    CARD_STYLE_PRESETS,
+    AspectPreset,
+    CardStyleConfig,
 )
 from broll_factory.search.embedder import (
     BatchSearchItemResult,
@@ -93,6 +121,8 @@ from broll_factory.search.embedder import (
 
 _FIT_MODE_FORM: Any = Form(default="auto")
 _MOTION_FORM: Any = Form(default="zoom_in")
+_LOOK_FORM: Any = Form(default="none")
+_TRANSITION_FORM: Any = Form(default="none")
 _STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
 _STATIC_DIR = Path(__file__).parent / "static"
 _TWEET_TEMPLATE = (
@@ -187,6 +217,8 @@ class JobsIngestRequest(BaseModel):
     site_config: SiteRenderConfig | None = None
     slice_long_videos: bool = False
     clips_per_video: int = Field(default=5, ge=1, le=40)
+    look_effect: VideoLookEffect = "none"
+    transition_effect: VideoTransitionEffect = "none"
 
 
 class JobSliceRequest(BaseModel):
@@ -285,6 +317,31 @@ class ManualQuoteRequest(BaseModel):
     duration_sec: float = 5.0
 
 
+class CardPreviewRequest(BaseModel):
+    kind: str
+    payload: dict[str, object]
+    sample_t: float = 0.5
+    style_preset: str | None = None
+    aspect_preset: AspectPreset = "landscape_16_9"
+    alpha: bool | None = None
+
+
+class CardGenerateRequest(BaseModel):
+    kind: str
+    payload: dict[str, object]
+    extra_tags: list[str] = Field(default_factory=list)
+    duration_sec: float = 5.0
+    fps: int = 30
+    style_preset: str | None = None
+    aspect_preset: AspectPreset = "landscape_16_9"
+    auto_approve: bool = False
+
+
+class CardPresetCreateRequest(BaseModel):
+    name: str
+    style: CardStyleConfig
+
+
 class AssetStatusUpdate(BaseModel):
     status: AssetStatus
 
@@ -304,6 +361,13 @@ class IngestRequest(BaseModel):
     site_config: SiteRenderConfig | None = None
     slice_long_videos: bool = False
     clips_per_video: int = Field(default=5, ge=1, le=40)
+    look_effect: VideoLookEffect = "none"
+    transition_effect: VideoTransitionEffect = "none"
+
+
+class PreviewUrlsRequest(BaseModel):
+    urls: list[str] = Field(default_factory=list)
+    site_config: SiteRenderConfig | None = None
 
 
 def _not_found(asset_id: int) -> HTTPException:
@@ -417,6 +481,7 @@ def create_app(
         if job_manager is not None
         else JobManager(resolved_pipeline, resolved_sfx_pipeline)
     )
+    resolved_log_store = configure_log_store(resolved_settings)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -424,6 +489,7 @@ def create_app(
             yield
         finally:
             resolved_job_manager.shutdown(wait=False)
+            resolved_log_store.close()
 
     app = FastAPI(title="broll-factory", version=__version__, lifespan=lifespan)
     app.state.settings = resolved_settings
@@ -433,6 +499,7 @@ def create_app(
     app.state.embedder = resolved_embedder
     app.state.sfx_pipeline = resolved_sfx_pipeline
     app.state.job_manager = resolved_job_manager
+    app.state.log_store = resolved_log_store
     if music_pipeline is not None:
         resolved_music_pipeline = music_pipeline
     else:
@@ -945,6 +1012,8 @@ def create_app(
             site_config=body.site_config,
             slice_long_videos=bool(body.slice_long_videos),
             clips_per_video=int(body.clips_per_video),
+            look_effect=body.look_effect,
+            transition_effect=body.transition_effect,
         )
 
     @app.post("/api/jobs/ingest", status_code=202, response_model=JobRecord)
@@ -959,9 +1028,21 @@ def create_app(
                 site_config=body.site_config,
                 slice_long_videos=bool(body.slice_long_videos),
                 clips_per_video=int(body.clips_per_video),
+                look_effect=body.look_effect,
+                transition_effect=body.transition_effect,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ingest/preview-urls", response_model=UrlGroupingPlan)
+    async def preview_ingest_urls(body: PreviewUrlsRequest) -> UrlGroupingPlan:
+        if not body.urls:
+            raise HTTPException(status_code=400, detail="urls não pode ser vazia")
+        return group_urls_for_ingest(
+            list(body.urls),
+            repo=resolved_repo,
+            site_config=body.site_config,
+        )
 
     @app.get("/api/web/session-status")
     async def web_session_status() -> dict[str, object]:
@@ -1014,6 +1095,99 @@ def create_app(
         if record is None:
             raise HTTPException(status_code=404, detail=f"job não encontrado: {job_id}")
         return record
+
+    @app.post("/api/jobs/{job_id}/cancel", response_model=JobRecord)
+    async def cancel_job(job_id: str) -> JobRecord:
+        record = resolved_job_manager.cancel_job(job_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"job não encontrado: {job_id}")
+        return record
+
+    @app.get("/api/logs", response_model=list[LogEntry])
+    async def list_logs(
+        level: str | None = Query(default=None),
+        job_id: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=2000),
+    ) -> list[LogEntry]:
+        normalized_level: LogLevel | None = None
+        if level is not None and str(level).strip():
+            candidate = str(level).strip().upper()
+            if candidate not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+                raise HTTPException(status_code=400, detail=f"level inválido: {level}")
+            normalized_level = cast(LogLevel, candidate)
+        return resolved_log_store.query(
+            level=normalized_level,
+            job_id=job_id,
+            q=q,
+            limit=int(limit),
+        )
+
+    @app.get("/api/logs/export")
+    async def export_logs(
+        format: str = Query(default="zip"),
+        job_id: str | None = Query(default=None),
+        level: str | None = Query(default=None),
+        include_doctor: bool = Query(default=True),
+    ) -> Response:
+        normalized_format = str(format).strip().lower()
+        if normalized_format not in ("jsonl", "txt", "zip"):
+            raise HTTPException(
+                status_code=400, detail=f"formato não suportado: {format}"
+            )
+        normalized_level: LogLevel | None = None
+        if level is not None and str(level).strip():
+            candidate_level = str(level).strip().upper()
+            if candidate_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+                raise HTTPException(status_code=400, detail=f"level inválido: {level}")
+            normalized_level = cast(LogLevel, candidate_level)
+        extra_files: dict[str, bytes] = {}
+        if normalized_format == "zip":
+            stats_dump = redact_secrets(
+                resolved_repo.get_stats().model_dump(mode="json")
+            )
+            extra_files["stats.json"] = json.dumps(
+                stats_dump, ensure_ascii=False
+            ).encode("utf-8")
+            jobs_dump = redact_secrets(
+                {
+                    "jobs": [
+                        job.model_dump(mode="json")
+                        for job in resolved_job_manager.list_jobs(limit=50)
+                    ]
+                }
+            )
+            extra_files["jobs.json"] = json.dumps(
+                jobs_dump, ensure_ascii=False
+            ).encode("utf-8")
+            if include_doctor:
+                doctor_report = await asyncio.to_thread(
+                    run_doctor, resolved_settings
+                )
+                doctor_dump = redact_secrets(
+                    doctor_report.model_dump(mode="json")
+                )
+                extra_files["doctor.json"] = json.dumps(
+                    doctor_dump, ensure_ascii=False
+                ).encode("utf-8")
+        payload, media_type, filename = resolved_log_store.export_bytes(
+            cast(ExportFormat, normalized_format),
+            job_id=job_id,
+            level=normalized_level,
+            extra_files=extra_files,
+        )
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"'
+            },
+        )
+
+    @app.delete("/api/logs")
+    async def clear_logs() -> dict[str, int]:
+        cleared = resolved_log_store.clear()
+        return {"cleared": int(cleared)}
 
     @app.post("/api/assets/batch-status", response_model=BatchStatusResult)
     async def batch_status(body: BatchStatusRequest) -> BatchStatusResult:
@@ -1451,6 +1625,203 @@ def create_app(
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    def _resolve_card_preset(name: str) -> CardStyleConfig:
+        if name in CARD_STYLE_PRESETS:
+            return CARD_STYLE_PRESETS[name]
+        for record in resolved_repo.list_card_presets():
+            if record.name == name:
+                return record.style
+        raise HTTPException(
+            status_code=400, detail=f"style_preset desconhecido: {name!r}"
+        )
+
+    def _card_payload_with_preset(
+        payload: dict[str, object], style_preset: str | None
+    ) -> dict[str, object]:
+        merged = dict(payload)
+        if style_preset is not None and merged.get("style") is None:
+            merged["style"] = _resolve_card_preset(
+                style_preset
+            ).model_dump(mode="json")
+        return merged
+
+    def _render_card_preview_bytes(
+        kind: str,
+        payload: dict[str, object],
+        sample_t: float,
+        aspect_preset: AspectPreset,
+        alpha: bool | None,
+    ) -> bytes:
+        with tempfile.NamedTemporaryFile(
+            prefix="card-preview-",
+            suffix=".png",
+            dir=str(_tmp_dir()),
+            delete=False,
+        ) as tmp_handle:
+            temp_path = Path(tmp_handle.name)
+        try:
+            preview_card_png_unified(
+                cast(CardKind, kind),
+                payload,
+                temp_path,
+                sample_t=float(sample_t),
+                aspect_preset=aspect_preset,
+                alpha=alpha,
+            )
+            return temp_path.read_bytes()
+        finally:
+            with contextlib.suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+    def _card_title(payload: dict[str, object], kind: str) -> str:
+        for key in ("title", "label", "headline", "quote", "text", "author_name"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:80]
+        return f"card-{kind}"
+
+    def _generate_card(
+        body: CardGenerateRequest, validated_tags: list[str]
+    ) -> AssetRecord:
+        payload = _card_payload_with_preset(body.payload, body.style_preset)
+        style_raw = payload.get("style")
+        alpha_effective = bool(
+            payload.get("alpha")
+            or (isinstance(style_raw, dict) and style_raw.get("alpha"))
+        )
+        work_dir = Path(
+            tempfile.mkdtemp(prefix="card-generate-", dir=str(_tmp_dir()))
+        )
+        try:
+            suffix = (
+                f".{resolved_settings.default_alpha_format}"
+                if alpha_effective
+                else ".mp4"
+            )
+            temp_output = work_dir / f"card-{body.kind}{suffix}"
+            render_card(
+                cast(CardKind, body.kind),
+                payload,
+                temp_output,
+                RenderOptions(
+                    duration_sec=float(body.duration_sec),
+                    fps=int(body.fps),
+                    alpha=alpha_effective,
+                    alpha_format=resolved_settings.default_alpha_format,
+                    encoder=resolved_settings.video_encoder,
+                ),
+                aspect_preset=body.aspect_preset,
+            )
+            uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
+            tipo_tag = CARD_REGISTRY[cast(CardKind, body.kind)].default_tag
+            tags = list(
+                dict.fromkeys([tipo_tag, uso_tag, *validated_tags])
+            )
+            record = _register_manual_file(
+                temp_output,
+                f"card-{body.kind}",
+                body.kind,
+                _card_title(payload, body.kind),
+                tags,
+            )
+            if body.auto_approve and record.status != "approved":
+                record = resolved_repo.set_status(record.id, "approved")
+            return record
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    @app.get("/api/cards/catalog")
+    async def cards_catalog() -> dict[str, object]:
+        custom = {
+            record.name: record.style
+            for record in resolved_repo.list_card_presets()
+        }
+        return get_card_catalog(custom)
+
+    @app.post("/api/cards/preview")
+    async def cards_preview(body: CardPreviewRequest) -> Response:
+        try:
+            payload = _card_payload_with_preset(
+                body.payload, body.style_preset
+            )
+            content = await asyncio.to_thread(
+                _render_card_preview_bytes,
+                body.kind,
+                payload,
+                float(body.sample_t),
+                body.aspect_preset,
+                body.alpha,
+            )
+            return Response(content=content, media_type="image/png")
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/cards/generate", status_code=201, response_model=AssetRecord
+    )
+    async def cards_generate(body: CardGenerateRequest) -> AssetRecord:
+        if body.kind not in CARD_REGISTRY:
+            raise HTTPException(
+                status_code=400, detail=f"kind de card desconhecido: {body.kind!r}"
+            )
+        validated_tags = _validate_extra_tags(body.extra_tags)
+        if float(body.duration_sec) <= 0:
+            raise HTTPException(status_code=400, detail="duration_sec deve ser > 0")
+        if int(body.fps) not in (24, 25, 30, 50, 60):
+            raise HTTPException(
+                status_code=400, detail="fps deve ser um de (24, 25, 30, 50, 60)"
+            )
+        try:
+            return await asyncio.to_thread(
+                _generate_card, body, validated_tags
+            )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/cards/presets", response_model=list[CardPresetRecord])
+    async def list_card_presets_endpoint() -> list[CardPresetRecord]:
+        builtin = [
+            CardPresetRecord(name=name, style=style, builtin=True)
+            for name, style in CARD_STYLE_PRESETS.items()
+        ]
+        return [*builtin, *resolved_repo.list_card_presets()]
+
+    @app.post(
+        "/api/cards/presets", status_code=201, response_model=CardPresetRecord
+    )
+    async def create_card_preset(
+        body: CardPresetCreateRequest,
+    ) -> CardPresetRecord:
+        try:
+            return resolved_repo.save_card_preset(body.name, body.style)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/cards/presets/{name}")
+    async def delete_card_preset_endpoint(name: str) -> dict[str, object]:
+        if name in CARD_STYLE_PRESETS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"não é possível apagar preset built-in: {name!r}",
+            )
+        try:
+            deleted = resolved_repo.delete_card_preset(name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(
+                status_code=404, detail=f"preset não encontrado: {name!r}"
+            )
+        return {"deleted": True, "name": name}
+
     @app.post("/api/sfx/search", response_model=list[SearchHit])
     async def search_sfx(body: SfxSearchRequest) -> list[SearchHit]:
         try:
@@ -1583,6 +1954,8 @@ def create_app(
         auto_approve: bool = Form(default=False),
         fit_mode: FitMode = _FIT_MODE_FORM,
         motion: KenBurnsMotion = _MOTION_FORM,
+        look_effect: VideoLookEffect = _LOOK_FORM,
+        transition_effect: VideoTransitionEffect = _TRANSITION_FORM,
     ) -> AssetRecord:
         suffix = Path(file.filename or "").suffix.lower()
         video_exts = {".mp4", ".mov", ".mkv", ".webm"}
@@ -1628,6 +2001,8 @@ def create_app(
                             zoom_end=1.12 if ken_burns else 1.0,
                             encoder=resolved_settings.video_encoder,
                             motion=motion,
+                            look_effect=look_effect,
+                            transition_effect=transition_effect,
                         )
                     else:
                         normalize_video(
@@ -1635,6 +2010,8 @@ def create_app(
                             normalized_temp,
                             encoder=resolved_settings.video_encoder,
                             fit_mode=fit_mode,
+                            look_effect=look_effect,
+                            transition_effect=transition_effect,
                         )
                     merged_tags = list(
                         dict.fromkeys(
@@ -1756,6 +2133,9 @@ __all__ = [
     "MaintenanceReindexRequest",
     "ManualHeadlineRequest",
     "ManualQuoteRequest",
+    "CardGenerateRequest",
+    "CardPresetCreateRequest",
+    "CardPreviewRequest",
     "ManualTweetRequest",
     "MatchScriptRequest",
     "SearchRequest",

@@ -60,6 +60,7 @@
   var cardEl = null;
   var markEl = null;
   var cameraPreset = "zoom_in";
+  var styleObj = null;
   var Common = window.__BrollCommon;
   var el = Common.el;
   var waitForImages = Common.waitForImages;
@@ -78,6 +79,7 @@
     markEl = null;
     var presets = ["center", "pan_left", "pan_right", "zoom_in", "zoom_out"];
     cameraPreset = Common.resolveCameraPreset(state.camera_preset, presets, "zoom_in");
+    styleObj = (state.style && typeof state.style === "object") ? state.style : null;
     document.body.className = [
       state.theme === "light" ? "light" : "",
       state.alpha === true ? "alpha" : ""
@@ -112,6 +114,7 @@
     }
 
     stage.appendChild(cardEl);
+    if (styleObj) { Common.applyCardStyle(cardEl, styleObj, state); }
     if (document.fonts && document.fonts.ready) { await document.fonts.ready; }
     await waitForImages(cardEl);
     window.__renderFrame(0, 2);
@@ -120,6 +123,9 @@
 
   window.__renderFrame = function (frameIndex, totalFrames) {
     if (!cardEl) { return true; }
+    if (styleObj) {
+      return Common.applyCardMotionV2(cardEl, markEl, styleObj, frameIndex, totalFrames);
+    }
     return Common.applyCardMotion(cardEl, markEl, cameraPreset, frameIndex, totalFrames);
   };
 

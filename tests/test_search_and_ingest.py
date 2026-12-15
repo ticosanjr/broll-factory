@@ -334,9 +334,14 @@ def _fake_render_site(
 
 
 def _fake_ken_burns(
-    image_path: Path, output_path: Path, encoder: str = "auto", motion: str = "zoom_in"
+    image_path: Path,
+    output_path: Path,
+    encoder: str = "auto",
+    motion: str = "zoom_in",
+    look_effect: str = "none",
+    transition_effect: str = "none",
 ) -> MediaInfo:
-    _ = (encoder, motion)
+    _ = (encoder, motion, look_effect, transition_effect)
     return _write_fake_video(
         Path(output_path), f"ken-{Path(image_path).stem}", (30, 220, 30)
     )

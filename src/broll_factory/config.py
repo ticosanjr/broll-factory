@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     media_dir: Path | None = None
     thumb_dir: Path | None = None
     tmp_dir: Path | None = None
+    log_dir: Path | None = None
     video_encoder: VideoEncoder = "auto"
     tweet_provider: TweetProviderName = "auto"
     twitterapi_io_key: str | None = None
@@ -61,7 +62,11 @@ class Settings(BaseSettings):
     site_default_duration_sec: float = Field(default=10.0, gt=0.0, le=60.0)
 
     @field_validator(
-        "ytdlp_cookies_file", "web_user_data_dir", "web_storage_state_path", mode="before"
+        "ytdlp_cookies_file",
+        "web_user_data_dir",
+        "web_storage_state_path",
+        "log_dir",
+        mode="before",
     )
     @classmethod
     def _empty_cookies_file_to_none(cls, value: object) -> object:
@@ -98,6 +103,8 @@ class Settings(BaseSettings):
             self.thumb_dir = self.data_dir / "thumbs"
         if self.tmp_dir is None:
             self.tmp_dir = self.data_dir / "tmp"
+        if self.log_dir is None:
+            self.log_dir = self.data_dir / "logs"
         if self.sfx_dir is None:
             self.sfx_dir = self.data_dir / "sfx"
         if self.music_dir is None:
@@ -161,6 +168,7 @@ class Settings(BaseSettings):
             self.tmp_dir,
             self.sfx_dir,
             self.music_dir,
+            self.log_dir,
         ):
             if derived is not None:
                 dirs.append(derived)

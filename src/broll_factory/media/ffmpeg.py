@@ -25,7 +25,30 @@ ResolvedEncoder = Literal["h264_nvenc", "libx264"]
 AlphaFormat = Literal["webm", "mov"]
 BinaryName = Literal["ffmpeg", "ffprobe"]
 FitMode = Literal["auto", "cover", "blur_bg", "pad"]
-KenBurnsMotion = Literal["zoom_in", "zoom_out", "pan_left", "pan_right", "diagonal_kb"]
+KenBurnsMotion = Literal[
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "diagonal_kb",
+    "zoom_in_slow",
+    "zoom_out_slow",
+    "diagonal_tl_br",
+    "diagonal_br_tl",
+    "pan_up",
+    "pan_down",
+    "static",
+]
+VideoLookEffect = Literal[
+    "none",
+    "cinematic_warm",
+    "cinematic_cool",
+    "noir_bw",
+    "high_contrast",
+    "vignette",
+    "tech_cyan",
+]
+VideoTransitionEffect = Literal["none", "fade_in", "fade_out", "fade_in_out"]
 
 _FIT_MODES: tuple[str, ...] = ("auto", "cover", "blur_bg", "pad")
 _KEN_BURNS_MOTIONS: tuple[str, ...] = (
@@ -34,7 +57,48 @@ _KEN_BURNS_MOTIONS: tuple[str, ...] = (
     "pan_left",
     "pan_right",
     "diagonal_kb",
+    "zoom_in_slow",
+    "zoom_out_slow",
+    "diagonal_tl_br",
+    "diagonal_br_tl",
+    "pan_up",
+    "pan_down",
+    "static",
 )
+_VIDEO_LOOK_EFFECTS: tuple[str, ...] = (
+    "none",
+    "cinematic_warm",
+    "cinematic_cool",
+    "noir_bw",
+    "high_contrast",
+    "vignette",
+    "tech_cyan",
+)
+_VIDEO_TRANSITION_EFFECTS: tuple[str, ...] = (
+    "none",
+    "fade_in",
+    "fade_out",
+    "fade_in_out",
+)
+_VIDEO_LOOK_FILTERS: dict[str, tuple[str, ...]] = {
+    "none": (),
+    "cinematic_warm": (
+        "eq=contrast=1.08:saturation=1.18:brightness=0.02",
+        "colorbalance=rs=0.12:gs=0.04:bs=-0.08",
+    ),
+    "cinematic_cool": (
+        "eq=contrast=1.06:saturation=0.92:brightness=-0.01",
+        "colorbalance=rs=-0.06:gs=0.0:bs=0.10",
+    ),
+    "noir_bw": ("format=gray", "eq=contrast=1.25"),
+    "high_contrast": ("eq=contrast=1.35:saturation=1.10",),
+    "vignette": ("vignette=angle=PI/4",),
+    "tech_cyan": (
+        "eq=contrast=1.05:saturation=1.05",
+        "colorbalance=gs=0.05:bs=0.15",
+        "unsharp=5:5:0.6",
+    ),
+}
 
 _ENCODER_LINE_RE = re.compile(r"^[VAS][A-Z.]{5}$")
 _ALPHA_PIX_FMTS = frozenset(
@@ -365,6 +429,40 @@ def compute_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _video_look_filters(look_effect: VideoLookEffect) -> list[str]:
+    """Filtros do look de cor (passada única); fail-closed se inválido."""
+    if look_effect not in _VIDEO_LOOK_EFFECTS:
+        raise ValueError(f"look_effect inválido: {look_effect!r}")
+    return list(_VIDEO_LOOK_FILTERS[look_effect])
+
+
+def _video_transition_filters(
+    transition_effect: VideoTransitionEffect,
+    duration_sec: float | None,
+) -> list[str]:
+    """Filtros de fade de entrada/saída; fail-closed se inválido.
+
+    A duração do fade é ``min(0.4, duration/3)`` (mínimo 0.05s)
+    para vídeos curtos nunca sobreporem entrada/saída.
+    """
+    if transition_effect not in _VIDEO_TRANSITION_EFFECTS:
+        raise ValueError(f"transition_effect inválido: {transition_effect!r}")
+    if transition_effect == "none":
+        return []
+    fade_duration = (
+        0.4
+        if duration_sec is None
+        else min(0.4, max(0.05, float(duration_sec) / 3.0))
+    )
+    filters: list[str] = []
+    if transition_effect in ("fade_in", "fade_in_out"):
+        filters.append(f"fade=t=in:st=0:d={fade_duration:.3f}")
+    if transition_effect in ("fade_out", "fade_in_out") and duration_sec is not None:
+        fade_start = max(0.0, float(duration_sec) - fade_duration)
+        filters.append(f"fade=t=out:st={fade_start:.3f}:d={fade_duration:.3f}")
+    return filters
+
+
 def normalize_video(
     input_path: Path,
     output_path: Path,
@@ -375,6 +473,8 @@ def normalize_video(
     fit_mode: FitMode = "auto",
     start_sec: float | None = None,
     duration_sec: float | None = None,
+    look_effect: VideoLookEffect = "none",
+    transition_effect: VideoTransitionEffect = "none",
 ) -> MediaInfo:
     """Normaliza para ``width``x``height``/``fps`` sem áudio.
 
@@ -395,6 +495,17 @@ def normalize_video(
         raise ValueError("start_sec deve ser >= 0.0 quando informado")
     if duration_sec is not None and float(duration_sec) <= 0:
         raise ValueError("duration_sec deve ser > 0.0 quando informado")
+    look_filters = _video_look_filters(look_effect)
+    effective_duration = duration_sec
+    if (
+        transition_effect in ("fade_out", "fade_in_out")
+        and effective_duration is None
+    ):
+        effective_duration = float(probe_media(source).duration_sec)
+    transition_filters = _video_transition_filters(
+        transition_effect, effective_duration
+    )
+    effect_suffix = ",".join([*look_filters, *transition_filters])
     resolved_fit: FitMode = fit_mode
     if fit_mode == "auto":
         src_info = probe_media(source)
@@ -424,7 +535,9 @@ def normalize_video(
                 f"[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height},gblur=sigma=20,eq=brightness=-0.3[bg];"
                 f"[b]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
-                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p"
+                + (f",{effect_suffix}" if effect_suffix else "")
+                + "[v]"
             )
             filter_args = ["-filter_complex", filter_complex, "-map", "[v]"]
         elif resolved_fit == "cover":
@@ -433,6 +546,8 @@ def normalize_video(
                 f"scale={width}:{height}:force_original_aspect_ratio=increase,"
                 f"crop={width}:{height}"
             )
+            if effect_suffix:
+                video_filter = f"{video_filter},{effect_suffix}"
             filter_args = ["-vf", video_filter]
         else:  # pad (legado)
             video_filter = (
@@ -440,6 +555,8 @@ def normalize_video(
                 f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
             )
+            if effect_suffix:
+                video_filter = f"{video_filter},{effect_suffix}"
             filter_args = ["-vf", video_filter]
         cmd = [ffmpeg, "-hide_banner", "-y"]
         if start_sec is not None:
@@ -525,6 +642,46 @@ def _ken_burns_zoompan(
             f"(iw-iw/zoom)*(on/{denominator})",
             f"(ih-ih/zoom)*(on/{denominator})",
         )
+    if motion == "zoom_in_slow":
+        slow_cap = 1.0 + (zoom_end - 1.0) * 0.5
+        return (
+            f"min(1+{increment * 0.5:.10f}*on,{slow_cap:.10f})",
+            center_x,
+            center_y,
+        )
+    if motion == "zoom_out_slow":
+        slow_start = 1.0 + (zoom_end - 1.0) * 0.5
+        return (
+            f"max({slow_start:.10f}-{increment * 0.5:.10f}*on,1.0000000000)",
+            center_x,
+            center_y,
+        )
+    if motion == "diagonal_tl_br":
+        return (
+            f"min(1+{increment:.10f}*on,{zoom_end:.10f})",
+            f"(iw-iw/zoom)*(on/{denominator})",
+            f"(ih-ih/zoom)*(on/{denominator})",
+        )
+    if motion == "diagonal_br_tl":
+        return (
+            f"min(1+{increment:.10f}*on,{zoom_end:.10f})",
+            f"(iw-iw/zoom)*(1-on/{denominator})",
+            f"(ih-ih/zoom)*(1-on/{denominator})",
+        )
+    if motion == "pan_up":
+        return (
+            f"{zoom_end:.10f}",
+            center_x,
+            f"(ih-ih/zoom)*(1-on/{denominator})",
+        )
+    if motion == "pan_down":
+        return (
+            f"{zoom_end:.10f}",
+            center_x,
+            f"(ih-ih/zoom)*(on/{denominator})",
+        )
+    if motion == "static":
+        return "1.0000000000", "0", "0"
     raise ValueError(f"motion de Ken Burns inválido: {motion!r}")
 
 
@@ -537,6 +694,8 @@ def image_to_ken_burns(
     min_width: int = 800,
     encoder: VideoEncoder = "auto",
     motion: KenBurnsMotion = "zoom_in",
+    look_effect: VideoLookEffect = "none",
+    transition_effect: VideoTransitionEffect = "none",
 ) -> MediaInfo:
     """Converte imagem estática em clipe Ken Burns 1920x1080 sem áudio."""
     source = Path(image_path)
@@ -549,6 +708,10 @@ def image_to_ken_burns(
         raise ValueError("zoom_end deve ser >= 1.0")
     if motion not in _KEN_BURNS_MOTIONS:
         raise ValueError(f"motion de Ken Burns inválido: {motion!r}")
+    effect_filters = [
+        *_video_look_filters(look_effect),
+        *_video_transition_filters(transition_effect, float(duration_sec)),
+    ]
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp_input: Path | None = None
     tmp_output = _tmp_output_path(destination)
@@ -598,6 +761,8 @@ def image_to_ken_burns(
             f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}'"
             f":d=1:s=1920x1080:fps={fps}"
         )
+        if effect_filters:
+            video_filter = f"{video_filter},{','.join(effect_filters)}"
         cmd = [
             ffmpeg,
             "-hide_banner",
@@ -781,6 +946,8 @@ __all__ = [
     "MediaProcessingError",
     "ResolvedEncoder",
     "VideoEncoder",
+    "VideoLookEffect",
+    "VideoTransitionEffect",
     "compute_sha256",
     "encode_png_stream",
     "extract_middle_frame",

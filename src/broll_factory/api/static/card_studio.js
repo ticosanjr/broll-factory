@@ -1,0 +1,577 @@
+/* Estúdio Visual de Cards (v0.10) — 9 tipos, estilo customizável,
+   preview com scrubber e geração via API unificada. Offline, DOM seguro. */
+(function () {
+  "use strict";
+
+  var UI = window.__BrollUI || {};
+  var $ = UI.$ || function (id) { return document.getElementById(id); };
+  var el = UI.el || function (tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (typeof text === "string" && text.length > 0) { node.textContent = text; }
+    return node;
+  };
+  var apiFetch = UI.apiFetch;
+  var toast = UI.toast || function () {};
+  var withLoading = UI.withLoading || function (button, asyncFn) { return asyncFn(); };
+
+  var catalog = null;
+  var activeKind = "stat";
+  var initPromise = null;
+  var fieldEls = {};
+
+  var FALLBACK_KINDS = [
+    ["tweet", "Tweet / X"],
+    ["headline", "Manchete"],
+    ["quote", "Citação"],
+    ["stat", "Número / KPI"],
+    ["comparison", "Comparação"],
+    ["chart", "Gráfico"],
+    ["code", "Código / Terminal"],
+    ["list_timeline", "Lista / Timeline"],
+    ["social_comment", "Comentário Social"]
+  ];
+
+  /* spec: [chave, rótulo, tipo, opções?, padrão?] */
+  var FIELD_SPECS = {
+    tweet: [
+      ["author_name", "Autor", "text"],
+      ["author_handle", "Handle", "text"],
+      ["text", "Texto", "textarea"],
+      ["created_at", "Data", "text"],
+      ["verified", "Verificado", "checkbox", null, true],
+      ["highlight_phrase", "Trecho em destaque", "text"],
+      ["likes", "Curtidas", "number"],
+      ["retweets", "Reposts", "number"]
+    ],
+    headline: [
+      ["source_name", "Fonte", "text"],
+      ["headline", "Manchete", "text"],
+      ["subtitle", "Subtítulo", "text"],
+      ["published_at", "Publicado em", "text"],
+      ["highlight_phrase", "Trecho em destaque", "text"]
+    ],
+    quote: [
+      ["quote", "Citação", "textarea"],
+      ["author", "Autor", "text"],
+      ["context", "Contexto", "text"],
+      ["source_label", "Fonte", "text"],
+      ["highlight_phrase", "Trecho em destaque", "text"]
+    ],
+    stat: [
+      ["label", "Rótulo", "text"],
+      ["value", "Valor", "number"],
+      ["prefix", "Prefixo", "text"],
+      ["suffix", "Sufixo", "text"],
+      ["decimals", "Casas decimais", "number", null, 0],
+      ["delta_text", "Texto do delta", "text"],
+      ["delta_direction", "Direção do delta", "select", ["up", "down", "neutral"]],
+      ["subtitle", "Subtítulo", "text"],
+      ["source_label", "Fonte", "text"],
+      ["progress_pct", "Progresso (%)", "number"],
+      ["animate_counter", "Animar contador", "checkbox", null, true]
+    ],
+    comparison: [
+      ["title", "Título", "text"],
+      ["left_title", "Título esquerdo", "text"],
+      ["right_title", "Título direito", "text"],
+      ["subtitle", "Subtítulo", "text"],
+      ["source_label", "Fonte", "text"],
+      ["highlight_side", "Coluna destacada", "select", ["none", "left", "right"]]
+    ],
+    chart: [
+      ["title", "Título", "text"],
+      ["subtitle", "Subtítulo", "text"],
+      ["source_label", "Fonte", "text"],
+      ["unit", "Unidade", "text"],
+      ["chart_orientation", "Orientação", "select", ["horizontal", "vertical"]]
+    ],
+    code: [
+      ["title", "Título da janela", "text"],
+      ["language", "Linguagem", "select", ["python", "javascript", "bash", "json", "prompt", "text"]],
+      ["code", "Código", "textarea"],
+      ["output_text", "Saída", "textarea"],
+      ["highlight_lines", "Linhas destacadas (1,3)", "text"],
+      ["typewriter", "Efeito máquina de escrever", "checkbox", null, true],
+      ["show_line_numbers", "Números de linha", "checkbox", null, true]
+    ],
+    list_timeline: [
+      ["title", "Título", "text"],
+      ["subtitle", "Subtítulo", "text"],
+      ["source_label", "Fonte", "text"],
+      ["layout", "Layout", "select", ["checklist", "numbered", "timeline"]],
+      ["stagger_reveal", "Revelação sequencial", "checkbox", null, true]
+    ],
+    social_comment: [
+      ["platform", "Plataforma", "select", ["youtube", "reddit", "linkedin", "github", "callout", "definition"]],
+      ["author_name", "Autor", "text"],
+      ["author_meta", "Handle/meta", "text"],
+      ["text", "Texto", "textarea"],
+      ["highlight_phrase", "Trecho em destaque", "text"],
+      ["likes", "Curtidas", "number"],
+      ["replies_count", "Respostas", "number"],
+      ["reply_author", "Autor da resposta", "text"],
+      ["reply_text", "Resposta", "textarea"],
+      ["created_at", "Data", "text"]
+    ]
+  };
+
+  var ROW_SPECS = {
+    comparison: [
+      ["label", "Rótulo", "text"],
+      ["left_value", "Esquerda", "text"],
+      ["right_value", "Direita", "text"],
+      ["winner", "Vencedor", "select", ["none", "left", "right"]]
+    ],
+    chart: [
+      ["label", "Rótulo", "text"],
+      ["value", "Valor", "number"],
+      ["display_value", "Exibição", "text"],
+      ["color", "Cor (#RRGGBB)", "text"],
+      ["highlighted", "Destacada", "checkbox"]
+    ],
+    list_timeline: [
+      ["title", "Título", "text"],
+      ["detail", "Detalhe", "text"],
+      ["marker", "Marcador", "text"],
+      ["done", "Concluído", "checkbox"]
+    ]
+  };
+
+  var SWATCH_COLORS = [
+    "#1d9bf0", "#a855f7", "#22d3ee", "#f59e0b",
+    "#ef4444", "#22c55e", "#e7e9ea", "#111827"
+  ];
+
+  var ASPECT_RADII = {
+    landscape_16_9: "16 / 9",
+    portrait_9_16: "9 / 16",
+    square_1_1: "1 / 1"
+  };
+
+  function makeField(spec, value) {
+    var key = spec[0], label = spec[1], type = spec[2], options = spec[3], def = spec[4];
+    var wrapper = el("label", "field-label", label);
+    var input;
+    if (type === "textarea") {
+      input = el("textarea", null);
+    } else if (type === "select") {
+      input = el("select", null);
+      (options || []).forEach(function (opt) {
+        var option = document.createElement("option");
+        option.value = opt;
+        option.textContent = opt;
+        input.appendChild(option);
+      });
+    } else if (type === "checkbox") {
+      input = el("input", null);
+      input.type = "checkbox";
+      wrapper = el("label", "check");
+      wrapper.appendChild(input);
+      wrapper.appendChild(document.createTextNode(" " + label));
+      input.checked = value !== undefined ? Boolean(value) : def === true;
+      return { wrapper: wrapper, input: input };
+    } else {
+      input = el("input", null);
+      input.type = type === "number" ? "number" : "text";
+      if (type === "number") { input.step = "any"; }
+    }
+    input.value = value === undefined ? (def !== undefined ? String(def) : "") : String(value);
+    wrapper.appendChild(input);
+    return { wrapper: wrapper, input: input };
+  }
+
+  function buildScalarFields(container, kind, values) {
+    fieldEls = {};
+    (FIELD_SPECS[kind] || []).forEach(function (spec) {
+      var built = makeField(spec, values ? values[spec[0]] : undefined);
+      built.input.setAttribute("data-studio-field", spec[0]);
+      fieldEls[spec[0]] = built.input;
+      container.appendChild(built.wrapper);
+    });
+  }
+
+  function makeRow(kind, item) {
+    var row = el("div", "studio-row");
+    (ROW_SPECS[kind] || []).forEach(function (spec) {
+      var built = makeField(spec, item ? item[spec[0]] : undefined);
+      built.input.setAttribute("data-row-field", spec[0]);
+      row.appendChild(built.wrapper);
+    });
+    var removeBtn = el("button", "secondary", "Remover");
+    removeBtn.type = "button";
+    removeBtn.addEventListener("click", function () { row.remove(); });
+    row.appendChild(removeBtn);
+    return row;
+  }
+
+  function buildRowEditor(container, kind, items) {
+    var rowsBox = el("div", "studio-rows");
+    rowsBox.id = "studio-rows-box";
+    container.appendChild(rowsBox);
+    var initial = Array.isArray(items) && items.length ? items : [{}];
+    initial.forEach(function (item) { rowsBox.appendChild(makeRow(kind, item)); });
+    var addBtn = el("button", "secondary", "+ Adicionar linha");
+    addBtn.type = "button";
+    addBtn.addEventListener("click", function () {
+      rowsBox.appendChild(makeRow(kind, {}));
+    });
+    container.appendChild(addBtn);
+  }
+
+  function readField(input, spec) {
+    var type = spec[2];
+    if (type === "checkbox") { return input.checked; }
+    if (type === "number") {
+      if (input.value === "") { return undefined; }
+      return Number(input.value);
+    }
+    return input.value;
+  }
+
+  function collectPayload() {
+    var payload = {};
+    (FIELD_SPECS[activeKind] || []).forEach(function (spec) {
+      var input = fieldEls[spec[0]];
+      if (!input) { return; }
+      var value = readField(input, spec);
+      if (value !== undefined) { payload[spec[0]] = value; }
+    });
+    if (activeKind === "code") {
+      var linesRaw = String(payload.highlight_lines || "");
+      payload.highlight_lines = linesRaw.split(/[,\s]+/)
+        .map(function (part) { return parseInt(part, 10); })
+        .filter(function (n) { return Number.isFinite(n) && n > 0; });
+    }
+    var rowsBox = $("studio-rows-box");
+    if (rowsBox && ROW_SPECS[activeKind]) {
+      payload.items = Array.prototype.map.call(rowsBox.children, function (row) {
+        var item = {};
+        Array.prototype.forEach.call(row.querySelectorAll("[data-row-field]"), function (input) {
+          var key = input.getAttribute("data-row-field");
+          var spec = ROW_SPECS[activeKind].filter(function (s) { return s[0] === key; })[0];
+          var value = spec ? readField(input, spec) : input.value;
+          if (value !== undefined) { item[key] = value; }
+        });
+        return item;
+      });
+    }
+    payload.alpha = Boolean($("studio-gen-alpha") && $("studio-gen-alpha").checked);
+    payload.style = collectStyle();
+    return payload;
+  }
+
+  function collectStyle() {
+    function val(id) { var n = $(id); return n ? n.value : ""; }
+    function checked(id) { var n = $(id); return Boolean(n && n.checked); }
+    return {
+      theme: val("studio-style-theme") || "dark",
+      accent_color: (val("studio-accent-color") || "#1d9bf0").toLowerCase(),
+      background_style: val("studio-bg-style") || "radial",
+      font_family: val("studio-font-family") || "sans",
+      corner_radius: val("studio-corner-radius") || "rounded",
+      shadow_intensity: val("studio-shadow-intensity") || "deep",
+      entry_effect: val("studio-entry-effect") || "pop_back",
+      exit_effect: val("studio-exit-effect") || "none",
+      motion_effect: val("studio-motion-effect") || "gentle_float",
+      highlight_style: val("studio-highlight-style") || "marker",
+      border_glow: checked("studio-border-glow"),
+      badge_label: val("studio-badge-label") || "",
+      watermark_text: val("studio-watermark-text") || "",
+      alpha: checked("studio-gen-alpha")
+    };
+  }
+
+  function applyStyleToControls(style) {
+    if (!style) { return; }
+    function setVal(id, value) {
+      var n = $(id);
+      if (n && value !== undefined && value !== null) { n.value = String(value); }
+    }
+    function setChecked(id, value) {
+      var n = $(id);
+      if (n) { n.checked = Boolean(value); }
+    }
+    setVal("studio-style-theme", style.theme);
+    setVal("studio-accent-color", style.accent_color);
+    setVal("studio-bg-style", style.background_style);
+    setVal("studio-font-family", style.font_family);
+    setVal("studio-corner-radius", style.corner_radius);
+    setVal("studio-shadow-intensity", style.shadow_intensity);
+    setVal("studio-entry-effect", style.entry_effect);
+    setVal("studio-exit-effect", style.exit_effect);
+    setVal("studio-motion-effect", style.motion_effect);
+    setVal("studio-highlight-style", style.highlight_style);
+    setVal("studio-badge-label", style.badge_label);
+    setVal("studio-watermark-text", style.watermark_text);
+    setChecked("studio-border-glow", style.border_glow);
+    setChecked("studio-gen-alpha", style.alpha);
+    updatePreviewFrame();
+  }
+
+  function buildFields(kind, values) {
+    var container = $("studio-dynamic-fields");
+    if (!container) { return; }
+    container.replaceChildren();
+    buildScalarFields(container, kind, values);
+    if (ROW_SPECS[kind]) {
+      buildRowEditor(container, kind, values ? values.items : null);
+    }
+  }
+
+  function setActiveKind(kind) {
+    activeKind = kind;
+    document.querySelectorAll("[data-card-kind]").forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-card-kind") === kind);
+    });
+    buildFields(kind, null);
+  }
+
+  function buildTypeGrid() {
+    var grid = $("studio-card-types");
+    if (!grid) { return; }
+    grid.replaceChildren();
+    var cards = catalog && catalog.cards ? catalog.cards : FALLBACK_KINDS.map(function (p) {
+      return { kind: p[0], label: p[1], description: "" };
+    });
+    cards.forEach(function (card) {
+      var btn = el("button", "card-type-btn", card.label);
+      btn.type = "button";
+      btn.setAttribute("data-card-kind", card.kind);
+      if (card.description) { btn.setAttribute("data-tooltip", card.description); }
+      btn.addEventListener("click", function () { setActiveKind(card.kind); });
+      grid.appendChild(btn);
+    });
+  }
+
+  function fillPresetSelect(selected) {
+    var select = $("studio-preset");
+    if (!select) { return; }
+    select.replaceChildren();
+    var empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "(nenhum preset)";
+    select.appendChild(empty);
+    var presets = catalog && catalog.style_presets ? catalog.style_presets : {};
+    Object.keys(presets).sort().forEach(function (name) {
+      var option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      select.appendChild(option);
+    });
+    if (selected) { select.value = selected; }
+  }
+
+  function buildSwatches() {
+    var box = $("studio-accent-swatches");
+    if (!box) { return; }
+    box.replaceChildren();
+    SWATCH_COLORS.forEach(function (color) {
+      var btn = el("button", "color-swatch");
+      btn.type = "button";
+      btn.style.background = color;
+      btn.setAttribute("data-tooltip", color);
+      btn.setAttribute("aria-label", "Cor " + color);
+      btn.addEventListener("click", function () {
+        var input = $("studio-accent-color");
+        if (input) { input.value = color; }
+      });
+      box.appendChild(btn);
+    });
+  }
+
+  function updatePreviewFrame() {
+    var stage = $("studio-preview-stage");
+    var aspect = $("studio-aspect");
+    var alpha = $("studio-gen-alpha");
+    if (stage && aspect) {
+      stage.style.aspectRatio = ASPECT_RADII[aspect.value] || "16 / 9";
+      stage.classList.toggle("checker", Boolean(alpha && alpha.checked));
+    }
+    var slider = $("studio-sample-t");
+    var label = $("studio-sample-t-label");
+    if (slider && label) {
+      label.textContent = "Quadro do preview: " + slider.value + "%";
+    }
+  }
+
+  function fillFromExample(kind) {
+    var card = catalog && catalog.cards
+      ? catalog.cards.filter(function (c) { return c.kind === kind; })[0]
+      : null;
+    var example = card ? card.example : null;
+    if (!example) {
+      toast("Sem exemplo disponível para este card.", "warn");
+      return;
+    }
+    buildFields(kind, example);
+    if (example.style) { applyStyleToControls(example.style); }
+  }
+
+  async function refreshCatalog() {
+    var response = await apiFetch("/api/cards/catalog");
+    catalog = await response.json();
+    fillPresetSelect($("studio-preset") ? $("studio-preset").value : "");
+  }
+
+  async function init() {
+    if (initPromise) { return initPromise; }
+    initPromise = (async function () {
+      buildSwatches();
+      buildTypeGrid();
+      buildFields(activeKind, null);
+      updatePreviewFrame();
+      setActiveKind(activeKind);
+      try {
+        await refreshCatalog();
+        buildTypeGrid();
+        var activeBtn = document.querySelector('[data-card-kind="' + activeKind + '"]');
+        if (activeBtn) { activeBtn.classList.add("active"); }
+      } catch (e) {
+        toast("Falha ao carregar o catálogo de cards: " + e.message, "error");
+      }
+    })();
+    return initPromise;
+  }
+
+  function parseExtraTags(text) {
+    if (UI.parseTags) { return UI.parseTags(text); }
+    return String(text || "").split(/[\s,]+/).filter(Boolean);
+  }
+
+  function bindStudio() {
+    var presetSelect = $("studio-preset");
+    if (presetSelect) {
+      presetSelect.addEventListener("change", function () {
+        var style = catalog && catalog.style_presets
+          ? catalog.style_presets[presetSelect.value]
+          : null;
+        if (style) { applyStyleToControls(style); }
+      });
+    }
+    var saveBtn = $("studio-save-preset-btn");
+    if (saveBtn) {
+      saveBtn.addEventListener("click", function () {
+        UI.withLoading(saveBtn, async function () {
+          var nameInput = $("studio-preset-name");
+          var name = nameInput ? nameInput.value.trim() : "";
+          if (!name) {
+            toast("Informe um nome para o preset (ex.: meu-estilo).", "warn");
+            return;
+          }
+          var response = await apiFetch("/api/cards/presets", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: name, style: collectStyle() })
+          });
+          var record = await response.json();
+          await refreshCatalog();
+          fillPresetSelect(record.name);
+          toast("Preset salvo: " + record.name, "success");
+        }).catch(function (e) { toast(e.message, "error"); });
+      });
+    }
+    var deleteBtn = $("studio-delete-preset-btn");
+    if (deleteBtn) {
+      deleteBtn.addEventListener("click", function () {
+        UI.withLoading(deleteBtn, async function () {
+          var name = presetSelect ? presetSelect.value : "";
+          if (!name) {
+            toast("Selecione um preset salvo para excluir.", "warn");
+            return;
+          }
+          await apiFetch("/api/cards/presets/" + encodeURIComponent(name), { method: "DELETE" });
+          await refreshCatalog();
+          fillPresetSelect("");
+          toast("Preset excluído: " + name, "success");
+        }).catch(function (e) { toast(e.message, "error"); });
+      });
+    }
+    var loadBtn = $("studio-load-example-btn");
+    if (loadBtn) {
+      loadBtn.addEventListener("click", function () { fillFromExample(activeKind); });
+    }
+    var aspectSelect = $("studio-aspect");
+    if (aspectSelect) {
+      aspectSelect.addEventListener("change", updatePreviewFrame);
+    }
+    var alphaCheck = $("studio-gen-alpha");
+    if (alphaCheck) {
+      alphaCheck.addEventListener("change", updatePreviewFrame);
+    }
+    var slider = $("studio-sample-t");
+    if (slider) {
+      slider.addEventListener("input", updatePreviewFrame);
+    }
+    var previewBtn = $("studio-preview-btn");
+    if (previewBtn) {
+      previewBtn.addEventListener("click", function () {
+        UI.withLoading(previewBtn, async function () {
+          var response = await apiFetch("/api/cards/preview", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              kind: activeKind,
+              payload: collectPayload(),
+              sample_t: Number(slider ? slider.value : 50) / 100,
+              aspect_preset: aspectSelect ? aspectSelect.value : "landscape_16_9",
+              alpha: Boolean(alphaCheck && alphaCheck.checked)
+            })
+          });
+          var blob = await response.blob();
+          var img = $("studio-preview-img");
+          if (img) {
+            img.src = URL.createObjectURL(blob);
+            img.style.display = "block";
+          }
+          updatePreviewFrame();
+        }).catch(function (e) { toast(e.message, "error"); });
+      });
+    }
+    var generateBtn = $("studio-generate-btn");
+    if (generateBtn) {
+      generateBtn.addEventListener("click", function () {
+        UI.withLoading(generateBtn, async function () {
+          var tags = parseExtraTags($("studio-gen-tags") ? $("studio-gen-tags").value : "");
+          var response = await apiFetch("/api/cards/generate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              kind: activeKind,
+              payload: collectPayload(),
+              extra_tags: tags,
+              duration_sec: Number($("studio-gen-duration").value || 5),
+              fps: Number($("studio-gen-fps").value || 30),
+              aspect_preset: aspectSelect ? aspectSelect.value : "landscape_16_9",
+              auto_approve: Boolean($("studio-auto-approve") && $("studio-auto-approve").checked)
+            })
+          });
+          var record = await response.json();
+          var report = $("studio-report");
+          if (report) {
+            report.textContent = "B-roll criado: " + (record.title || record.file_path || "");
+          }
+          toast("B-roll gerado para o Inbox/Acervo.", "success");
+          if (UI.refreshBadges) { await UI.refreshBadges(); }
+          if (document.loadQueue) { await document.loadQueue(); }
+        }).catch(function (e) { toast(e.message, "error"); });
+      });
+    }
+    var studioBtn = document.querySelector('[data-subtab="studio"]');
+    if (studioBtn) {
+      studioBtn.addEventListener("click", function () { init(); });
+    }
+  }
+
+  bindStudio();
+
+  window.CardStudio = {
+    activate: init,
+    openKind: function (kind) {
+      init().then(function () { setActiveKind(kind); });
+    },
+    setActiveKind: setActiveKind,
+    collectPayload: collectPayload,
+    collectStyle: collectStyle
+  };
+})();

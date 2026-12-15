@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import json
+import shutil
+import tempfile
 from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 try:
     from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]
@@ -20,10 +24,23 @@ from broll_factory.db import (
     AssetRecord,
     AssetRepository,
     DuplicateAssetError,
+    normalize_tag,
 )
 from broll_factory.doctor import run_doctor
+from broll_factory.io_utils import write_bytes_atomic
+from broll_factory.logging_utils import (
+    ExportFormat,
+    LogLevel,
+    configure_log_store,
+    get_log_store,
+)
 from broll_factory.pipeline.export import export_match_plan_fcpxml
-from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
+from broll_factory.pipeline.ingest import (
+    BatchIngestReport,
+    IngestPipeline,
+    group_urls_for_ingest,
+)
+from broll_factory.pipeline.jobs import JobManager
 from broll_factory.pipeline.matcher import (
     attach_music_tracks,
     attach_sfx_suggestions,
@@ -33,7 +50,19 @@ from broll_factory.pipeline.matcher import (
 )
 from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.sfx import SfxIngestPipeline
-from broll_factory.render.renderer import SiteRenderConfig
+from broll_factory.render.cards import (
+    CARD_REGISTRY,
+    CardKind,
+    get_card_catalog,
+    render_card,
+)
+from broll_factory.render.cards import preview_card_png as preview_card_png_unified
+from broll_factory.render.renderer import RenderOptions, SiteRenderConfig
+from broll_factory.render.styles_config import (
+    CARD_STYLE_PRESETS,
+    AspectPreset,
+    CardStyleConfig,
+)
 from broll_factory.search.embedder import (
     BatchSearchQuery,
     Embedder,
@@ -49,6 +78,7 @@ pipeline: IngestPipeline | None = None
 embedder: Embedder | None = None
 sfx_pipeline: SfxIngestPipeline | None = None
 music_pipeline: MusicIngestPipeline | None = None
+job_manager: JobManager | None = None
 
 
 class _Context:
@@ -60,6 +90,7 @@ class _Context:
         resolved_pipeline: IngestPipeline,
         resolved_sfx_pipeline: SfxIngestPipeline | None = None,
         resolved_music_pipeline: MusicIngestPipeline | None = None,
+        resolved_job_manager: JobManager | None = None,
     ) -> None:
         self.settings = resolved_settings
         self.repo = resolved_repo
@@ -67,6 +98,7 @@ class _Context:
         self.pipeline = resolved_pipeline
         self.sfx_pipeline = resolved_sfx_pipeline
         self.music_pipeline = resolved_music_pipeline
+        self.job_manager = resolved_job_manager
 
 
 def configure_mcp(
@@ -77,8 +109,10 @@ def configure_mcp(
     embedder: Embedder | None = None,
     sfx_pipeline: SfxIngestPipeline | None = None,
     music_pipeline: MusicIngestPipeline | None = None,
+    job_manager: JobManager | None = None,
 ) -> _Context:
     """Configura as dependências globais usadas pelas tools (injeção de teste)."""
+    previous_job_manager = globals().get("job_manager")
     globals()["settings"] = settings
     globals()["repo"] = repo
     globals()["search_engine"] = search_engine
@@ -86,11 +120,16 @@ def configure_mcp(
     globals()["embedder"] = embedder
     globals()["sfx_pipeline"] = sfx_pipeline
     globals()["music_pipeline"] = music_pipeline
+    globals()["job_manager"] = job_manager
+    if previous_job_manager is not None and previous_job_manager is not job_manager:
+        with contextlib.suppress(Exception):
+            previous_job_manager.shutdown(wait=False)
     return _resolve_context()
 
 
 def _resolve_context() -> _Context:
-    global settings, repo, search_engine, pipeline, embedder, sfx_pipeline, music_pipeline
+    global settings, repo, search_engine, pipeline, embedder
+    global sfx_pipeline, music_pipeline, job_manager
     resolved_settings = settings if settings is not None else Settings()
     resolved_settings.ensure_dirs()
     resolved_repo = repo if repo is not None else AssetRepository(resolved_settings)
@@ -121,6 +160,11 @@ def _resolve_context() -> _Context:
         if music_pipeline is not None
         else MusicIngestPipeline(resolved_settings, resolved_repo, resolved_embedder)
     )
+    resolved_job_manager = (
+        job_manager
+        if job_manager is not None
+        else JobManager(resolved_pipeline, resolved_sfx_pipeline)
+    )
     settings = resolved_settings
     repo = resolved_repo
     search_engine = resolved_engine
@@ -128,6 +172,7 @@ def _resolve_context() -> _Context:
     embedder = resolved_embedder
     sfx_pipeline = resolved_sfx_pipeline
     music_pipeline = resolved_music_pipeline
+    job_manager = resolved_job_manager
     return _Context(
         resolved_settings,
         resolved_repo,
@@ -135,6 +180,7 @@ def _resolve_context() -> _Context:
         resolved_pipeline,
         resolved_sfx_pipeline,
         resolved_music_pipeline,
+        resolved_job_manager,
     )
 
 
@@ -752,6 +798,79 @@ def ingest_urls(
     return _report_to_dict(report)
 
 
+def group_urls(
+    urls: list[str],
+    site_config: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Agrupa URLs por tipo e prevê criação/reúso/dedupe (sem baixar nada)."""
+    context = _resolve_context()
+    resolved_site_config = (
+        SiteRenderConfig.model_validate(site_config)
+        if isinstance(site_config, dict)
+        else None
+    )
+    plan = group_urls_for_ingest(
+        list(urls), repo=context.repo, site_config=resolved_site_config
+    )
+    return plan.model_dump(mode="json")
+
+
+def cancel_job(job_id: str) -> dict[str, object] | None:
+    """Cancela um job (queued imediato; running cooperativo). None se inexistente."""
+    context = _resolve_context()
+    manager = context.job_manager
+    if manager is None:
+        raise RuntimeError("job_manager não configurado no contexto MCP")
+    record = manager.cancel_job(str(job_id))
+    return record.model_dump(mode="json") if record is not None else None
+
+
+def export_debug_logs(
+    output_path: str,
+    fmt: Literal["zip", "jsonl", "txt"] = "zip",
+    job_id: str | None = None,
+    level: str | None = None,
+) -> dict[str, object]:
+    """Exporta logs de debug (segredos redigidos) para ``output_path`` atomicamente."""
+    normalized_fmt = str(fmt).strip().lower()
+    if normalized_fmt not in ("zip", "jsonl", "txt"):
+        raise ValueError(f"formato não suportado: {fmt!r} (use zip, jsonl ou txt)")
+    normalized_level: LogLevel | None = None
+    if level is not None and str(level).strip():
+        candidate = str(level).strip().upper()
+        if candidate not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+            raise ValueError(f"level inválido: {level!r}")
+        normalized_level = cast(LogLevel, candidate)
+    context = _resolve_context()
+    store = get_log_store() or configure_log_store(context.settings)
+    entry_count = len(
+        store.query(level=normalized_level, job_id=job_id, limit=1_000_000)
+    )
+    extra_files: dict[str, bytes] = {}
+    if normalized_fmt == "zip":
+        extra_files["stats.json"] = json.dumps(
+            context.repo.get_stats().model_dump(mode="json"), ensure_ascii=False
+        ).encode("utf-8")
+        extra_files["doctor.json"] = json.dumps(
+            run_doctor(context.settings).model_dump(mode="json"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    payload, _media_type, _filename = store.export_bytes(
+        cast(ExportFormat, normalized_fmt),
+        job_id=job_id,
+        level=normalized_level,
+        extra_files=extra_files,
+    )
+    destination = Path(output_path)
+    write_bytes_atomic(destination, payload)
+    return {
+        "output_path": str(destination),
+        "format": normalized_fmt,
+        "size_bytes": int(len(payload)),
+        "entry_count": int(entry_count),
+    }
+
+
 def list_entities() -> list[str]:
     """Lista as entidades (tags ``ent:``) presentes no banco, ordenadas."""
     context = _resolve_context()
@@ -770,6 +889,139 @@ def list_entities() -> list[str]:
     return sorted(entities)
 
 
+def _resolve_card_preset(name: str, repo: AssetRepository) -> CardStyleConfig:
+    if name in CARD_STYLE_PRESETS:
+        return CARD_STYLE_PRESETS[name]
+    for record in repo.list_card_presets():
+        if record.name == name:
+            return record.style
+    raise ValueError(f"style_preset desconhecido: {name!r}")
+
+
+def _mcp_card_payload(
+    payload: dict[str, object],
+    style_preset: str | None,
+    repo: AssetRepository,
+) -> dict[str, object]:
+    merged = dict(payload)
+    if style_preset is not None and merged.get("style") is None:
+        merged["style"] = _resolve_card_preset(
+            style_preset, repo
+        ).model_dump(mode="json")
+    return merged
+
+
+def _mcp_card_title(payload: dict[str, object], kind: str) -> str:
+    for key in ("title", "label", "headline", "quote", "text", "author_name"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:80]
+    return f"card-{kind}"
+
+
+def list_card_types_and_effects() -> dict[str, object]:
+    """Catálogo completo: 9 cards, presets (built-in + custom) e efeitos."""
+    context = _resolve_context()
+    custom = {
+        record.name: record.style
+        for record in context.repo.list_card_presets()
+    }
+    return get_card_catalog(custom)
+
+
+def preview_card_broll(
+    kind: CardKind,
+    payload: dict[str, object],
+    output_path: str,
+    sample_t: float = 0.5,
+    style_preset: str | None = None,
+    aspect_preset: AspectPreset = "landscape_16_9",
+    alpha: bool | None = None,
+) -> dict[str, object]:
+    """Gera um PNG de preview de card em ``sample_t``."""
+    context = _resolve_context()
+    merged = _mcp_card_payload(payload, style_preset, context.repo)
+    result = preview_card_png_unified(
+        kind,
+        merged,
+        Path(output_path),
+        sample_t=float(sample_t),
+        aspect_preset=aspect_preset,
+        alpha=alpha,
+    )
+    return {
+        "output_path": str(result),
+        "kind": kind,
+        "aspect_preset": aspect_preset,
+    }
+
+
+def generate_card_broll(
+    kind: CardKind,
+    payload: dict[str, object],
+    extra_tags: list[str] | None = None,
+    duration_sec: float = 5.0,
+    fps: int = 30,
+    style_preset: str | None = None,
+    aspect_preset: AspectPreset = "landscape_16_9",
+    auto_approve: bool = False,
+) -> dict[str, object]:
+    """Renderiza um card, registra no banco e retorna o asset."""
+    context = _resolve_context()
+    info = CARD_REGISTRY.get(kind)
+    if info is None:
+        raise ValueError(f"kind de card desconhecido: {kind!r}")
+    validated_tags = [normalize_tag(tag) for tag in (extra_tags or [])]
+    if float(duration_sec) <= 0:
+        raise ValueError("duration_sec deve ser > 0")
+    if int(fps) not in (24, 25, 30, 50, 60):
+        raise ValueError("fps deve ser um de (24, 25, 30, 50, 60)")
+    merged = _mcp_card_payload(payload, style_preset, context.repo)
+    style_raw = merged.get("style")
+    alpha_effective = bool(
+        merged.get("alpha")
+        or (isinstance(style_raw, dict) and style_raw.get("alpha"))
+    )
+    tmp_root = context.settings.tmp_dir or (context.settings.data_dir / "tmp")
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="mcp-card-", dir=str(tmp_root)))
+    try:
+        suffix = (
+            f".{context.settings.default_alpha_format}"
+            if alpha_effective
+            else ".mp4"
+        )
+        temp_output = work_dir / f"card-{kind}{suffix}"
+        render_card(
+            kind,
+            merged,
+            temp_output,
+            RenderOptions(
+                duration_sec=float(duration_sec),
+                fps=int(fps),
+                alpha=alpha_effective,
+                alpha_format=context.settings.default_alpha_format,
+                encoder=context.settings.video_encoder,
+            ),
+            aspect_preset=aspect_preset,
+        )
+        uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
+        tags = list(dict.fromkeys([info.default_tag, uso_tag, *validated_tags]))
+        record = context.pipeline._register_file(
+            temp_file=temp_output,
+            stem_hint=f"card-{kind}",
+            source_url=None,
+            source_type=kind,
+            title=_mcp_card_title(merged, kind),
+            tags=tags,
+        )
+        if auto_approve and record.status != "approved":
+            record = context.repo.set_status(record.id, "approved")
+        return _asset_to_dict(record)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 # Registro MCP: apenas as versões com tool_guard entram no FastMCP; as funções
 # puras acima (importadas pelos testes) seguem lançando exceções de domínio.
 for _tool_fn in (
@@ -780,6 +1032,7 @@ for _tool_fn in (
     mark_sfx_used,
     ingest_sfx,
     export_timeline_fcpxml,
+    generate_card_broll,
     search_music,
     mark_music_used,
     ingest_music,
@@ -787,7 +1040,12 @@ for _tool_fn in (
     health_check,
     mark_broll_used,
     ingest_urls,
+    list_card_types_and_effects,
     list_entities,
+    group_urls,
+    cancel_job,
+    export_debug_logs,
+    preview_card_broll,
 ):
     mcp.tool()(tool_guard(_tool_fn))
 del _tool_fn
@@ -804,13 +1062,19 @@ run_server = run_mcp_server
 
 __all__ = [
     "call_guarded",
+    "cancel_job",
     "configure_mcp",
+    "export_debug_logs",
     "export_timeline_fcpxml",
+    "generate_card_broll",
     "get_library_stats",
+    "group_urls",
     "health_check",
     "ingest_music",
     "ingest_sfx",
     "ingest_urls",
+    "job_manager",
+    "list_card_types_and_effects",
     "list_entities",
     "mark_broll_used",
     "mark_music_used",
@@ -818,6 +1082,7 @@ __all__ = [
     "music_pipeline",
     "match_script_brolls",
     "mcp",
+    "preview_card_broll",
     "repo",
     "run_mcp_server",
     "search_broll",

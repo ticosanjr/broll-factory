@@ -13,6 +13,7 @@ from typing import Literal, cast
 from pydantic import BaseModel, Field, field_validator
 
 from broll_factory.config import Settings
+from broll_factory.render.styles_config import CARD_STYLE_PRESETS, CardStyleConfig
 
 AssetStatus = Literal["inbox", "approved", "rejected"]
 MediaType = Literal["video", "sfx", "music"]
@@ -72,7 +73,9 @@ CREATE TABLE IF NOT EXISTS assets (
     media_type TEXT NOT NULL DEFAULT 'video',
     description TEXT NOT NULL DEFAULT '',
     lufs REAL,
-    peak_db REAL
+    peak_db REAL,
+    canonical_url TEXT NOT NULL DEFAULT '',
+    anchor_key TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS tags (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -89,7 +92,15 @@ CREATE TABLE IF NOT EXISTS embeddings (
     dim INTEGER NOT NULL,
     vector BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS card_presets (
+    name TEXT PRIMARY KEY,
+    style_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
+
+_CARD_PRESET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,39}$")
 
 
 class AssetNotFoundError(LookupError):
@@ -177,6 +188,8 @@ class AssetCreate(BaseModel):
     sha256: str
     thumb_path: Path | None = None
     source_url: str | None = None
+    canonical_url: str = ""
+    anchor_key: str = ""
     source_type: str
     duration_sec: float = 0.0
     width: int = 0
@@ -225,6 +238,8 @@ class AssetRecord(BaseModel):
     sha256: str
     thumb_path: Path | None = None
     source_url: str | None = None
+    canonical_url: str = ""
+    anchor_key: str = ""
     source_type: str
     duration_sec: float
     width: int
@@ -275,6 +290,15 @@ class EmbeddingRow(BaseModel):
     dim: int
     vector: bytes
     last_used_at: datetime | None = None
+
+
+class CardPresetRecord(BaseModel):
+    """Preset de estilo de card persistido (custom; built-ins são virtuais)."""
+
+    name: str
+    style: CardStyleConfig
+    builtin: bool = False
+    updated_at: datetime | None = None
 
 
 class LibraryStats(BaseModel):
@@ -346,6 +370,8 @@ class AssetRepository:
                 "license": "TEXT NOT NULL DEFAULT 'local_curated'",
                 "license_version": "TEXT NOT NULL DEFAULT ''",
                 "attribution_required": "INTEGER NOT NULL DEFAULT 0",
+                "canonical_url": "TEXT NOT NULL DEFAULT ''",
+                "anchor_key": "TEXT NOT NULL DEFAULT ''",
             }
             for column, ddl in migrations.items():
                 if column not in columns:
@@ -357,6 +383,10 @@ class AssetRepository:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_assets_media_type_dhash "
                 "ON assets(media_type, dhash)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_canonical_anchor "
+                "ON assets(canonical_url, anchor_key)"
             )
             conn.commit()
 
@@ -410,6 +440,8 @@ class AssetRepository:
             sha256=str(row["sha256"]),
             thumb_path=Path(str(thumb)) if thumb is not None else None,
             source_url=str(row["source_url"]) if row["source_url"] is not None else None,
+            canonical_url=str(col("canonical_url", "") or ""),
+            anchor_key=str(col("anchor_key", "") or ""),
             source_type=str(row["source_type"]),
             duration_sec=float(row["duration_sec"]),
             width=int(row["width"]),
@@ -474,17 +506,20 @@ class AssetRepository:
             try:
                 cursor = conn.execute(
                     "INSERT INTO assets (file_path, sha256, thumb_path, source_url, "
+                    "canonical_url, anchor_key, "
                     "source_type, duration_sec, width, height, has_alpha, status, "
                     "title, created_at, last_used_at, use_count, media_type, "
                     "description, lufs, peak_db, peak_offset_sec, creator, license, "
                     "license_version, attribution_required, dhash, bpm, musical_key) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, "
                     "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         str(payload.file_path),
                         sha256,
                         str(payload.thumb_path) if payload.thumb_path else None,
                         payload.source_url,
+                        str(payload.canonical_url or ""),
+                        str(payload.anchor_key or ""),
                         payload.source_type,
                         float(payload.duration_sec),
                         int(payload.width),
@@ -528,6 +563,46 @@ class AssetRepository:
         with closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM assets WHERE id = ?", (asset_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._record_from_row(conn, row)
+
+    def find_by_canonical_url(
+        self,
+        canonical_url: str,
+        *,
+        anchor_key: str | None = None,
+        media_type: MediaType | None = "video",
+        statuses: Sequence[AssetStatus] = ("inbox", "approved"),
+    ) -> AssetRecord | None:
+        """Busca asset reutilizável pela URL canônica (e âncora, se informada)."""
+        canonical = str(canonical_url or "").strip()
+        if not canonical:
+            return None
+        status_list = [str(status) for status in statuses]
+        if not status_list:
+            return None
+        clauses = ["canonical_url = ?"]
+        params: list[object] = [canonical]
+        if anchor_key is not None:
+            clauses.append("anchor_key = ?")
+            params.append(str(anchor_key))
+        if media_type is not None:
+            clauses.append("media_type = ?")
+            params.append(str(media_type))
+        placeholders = ",".join("?" for _ in status_list)
+        clauses.append(f"status IN ({placeholders})")
+        params.extend(status_list)
+        if anchor_key is not None:
+            order_by = "id DESC"
+        else:
+            order_by = "CASE WHEN anchor_key = '' THEN 0 ELSE 1 END, id DESC"
+        where_sql = " AND ".join(clauses)
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                f"SELECT * FROM assets WHERE {where_sql} ORDER BY {order_by} LIMIT 1",
+                tuple(params),
             ).fetchone()
             if row is None:
                 return None
@@ -1030,6 +1105,71 @@ class AssetRepository:
             deleted = cursor.rowcount
         return deleted > 0
 
+    # -- presets de estilo de cards --------------------------------------
+
+    def save_card_preset(
+        self, name: str, style: CardStyleConfig
+    ) -> CardPresetRecord:
+        """Upsert de preset custom; nome inválido ou built-in → ``ValueError``."""
+        clean_name = str(name).strip()
+        if not _CARD_PRESET_NAME_RE.match(clean_name):
+            raise ValueError(
+                f"nome de preset inválido: {name!r}; esperado "
+                "^[a-z0-9][a-z0-9_-]{1,39}$"
+            )
+        if clean_name in CARD_STYLE_PRESETS:
+            raise ValueError(
+                f"nome colide com preset built-in: {clean_name!r}"
+            )
+        now = _format_dt(_now_utc())
+        style_json = style.model_dump_json()
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO card_presets (name, style_json, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET "
+                "style_json = excluded.style_json, updated_at = excluded.updated_at",
+                (clean_name, style_json, now, now),
+            )
+        return CardPresetRecord(
+            name=clean_name,
+            style=style,
+            builtin=False,
+            updated_at=_parse_dt(now),
+        )
+
+    def list_card_presets(self) -> list[CardPresetRecord]:
+        """Presets custom persistidos, ordenados por nome."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT name, style_json, updated_at FROM card_presets "
+                "ORDER BY name"
+            ).fetchall()
+        return [
+            CardPresetRecord(
+                name=str(row["name"]),
+                style=CardStyleConfig.model_validate_json(
+                    str(row["style_json"])
+                ),
+                builtin=False,
+                updated_at=_parse_dt(str(row["updated_at"]) or None),
+            )
+            for row in rows
+        ]
+
+    def delete_card_preset(self, name: str) -> bool:
+        """Remove um preset custom; ``False`` se inexistente."""
+        if str(name) in CARD_STYLE_PRESETS:
+            raise ValueError(
+                f"não é possível apagar preset built-in: {name!r}"
+            )
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                "DELETE FROM card_presets WHERE name = ?", (str(name),)
+            )
+            deleted = cursor.rowcount
+        return deleted > 0
+
 
 __all__ = [
     "ALLOWED_TAG_PREFIXES",
@@ -1038,6 +1178,7 @@ __all__ = [
     "AssetRecord",
     "AssetRepository",
     "AssetStatus",
+    "CardPresetRecord",
     "DuplicateAssetError",
     "EmbeddingRow",
     "AssetSortBy",

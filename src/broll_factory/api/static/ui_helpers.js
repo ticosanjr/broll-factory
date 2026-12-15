@@ -180,10 +180,40 @@
     if (badge) { badge.textContent = String(activeJobs.size); }
   }
 
+  function formatJobSeconds(value) {
+    if (value === null || value === undefined || value === "") { return ""; }
+    return Math.round(Number(value)) + "s";
+  }
+
+  function truncateMiddle(text, maxLen) {
+    var value = String(text || "");
+    var limit = maxLen || 64;
+    if (value.length <= limit) { return value; }
+    var head = Math.ceil((limit - 1) / 2);
+    var tail = Math.floor((limit - 1) / 2);
+    return value.slice(0, head) + "…" + value.slice(value.length - tail);
+  }
+
   function dockCardText(job) {
     var pct = Number(job.progress_pct || 0);
-    return job.status + " · " + (job.completed || 0) + "/" + (job.total || 0) + " (" + pct + "%)";
+    var parts = [
+      String(job.status || ""),
+      (job.completed || 0) + "/" + (job.total || 0) + " (" + pct + "%)",
+    ];
+    if (job.current_stage) { parts.push(String(job.current_stage)); }
+    var elapsed = formatJobSeconds(job.elapsed_sec);
+    if (elapsed) { parts.push(elapsed); }
+    var eta = formatJobSeconds(job.eta_sec);
+    if (eta) { parts.push("ETA " + eta); }
+    parts.push(
+      "C " + (job.created_ids || []).length +
+      " · R " + (job.reused_ids || []).length +
+      " · E " + (job.errors || []).length
+    );
+    return parts.join(" · ");
   }
+
+  var JOB_TERMINAL_STATUSES = ["completed", "failed", "cancelled"];
 
   var JobsDock = {
     track: function (jobId, label, inlineUi, onDone) {
@@ -192,6 +222,7 @@
       var titleEl = el("div", null, String(label || "Job") + " · " + String(jobId).slice(0, 8));
       titleEl.style.fontWeight = "700";
       var statusEl = el("div", "muted", "queued");
+      var itemEl = el("div", "muted progress-meta", "");
       var barWrap = el("div", "progress-wrap");
       var bar = el("div", "progress-bar");
       barWrap.appendChild(bar);
@@ -199,9 +230,26 @@
       closeBtn.type = "button";
       closeBtn.setAttribute("aria-label", "Fechar card do job");
       closeBtn.addEventListener("click", function () { card.remove(); });
+      var cancelBtn = el("button", "danger secondary job-cancel-btn", "Parar");
+      cancelBtn.type = "button";
+      cancelBtn.setAttribute("data-tooltip", "Cancela o job em andamento (cooperativo)");
+      cancelBtn.addEventListener("click", async function () {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = "Cancelando...";
+        try {
+          await apiFetch("/api/jobs/" + encodeURIComponent(jobId) + "/cancel", { method: "POST" });
+          cancelBtn.textContent = "Cancelado";
+        } catch (e) {
+          cancelBtn.disabled = false;
+          cancelBtn.textContent = "Parar";
+          toast(e.message, "error");
+        }
+      });
       card.appendChild(titleEl);
       card.appendChild(statusEl);
+      card.appendChild(itemEl);
       card.appendChild(barWrap);
+      card.appendChild(cancelBtn);
       card.appendChild(closeBtn);
       if (dock) { dock.appendChild(card); }
 
@@ -214,15 +262,36 @@
         if (inlineUi.wrap) { inlineUi.wrap.style.display = "block"; }
         if (inlineUi.bar) { inlineUi.bar.style.width = Number(job.progress_pct || 0) + "%"; }
         if (inlineUi.label) {
+          var itemText = job.current_item ? " · " + truncateMiddle(job.current_item, 64) : "";
           inlineUi.label.textContent =
-            "Job " + String(job.job_id || jobId).slice(0, 8) + " · " + job.status + " · " +
-            (job.completed || 0) + "/" + (job.total || 0) + " (" + Number(job.progress_pct || 0) + "%)";
+            "Job " + String(job.job_id || jobId).slice(0, 8) + " · " + dockCardText(job) + itemText;
+          inlineUi.label.title = String(job.current_item || "");
+        }
+        if (inlineUi.meta) {
+          var bits = [];
+          if (job.current_stage) { bits.push(String(job.current_stage)); }
+          var elapsed = formatJobSeconds(job.elapsed_sec);
+          if (elapsed) { bits.push("tempo " + elapsed); }
+          var eta = formatJobSeconds(job.eta_sec);
+          if (eta) { bits.push("ETA " + eta); }
+          bits.push(
+            "Criados " + (job.created_ids || []).length +
+            " · Reutilizados " + (job.reused_ids || []).length +
+            " · Erros " + (job.errors || []).length
+          );
+          inlineUi.meta.textContent = bits.join(" · ");
         }
       }
 
       function updateCard(job) {
         statusEl.textContent = dockCardText(job);
+        statusEl.title = String(job.current_item || "");
+        itemEl.textContent = job.current_item ? truncateMiddle(job.current_item, 56) : "";
+        itemEl.title = String(job.current_item || "");
         bar.style.width = Number(job.progress_pct || 0) + "%";
+        if (JOB_TERMINAL_STATUSES.indexOf(String(job.status || "")) !== -1) {
+          cancelBtn.style.display = "none";
+        }
         updateInline(job);
       }
 
@@ -233,11 +302,14 @@
           var response = await apiFetch("/api/jobs/" + jobId);
           var current = await response.json();
           updateCard(current);
-          if (current.status === "completed" || current.status === "failed") {
+          if (JOB_TERMINAL_STATUSES.indexOf(String(current.status || "")) !== -1) {
             clearInterval(timer);
             activeJobs.delete(jobId);
             updateJobsBadge();
             card.classList.add(current.status);
+            if (current.status === "cancelled") {
+              statusEl.textContent = "cancelled · " + (current.completed || 0) + "/" + (current.total || 0);
+            }
             if (current.status === "failed") {
               var errors = current.errors || [];
               var first = errors.length ? String(errors[0]) : "erro desconhecido";
@@ -566,6 +638,134 @@
 
   bindDrawerOnce();
 
+  /* Paleta de comandos (Ctrl+K) */
+  var cmdPaletteCommands = null;
+
+  function cmdActivateTab(tabName) {
+    var btn = document.querySelector('[data-tab="' + tabName + '"]');
+    if (btn) { btn.click(); }
+  }
+
+  function cmdActivateSubtab(subtabName) {
+    var btn = document.querySelector('[data-subtab="' + subtabName + '"]');
+    if (btn) { btn.click(); }
+  }
+
+  function cmdOpenStudioKind(kind) {
+    cmdActivateTab("ingest");
+    cmdActivateSubtab("studio");
+    if (window.CardStudio && window.CardStudio.openKind) {
+      window.CardStudio.openKind(kind);
+    }
+  }
+
+  function cmdClickById(id) {
+    var node = document.getElementById(id);
+    if (node) { node.click(); }
+  }
+
+  function cmdCommands() {
+    if (cmdPaletteCommands) { return cmdPaletteCommands; }
+    var cardKinds = [
+      ["tweet", "Tweet / X"],
+      ["headline", "Manchete"],
+      ["quote", "Citação"],
+      ["stat", "Número / KPI"],
+      ["comparison", "Comparação"],
+      ["chart", "Gráfico"],
+      ["code", "Código / Terminal"],
+      ["list_timeline", "Lista / Timeline"],
+      ["social_comment", "Comentário Social"]
+    ];
+    cmdPaletteCommands = [
+      { label: "Ir para Inbox", keywords: "inbox curadoria fila", run: function () { cmdActivateTab("inbox"); } },
+      { label: "Ir para Acervo", keywords: "acervo galeria assets", run: function () { cmdActivateTab("gallery"); } },
+      { label: "Ir para Ingestão & Criação", keywords: "ingestao urls upload", run: function () { cmdActivateTab("ingest"); } },
+      { label: "Ir para Entidades & YouTube", keywords: "entidades youtube descobrir", run: function () { cmdActivateTab("entities"); } },
+      { label: "Ir para Roteiro & FCPXML", keywords: "roteiro script srt fcpxml", run: function () { cmdActivateTab("script"); } },
+      { label: "Ir para Diagnóstico & Sistema", keywords: "diagnostico sistema doctor manutencao", run: function () { cmdActivateTab("system"); } },
+      { label: "Abrir Estúdio de Cards", keywords: "studio cards criar card manual", run: function () { cmdOpenStudioKind("stat"); } },
+      { label: "Organizar links por tipo", keywords: "organizar links tipo agrupar urls", run: function () { cmdActivateTab("ingest"); cmdActivateSubtab("urls"); cmdClickById("ingest-group-btn"); } },
+      { label: "Exportar Logs", keywords: "logs exportar jsonl txt zip", run: function () { cmdActivateTab("system"); cmdClickById("logs-export-jsonl"); } }
+    ];
+    cardKinds.forEach(function (pair) {
+      var kind = pair[0];
+      var label = pair[1];
+      cmdPaletteCommands.push({
+        label: "Criar card: " + label,
+        keywords: ("criar card " + kind + " " + label).toLowerCase(),
+        run: function () { cmdOpenStudioKind(kind); }
+      });
+    });
+    return cmdPaletteCommands;
+  }
+
+  function cmdPaletteRender(filter) {
+    var results = document.getElementById("cmd-palette-results");
+    if (!results) { return; }
+    results.replaceChildren();
+    var query = String(filter || "").trim().toLowerCase();
+    cmdCommands().forEach(function (cmd) {
+      if (query && (cmd.label + " " + cmd.keywords).toLowerCase().indexOf(query) < 0) {
+        return;
+      }
+      var item = el("button", "cmd-item", cmd.label);
+      item.type = "button";
+      item.addEventListener("click", function () {
+        cmdPaletteClose();
+        cmd.run();
+      });
+      results.appendChild(item);
+    });
+  }
+
+  function cmdPaletteOpen() {
+    var overlay = document.getElementById("cmd-palette");
+    var input = document.getElementById("cmd-palette-input");
+    if (!overlay) { return; }
+    overlay.style.display = "flex";
+    cmdPaletteRender(input ? input.value : "");
+    if (input) { input.focus(); input.select(); }
+  }
+
+  function cmdPaletteClose() {
+    var overlay = document.getElementById("cmd-palette");
+    if (overlay) { overlay.style.display = "none"; }
+  }
+
+  function cmdPaletteToggle() {
+    var overlay = document.getElementById("cmd-palette");
+    if (!overlay) { return; }
+    if (overlay.style.display === "none" || overlay.style.display === "") {
+      cmdPaletteOpen();
+    } else {
+      cmdPaletteClose();
+    }
+  }
+
+  (function bindCmdPalette() {
+    var btn = document.getElementById("cmd-palette-btn");
+    if (btn) { btn.addEventListener("click", cmdPaletteToggle); }
+    var input = document.getElementById("cmd-palette-input");
+    if (input) {
+      input.addEventListener("input", function () { cmdPaletteRender(input.value); });
+    }
+    var overlay = document.getElementById("cmd-palette");
+    if (overlay) {
+      overlay.addEventListener("click", function (event) {
+        if (event.target === overlay) { cmdPaletteClose(); }
+      });
+    }
+    document.addEventListener("keydown", function (event) {
+      if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "k") {
+        event.preventDefault();
+        cmdPaletteToggle();
+        return;
+      }
+      if (event.key === "Escape") { cmdPaletteClose(); }
+    });
+  })();
+
   window.__BrollUI = {
     $: $,
     el: el,
@@ -582,5 +782,11 @@
     refreshBadges: refreshBadges,
     openAssetDrawer: openAssetDrawer,
     closeAssetDrawer: closeAssetDrawer,
+    CmdPalette: {
+      open: cmdPaletteOpen,
+      close: cmdPaletteClose,
+      toggle: cmdPaletteToggle,
+      render: cmdPaletteRender
+    },
   };
 })();
