@@ -7,12 +7,14 @@ import contextlib
 import io
 import json
 import re
+import shutil
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -142,6 +144,7 @@ class WebSessionConfig(BaseModel):
     fallback_headed: bool = True
     challenge_wait_sec: float = 12.0
     locale: str = "auto"
+    extension_dirs: list[Path] = Field(default_factory=list)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> WebSessionConfig:
@@ -154,6 +157,7 @@ class WebSessionConfig(BaseModel):
             fallback_headed=settings.web_fallback_headed,
             challenge_wait_sec=settings.web_challenge_wait_sec,
             locale=settings.web_default_locale,
+            extension_dirs=settings.parsed_web_extension_dirs(),
         )
 
 
@@ -169,6 +173,8 @@ class WebCaptureResult(BaseModel):
     recommended_scroll_start_pct: float = 0.0
     recommended_scroll_end_pct: float = 0.65
     matched_excerpt: str = ""
+    primary_image_url: str | None = None
+    embedded_video_urls: list[str] = Field(default_factory=list)
 
 
 def _validate_http_url(url: str) -> str:
@@ -337,12 +343,31 @@ def _open_web_page(
         if viewport_mode == "mobile"
         else _DESKTOP_USER_AGENT
     )
+    extension_paths: list[Path] = []
+    if session.extension_dirs and not session.cdp_url:
+        for raw_dir in session.extension_dirs:
+            candidate = Path(raw_dir).expanduser()
+            if not candidate.exists() or not candidate.is_dir():
+                raise FileNotFoundError(
+                    f"diretório de extensão web não encontrado: {candidate}"
+                )
+            extension_paths.append(candidate)
+    extension_args = list(stealth_args)
+    if extension_paths:
+        joined = ",".join(str(path) for path in extension_paths)
+        extension_args.extend(
+            [
+                f"--disable-extensions-except={joined}",
+                f"--load-extension={joined}",
+            ]
+        )
     browser: Any = None
     context: Any = None
     page: Any = None
     owns_browser = False
     owns_context = False
     is_cdp = False
+    temp_profile_dir: Path | None = None
     try:
         if session.cdp_url:
             is_cdp = True
@@ -371,6 +396,35 @@ def _open_web_page(
             if viewport_mode != "desktop":
                 with contextlib.suppress(Exception):
                     page.set_viewport_size(viewport_obj)
+        elif extension_paths:
+            if session.user_data_dir is not None:
+                profile_dir = Path(session.user_data_dir)
+                profile_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                temp_profile_dir = Path(
+                    tempfile.mkdtemp(prefix="broll-web-ext-")
+                )
+                profile_dir = temp_profile_dir
+            try:
+                context = driver.chromium.launch_persistent_context(
+                    str(profile_dir),
+                    headless=False,
+                    channel=channel,
+                    viewport=viewport_obj,
+                    device_scale_factor=dsf,
+                    is_mobile=is_mobile,
+                    has_touch=has_touch,
+                    user_agent=user_agent,
+                    locale=locale,
+                    args=extension_args,
+                )
+            except Exception as exc:
+                raise WebCaptureError(
+                    "falha ao abrir contexto com extensões web "
+                    f"({', '.join(str(p) for p in extension_paths)}): {exc}"
+                ) from exc
+            owns_context = True
+            page = context.new_page()
         elif session.user_data_dir is not None:
             user_data_dir = Path(session.user_data_dir)
             user_data_dir.mkdir(parents=True, exist_ok=True)
@@ -434,6 +488,9 @@ def _open_web_page(
         if owns_browser and browser is not None:
             with contextlib.suppress(Exception):
                 browser.close()
+        if temp_profile_dir is not None:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(temp_profile_dir, ignore_errors=True)
 
 
 def _page_title_and_body(page: Any) -> tuple[str, str]:
@@ -703,6 +760,145 @@ def _collect_page_image_infos(page: Any) -> list[Mapping[str, object]]:
     return infos
 
 
+_VIDEO_RESPONSE_CONTENT_TYPES: tuple[str, ...] = (
+    "video/mp4",
+    "video/webm",
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+)
+
+
+def _normalize_media_url(raw: object, base_url: str) -> str:
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip()
+    if not value or value.startswith(("data:", "blob:", "javascript:")):
+        return ""
+    resolved = urljoin(base_url, value)
+    parsed = urlparse(resolved)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    return resolved
+
+
+def _append_unique_url(items: list[str], value: str) -> None:
+    if value and value not in items:
+        items.append(value)
+
+
+def _response_is_video(response: Any) -> bool:
+    url = ""
+    with contextlib.suppress(Exception):
+        url = str(response.url or "")
+    if not url:
+        return False
+    content_type = ""
+    with contextlib.suppress(Exception):
+        headers = response.headers
+        if isinstance(headers, Mapping):
+            content_type = str(headers.get("content-type", "")).lower()
+    if any(marker in content_type for marker in _VIDEO_RESPONSE_CONTENT_TYPES):
+        return True
+    path = urlparse(url).path.lower()
+    return path.endswith((".mp4", ".webm", ".m3u8"))
+
+
+def _track_video_response(response: Any, tracked: list[str]) -> None:
+    try:
+        if not _response_is_video(response):
+            return
+        url = str(response.url or "").strip()
+        if url.startswith(("http://", "https://")):
+            _append_unique_url(tracked, url)
+    except Exception:
+        return
+
+
+def _attach_video_response_listener(page: Any, tracked: list[str]) -> None:
+    try:
+        page.on(
+            "response",
+            lambda response: _track_video_response(response, tracked),
+        )
+    except Exception:
+        return
+
+
+_MEDIA_INFO_SCRIPT = """
+() => {
+  const meta = document.querySelector(
+    'meta[property="og:image"], meta[name="og:image"], meta[name="twitter:image"]'
+  );
+  const primaryRaw = meta ? String(meta.getAttribute("content") || "").trim() : "";
+  let hero = "";
+  if (!primaryRaw) {
+    const explicit = document.querySelector(
+      'article img, main img, img[class*="hero" i], img[id*="hero" i]'
+    );
+    if (explicit) {
+      hero = explicit.currentSrc || explicit.src || explicit.getAttribute("src") || "";
+    }
+    if (!hero) {
+      let best = "";
+      let bestWidth = -1;
+      document.querySelectorAll("img").forEach((img) => {
+        const src = img.currentSrc || img.src || img.getAttribute("src") || "";
+        const width = Number(img.naturalWidth || 0);
+        if (src && width >= bestWidth) {
+          bestWidth = width;
+          best = src;
+        }
+      });
+      hero = best;
+    }
+  }
+  const videos = [];
+  document.querySelectorAll("video").forEach((v) => {
+    const src = v.currentSrc || v.src || v.getAttribute("src") || "";
+    if (src) { videos.push(src); }
+  });
+  document.querySelectorAll("video source[src]").forEach((s) => {
+    const src = s.src || s.getAttribute("src") || "";
+    if (src) { videos.push(src); }
+  });
+  document.querySelectorAll("iframe[src]").forEach((frame) => {
+    const src = frame.src || frame.getAttribute("src") || "";
+    if (/youtube(?:-nocookie)?\\.com|youtu\\.be|vimeo\\.com/i.test(src)) {
+      videos.push(src);
+    }
+  });
+  return { primary: primaryRaw || hero, videos: videos };
+}
+"""
+
+
+def _collect_page_media_info(
+    page: Any,
+    base_url: str,
+    response_urls: Sequence[str],
+) -> tuple[str | None, list[str]]:
+    raw_info: object = {}
+    try:
+        raw_info = page.evaluate(_MEDIA_INFO_SCRIPT)
+    except Exception:
+        raw_info = {}
+    primary_image_url: str | None = None
+    embedded_video_urls: list[str] = []
+    if isinstance(raw_info, dict):
+        primary_image_url = (
+            _normalize_media_url(raw_info.get("primary"), base_url) or None
+        )
+        raw_videos = raw_info.get("videos")
+        if isinstance(raw_videos, list):
+            for raw_video in raw_videos:
+                normalized = _normalize_media_url(raw_video, base_url)
+                _append_unique_url(embedded_video_urls, normalized)
+    for raw_url in response_urls:
+        normalized = _normalize_media_url(raw_url, base_url)
+        _append_unique_url(embedded_video_urls, normalized)
+    return primary_image_url, embedded_video_urls
+
+
 def _page_height(page: Any) -> int:
     try:
         value = page.evaluate("document.documentElement.scrollHeight")
@@ -765,10 +961,14 @@ def capture_website(
     title = ""
     page_image_infos: list[Mapping[str, object]] = []
     highlight_info: dict[str, Any] = {}
+    response_video_urls: list[str] = []
+    primary_image_url: str | None = None
+    embedded_video_urls: list[str] = []
     try:
         with sync_playwright() as driver, _open_web_page(
             driver, resolved_session, resolved_locale, viewport_mode=viewport_mode
         ) as page:
+                _attach_video_response_listener(page, response_video_urls)
                 _navigate_and_verify(
                     page,
                     base_url,
@@ -779,6 +979,9 @@ def capture_website(
                 page.add_style_tag(content=_HIDE_CSS)
                 _warmup_lazy_images(page)
                 title = str(page.title() or "")
+                primary_image_url, embedded_video_urls = _collect_page_media_info(
+                    page, base_url, response_video_urls
+                )
                 if extract_images:
                     page_image_infos = _collect_page_image_infos(page)
                 if effective_highlight:
@@ -868,6 +1071,8 @@ def capture_website(
         recommended_scroll_start_pct=start_pct,
         recommended_scroll_end_pct=end_pct,
         matched_excerpt=str(highlight_info.get("excerpt") or ""),
+        primary_image_url=primary_image_url,
+        embedded_video_urls=embedded_video_urls,
     )
 
 
@@ -896,10 +1101,12 @@ def _capture_passages_once(
         ) from exc
 
     results: list[WebCaptureResult] = []
+    response_video_urls: list[str] = []
     try:
         with sync_playwright() as driver, _open_web_page(
             driver, session, locale, viewport_mode=viewport_mode
         ) as page:
+            _attach_video_response_listener(page, response_video_urls)
             _navigate_and_verify(
                 page,
                 base_url,
@@ -910,6 +1117,9 @@ def _capture_passages_once(
             page.add_style_tag(content=_HIDE_CSS)
             _warmup_lazy_images(page)
             title = str(page.title() or "")
+            primary_image_url, embedded_video_urls = _collect_page_media_info(
+                page, base_url, response_video_urls
+            )
             page_height = _page_height(page)
             for index, passage in enumerate(passages, start=1):
                 check_cancelled(cancel_event, "web_passage")
@@ -960,6 +1170,8 @@ def _capture_passages_once(
                         recommended_scroll_start_pct=start_pct,
                         recommended_scroll_end_pct=end_pct,
                         matched_excerpt=str(highlight_info.get("excerpt") or ""),
+                        primary_image_url=primary_image_url,
+                        embedded_video_urls=list(embedded_video_urls),
                     )
                 )
     except (OperationCancelledError, WebBlockedError, WebCaptureError):

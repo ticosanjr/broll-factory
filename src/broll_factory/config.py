@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -45,6 +46,9 @@ class Settings(BaseSettings):
     default_alpha_format: AlphaFormatChoice = "mov"
     min_search_score: float = Field(default=0.22, ge=0.0, le=1.0)
     wallpapers_dir: Path | None = None
+    images_dir: Path | None = None
+    templates_dir: Path | None = None
+    web_extension_dirs: str = ""
     sfx_dir: Path | None = None
     sfx_target_lufs: float = Field(default=-16.0, ge=-36.0, le=-6.0)
     sfx_true_peak_db: float = Field(default=-1.5, ge=-6.0, le=0.0)
@@ -70,6 +74,8 @@ class Settings(BaseSettings):
         "web_storage_state_path",
         "log_dir",
         "wallpapers_dir",
+        "images_dir",
+        "templates_dir",
         mode="before",
     )
     @classmethod
@@ -115,6 +121,10 @@ class Settings(BaseSettings):
             self.music_dir = self.data_dir / "music"
         if self.wallpapers_dir is None:
             self.wallpapers_dir = self.data_dir / "wallpapers"
+        if self.images_dir is None:
+            self.images_dir = self.data_dir / "images"
+        if self.templates_dir is None:
+            self.templates_dir = self.data_dir / "templates"
         if self.twitterapi_io_key is not None and not self.twitterapi_io_key.strip():
             self.twitterapi_io_key = None
         if self.ytdlp_cookies_from_browser is not None and (
@@ -159,6 +169,15 @@ class Settings(BaseSettings):
                 origins.append(cleaned)
         return origins
 
+    def parsed_web_extension_dirs(self) -> list[Path]:
+        """Pastas de extensões Chromium unpacked (``;`` ou ``,``, ``~`` expandido)."""
+        paths: list[Path] = []
+        for part in re.split(r"[;,]", str(self.web_extension_dirs or "")):
+            cleaned = part.strip().strip('"').strip("'").strip()
+            if cleaned:
+                paths.append(Path(cleaned).expanduser())
+        return paths
+
     def ensure_dirs(self) -> None:
         """Cria os diretórios de dados (idempotente)."""
         for path in self.all_dirs():
@@ -176,6 +195,8 @@ class Settings(BaseSettings):
             self.music_dir,
             self.log_dir,
             self.wallpapers_dir,
+            self.images_dir,
+            self.templates_dir,
         ):
             if derived is not None:
                 dirs.append(derived)

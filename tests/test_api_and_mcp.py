@@ -173,8 +173,11 @@ def test_assets_list_approve_reject_tags_mark_used(
     assert tagged.status_code == 200
     assert set(tagged.json()["tags"]) == {"ent:novo", "tema:tech"}
 
-    bad_tag = client.put(f"/api/assets/{second}/tags", json={"tags": ["invalida"]})
-    assert bad_tag.status_code == 400
+    coerced_tag = client.put(
+        f"/api/assets/{second}/tags", json={"tags": ["invalida"]}
+    )
+    assert coerced_tag.status_code == 200
+    assert coerced_tag.json()["tags"] == ["tema:invalida"]
 
     used = client.post(f"/api/assets/{second}/mark-used")
     assert used.status_code == 200

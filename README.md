@@ -1,9 +1,32 @@
 # broll-factory
 
 Plataforma local, custo 0, para construir, buscar e montar uma biblioteca de
-B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
+B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 (RTX 3060 com fallback CPU; também roda em Linux/macOS):
 
+- Quatro tipos de recurso separados (`video`, `image`, `sfx`, `music`) com
+  auto-tagging determinístico (`infer_smart_tags`) e taxonomia `ent:`, `tipo:`,
+  `tema:`, `uso:`, `sfx:`, `music:`, `mood:`, `fmt:`, `orient:`, `src:`
+- WebUI v0.12 com **Collection** (somente aprovados, busca livre no topo com
+  debounce, abas Vídeos/Imagens/Efeitos/Músicas), Inbox com edição inline
+  (título, descrição, chips de tags e Labels por card), saída animada suave ao
+  aprovar/rejeitar, painel de gestão de Tags por tipo e Labels (pastas),
+  ícone/favicon SVG próprio e sub-aba **Templates HTML**
+- Templates HTML gerenciados como assets (`/api/templates/*`, `templates` na
+  CLI, `list_html_templates`/`render_html_template_broll` no MCP): CRUD, preview
+  **"Lorem Ipsum"** em 1 clique e render animado de HTML livre ou completo
+  (`__initTemplate`/`__renderFrame`)
+- Receitas de ingestão 1-clique (11 built-in + customizadas) com barra de
+  receitas na Ingestão, preview individual por link (`<select>` de receita por
+  URL), `default_recipe`/`url_recipes` e `labels` no job de ingestão
+- Imagens e conversão para B-roll: upload preservando a imagem original
+  (`POST /api/upload/image`, `POST /api/assets/{id}/generate-broll`,
+  `ingest-image` CLI, `ingest_image`/`generate_broll_from_image` MCP), Labels
+  (pastas) com filtro em lote e busca exclusiva de imagens (`search_images`)
+- Extração social e de sites enriquecida (Tweet/Instagram/Facebook com mídia
+  embutida/fetchV, imagem principal e vídeos internos, extensões de navegador
+  via `WEB_EXTENSION_DIRS`) e busca unificada separada por tipo
+  (`search_all_resources` MCP)
 - SQLite (WAL) com taxonomia obrigatória de tags `ent:`, `tipo:`, `tema:`, `uso:`, `sfx:`, `music:`, `mood:`
 - Busca semântica local com SigLIP + penalidade anti-repetição e busca híbrida (`min_score`/`prefer_tags`), com filtros `exclude_ids`/`orientation`/duração e `search_batch` com exclusão mútua entre slots (contrato para buscadores multi-fonte como o `vf-studio`)
 - Contrato HTTP/MCP endurecido: escritas atômicas + leitura `utf-8-sig`, retry/circuit-breaker HTTP com limite de 40 MB, metadados de licença/crédito, `blur_bg` sem barras pretas, envelope SFX com `peak_offset_sec`/ganho linear e `@tool_guard` estruturado no MCP (`ok`/`error_code`/`fix_hint`)
@@ -15,13 +38,13 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 - Biblioteca de SFX local: normalização EBU R128, waveform PNG, sintetizador procedural (8 presets), busca semântica/lexical e pareamento automático no plano de roteiro
 - Música de fundo (BGM) custo 0: normalização FLAC `-24 LUFS`, detecção de BPM, 4 beds procedurais loopáveis, busca por mood/BPM e faixa de música contínua no plano
 - Exportação determinística de timeline **FCPXML 1.9** (B-rolls + lanes de SFX/música + markers de gaps) para DaVinci Resolve/Premiere/Kdenlive
-- Galeria/Acervo paginada com edição de metadados/tags em lote, fila assíncrona de ingestão com progresso (jobs), UI web modular em 6 abas, API FastAPI, servidor MCP (stdio) e CLI unificada
+- Collection paginada com Labels (pastas), filtros e edição em lote, fila assíncrona de ingestão com progresso (jobs), UI web modular em 6 abas, API FastAPI, servidor MCP (stdio) e CLI unificada
 - Segurança opcional para LAN/Docker: token (`API_TOKEN`) e CORS configurável (`CORS_ORIGINS`), com alerta no `doctor`
 - Diagnóstico de ambiente (`doctor`), manutenção do banco (`reindex`, `gc`, `backup`) e launcher único Windows `broll-factory.bat`
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.11.0-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.12.0-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -67,8 +90,13 @@ cp .env.example .env          # Windows: copy .env.example .env
 broll-factory init
 broll-factory doctor
 broll-factory ingest "https://x.com/user/status/123" --tag ent:exemplo
+broll-factory ingest "https://example.com" --recipe site_elegant_3d --page-zoom 1.12 --window-distance far --label canal-a
 broll-factory ingest --urls-file links.txt --site-duration 12 --site-camera gentle_orbit --site-scroll down --dedup-mode per_anchor --slice-long
 broll-factory ingest "https://example.com" --scroll-easing slow_fast_slow --camera-easing ease_in_out_cubic --zoom-easing ease_in_out_sine --zoom-start 1.0 --zoom-end 1.06 --viewport-mode mobile --site-aspect portrait_9_16 --no-chrome --wallpaper-preset sunset_warm
+broll-factory ingest-image ./foto.png --label canal-a --source-url "https://example.com/foto" --generate-broll --approve --json
+broll-factory labels --json
+broll-factory recipes --json
+broll-factory templates --json
 broll-factory apply-wallpaper 42 --preset ocean_deep --dim 0.2 --approve --tag tema:wallpaper --json
 broll-factory apply-wallpaper 42 --image fundo.png --blur 4 --dim 0.15
 broll-factory web-login "https://example.com/login"   # salva sessão real (cookies) p/ sites com login/Cloudflare
@@ -101,35 +129,50 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
 
 ## API, UI e MCP
 
-- `broll-factory serve` sobe a API FastAPI + WebUI v0.11 em 6 abas: Inbox em
-  2 colunas (fila + inspetor fixo de tags com chips removíveis e navegação
-  `J`/`K`), Acervo/Galeria com cards limpos e Drawer lateral de edição
-  completa, Ingestão & Criação com sub-abas (URLs em lote, Upload com
-  Dropzone drag-and-drop e Estúdio Visual com 13 cards — incluindo Notícia
-  Resumida com botão **Puxar dados da URL**, curvas de entrada/movimento/saída,
-  intensidade, zoom mobile/tablet e wallpaper —, além de Preview PNG lado a
-  lado), Entidades & Descoberta YouTube, Roteiro &
-  FCPXML com barra de cobertura, e Diagnóstico & Sistema com manutenção
-  do banco (reindex/GC/backup) e configuração MCP na própria UI — tudo com
-  tooltips, dock global de jobs, toasts por severidade e confirmações.
-- Endpoints em destaque: `/api/assets` (paginado/ordenado com
-  `X-Total-Count`), `/api/assets/batch-status`, `/api/assets/batch-tags`,
-  `/api/assets/{id}/apply-wallpaper`, `/api/wallpapers` (`GET`/`POST`/`DELETE`),
-  `/wallpapers/{name}`, `/api/cards/extract-news-meta`, `/api/cards/*`,
-  `/api/jobs/ingest`, `/api/jobs/slice-entity`, `/api/sfx/*`, `/api/music/*`,
-  `/api/upload/*`, `/api/discover`, `/api/stats`, `/api/match-script`,
-  `/api/export/fcpxml`, `/api/doctor`, `/api/search/batch` (busca em lote sem
-  repetição entre slots, com `exclude_ids`/`orientation`/duração).
+- `broll-factory serve` sobe a API FastAPI + WebUI v0.12 em 6 abas: Inbox em
+  2 colunas com preview de imagem, edição inline de título/descrição, chips de
+  tags e Labels por card, saída animada suave ao aprovar/rejeitar e navegação
+  `J`/`K`; **Collection** somente com itens aprovados, busca livre no topo com
+  debounce de 220ms, abas por tipo (Vídeos/Imagens/Efeitos/Músicas), barra de
+  Labels (pastas), gestão de Tags por tipo e botão **Gerar B-roll (Vídeo)** em
+  imagens; Ingestão & Criação com Receitas 1-Clique, preview individual por
+  link (`link-recipe-select`), controles `page_zoom`/`window_distance`, Upload
+  Local com **Upload de Imagem**, Estúdio Visual com 13 cards e sub-aba
+  **Templates HTML** com preview **Lorem Ipsum** e render animado; além de
+  Entidades & Descoberta YouTube, Roteiro & FCPXML com barra de cobertura, e
+  Diagnóstico & Sistema com manutenção do banco (reindex/GC/backup) e
+  configuração MCP — tudo com ícone/favicon SVG offline, tooltips, dock
+  global de jobs, toasts por severidade e confirmações.
+- Endpoints em destaque: `/api/assets` (paginado/ordenado com `X-Total-Count`,
+  filtros `labels` e `media_type`), `/api/assets/batch-status`,
+  `/api/assets/batch-tags`, `/api/assets/batch-labels`,
+  `/api/assets/{id}/tags`, `/api/assets/{id}/labels`,
+  `/api/assets/{id}/generate-broll`, `/api/assets/{id}/apply-wallpaper`,
+  `/api/labels` (`GET`/`POST`/`PATCH`/`DELETE`), `/api/tags`
+  (`GET`/`DELETE`) e `/api/tags/rename`, `/api/upload/image`, `/api/wallpapers`
+  (`GET`/`POST`/`DELETE`), `/wallpapers/{name}`, `/api/templates`
+  (`GET`/`POST`/`PUT`/`DELETE`, `/preview`, `/render`), `/api/recipes`
+  (`GET`/`POST`/`DELETE`), `/api/ingest/preview-urls`,
+  `/api/cards/extract-news-meta`, `/api/cards/*`, `/api/jobs/ingest`
+  (`default_recipe`/`url_recipes`/`labels`), `/api/jobs/slice-entity`,
+  `/api/sfx/*`, `/api/music/*`, `/api/upload/*`, `/api/discover`, `/api/stats`,
+  `/api/match-script`, `/api/export/fcpxml`, `/api/doctor`,
+  `/api/search/batch` (busca em lote sem repetição entre slots, com
+  `exclude_ids`/`orientation`/duração).
 - Servidor MCP (stdio) com as tools `search_broll`, `search_broll_batch`,
-  `health_check`, `mark_broll_used`,
-  `ingest_urls`, `list_entities`, `search_sfx`, `mark_sfx_used`,
-  `ingest_sfx`, `search_music`, `mark_music_used`, `ingest_music`,
-  `get_library_stats`, `match_script_brolls`, `export_timeline_fcpxml`,
-  `list_card_types_and_effects`, `preview_card_broll`, `generate_card_broll`,
-  `apply_wallpaper_to_broll` e `extract_news_brief_metadata`
-  (registradas com `@tool_guard`: erros viram envelope
-  `ok`/`error_code`/`message`/`fix_hint` sem derrubar o servidor). Gere a
-  configuração com `broll-factory mcp-config` (aponta para
+  `search_images`, `search_all_resources`, `health_check`, `mark_broll_used`,
+  `ingest_urls` (`recipe`/`url_recipes`/`labels`), `list_entities`,
+  `search_sfx`, `mark_sfx_used`, `ingest_sfx`, `search_music`,
+  `mark_music_used`, `ingest_music`, `ingest_image`,
+  `generate_broll_from_image`, `get_library_stats`, `list_labels`,
+  `assign_labels`, `list_recipes`, `list_html_templates`,
+  `render_html_template_broll`, `match_script_brolls`,
+  `export_timeline_fcpxml`, `list_card_types_and_effects`,
+  `preview_card_broll`, `generate_card_broll`, `apply_wallpaper_to_broll` e
+  `extract_news_brief_metadata` (busca com filtro `labels`, ingestões com
+  auto-tagging inteligente e registradas com `@tool_guard`: erros viram
+  envelope `ok`/`error_code`/`message`/`fix_hint` sem derrubar o servidor).
+  Gere a configuração com `broll-factory mcp-config` (aponta para
   `broll-factory.bat mcp`) ou `broll-factory.bat mcp-config`.
 
 ## Desenvolvimento
@@ -139,15 +182,25 @@ ruff check . && mypy src tests && pytest -q
 python scripts/pack_repomix.py   # gera repomix-broll-factory-v<versão>.md
 ```
 
-Release atual: `v0.11.0` (10 curvas de easing `EasingCurve`, zoom início/fim,
+Release atual: `v0.12.0` (separação dos 4 tipos de recurso `video`/`image`/
+`sfx`/`music` + Collection aprovada com busca live e Labels (pastas),
+auto-tagging inteligente `infer_smart_tags` em todas as ingestões, extração
+social/FetchV e de sites com imagem principal/vídeos embutidos, upload e
+conversão de imagens em B-roll preservando o original, Templates HTML como
+assets com preview **"Lorem Ipsum"** e animação automática de HTML livre,
+11 Receitas de ingestão 1-clique com seleção individual por link, controles
+`page_zoom`/`window_distance`/`window_scale`, favicon SVG, MCP inteligente
+(`search_images`, `search_all_resources`, `ingest_image`,
+`generate_broll_from_image`, `list_labels`, `assign_labels`, `list_recipes`,
+`list_html_templates`, `render_html_template_broll`) e CLI v0.12
+(`--recipe`/`--page-zoom`/`--window-distance`/`--label`, `ingest-image`,
+`labels`, `recipes`, `templates`); Repomix versionado
+`repomix-broll-factory-v<versão>.md`).
+Antes (`v0.11.0`): 10 curvas de easing `EasingCurve`, zoom início/fim,
 viewport desktop/mobile/tablet, preenchimento total `window_fit="fill"`,
-wallpapers offline com 10 presets + upload/pós-composição alpha em MP4 via
-`/api/wallpapers`, `/api/assets/{id}/apply-wallpaper`, `apply-wallpaper` na CLI
-e `apply_wallpaper_to_broll` no MCP, 13 cards incluindo `news_brief` com
-extração de metadados de notícia por URL — `extract_news_brief_metadata` — e
-WebUI v0.11 com Estúdio completo, controles de curvas/zoom/mobile/wallpaper na
-Ingestão e botão **Aplicar Wallpaper** no Drawer de vídeos alpha; Repomix
-versionado `repomix-broll-factory-v<versão>.md`).
+wallpapers offline com 10 presets + upload/pós-composição alpha em MP4,
+13 cards incluindo `news_brief` com extração de metadados de notícia por URL e
+WebUI v0.11 com Estúdio completo e botão **Aplicar Wallpaper** no Drawer.
 Antes (`v0.10.1`): preview web automático de vídeos `.mov`/ProRes no Inbox via
 proxy H.264 em cache + controles inline + Lightbox `P` com Aprovar/Rejeitar,
 deduplicação explícita `--dedup-mode`/`SiteDedupMode` (`per_anchor`,

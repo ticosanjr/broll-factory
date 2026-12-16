@@ -473,6 +473,455 @@
     updateJobsBadge();
   }
 
+  /* ---------------- Labels, Tags (chips) e imagens/B-roll (v0.12) ---------------- */
+
+  var labelLibrary = [];
+  var labelLibraryLoaded = false;
+  var labelLibraryPromise = null;
+  var labelPickers = [];
+
+  function getLabels() {
+    return labelLibrary.slice();
+  }
+
+  function refreshRegisteredLabelPickers() {
+    labelPickers = labelPickers.filter(function (entry) {
+      return entry && entry.node && entry.node.isConnected;
+    });
+    labelPickers.forEach(function (entry) {
+      try { entry.update(labelLibrary); } catch (e) { /* picker desmontado */ }
+    });
+  }
+
+  function loadLabels(force) {
+    if (labelLibraryLoaded && !force) {
+      return Promise.resolve(labelLibrary.slice());
+    }
+    if (labelLibraryPromise && !force) { return labelLibraryPromise; }
+    labelLibraryPromise = apiFetch("/api/labels")
+      .then(function (response) { return response.json(); })
+      .then(function (data) {
+        labelLibrary = Array.isArray(data) ? data : [];
+        labelLibraryLoaded = true;
+        labelLibraryPromise = null;
+        refreshRegisteredLabelPickers();
+        return labelLibrary.slice();
+      })
+      .catch(function (error) {
+        labelLibraryPromise = null;
+        throw error;
+      });
+    return labelLibraryPromise;
+  }
+
+  var tagLibraryByMediaType = {};
+  var tagLoadPromises = {};
+
+  function invalidateTags(mediaType) {
+    if (mediaType) {
+      delete tagLibraryByMediaType[String(mediaType)];
+      delete tagLoadPromises[String(mediaType)];
+      return;
+    }
+    tagLibraryByMediaType = {};
+    tagLoadPromises = {};
+  }
+
+  function loadTags(mediaType, force) {
+    var key = mediaType ? String(mediaType) : "";
+    if (tagLibraryByMediaType[key] && !force) {
+      return Promise.resolve(tagLibraryByMediaType[key].slice());
+    }
+    if (tagLoadPromises[key] && !force) { return tagLoadPromises[key]; }
+    var path = "/api/tags" + (key ? "?media_type=" + encodeURIComponent(key) : "");
+    tagLoadPromises[key] = apiFetch(path)
+      .then(function (response) { return response.json(); })
+      .then(function (data) {
+        var rows = Array.isArray(data) ? data : [];
+        tagLibraryByMediaType[key] = rows;
+        delete tagLoadPromises[key];
+        return rows.slice();
+      })
+      .catch(function (error) {
+        delete tagLoadPromises[key];
+        throw error;
+      });
+    return tagLoadPromises[key];
+  }
+
+  function normalizeTagCatalog(rows) {
+    var seen = {};
+    var result = [];
+    (rows || []).forEach(function (row) {
+      var tag = "";
+      var count = 0;
+      var rowMediaType = "";
+      if (typeof row === "string") {
+        tag = row;
+      } else if (row && typeof row === "object") {
+        tag = String(row.tag || "");
+        count = Number(row.count || 0);
+        rowMediaType = String(row.media_type || "");
+      }
+      tag = tag.trim();
+      if (!tag || seen[tag]) { return; }
+      seen[tag] = true;
+      result.push({ tag: tag, count: count, media_type: rowMediaType });
+    });
+    return result;
+  }
+
+  function createTagChipEditor(opts) {
+    var options = opts || {};
+    var mediaType = options.mediaType || options.media_type || "video";
+    var tags = Array.isArray(options.tags) ? options.tags.map(String) : [];
+    var catalog = [];
+    var revision = 0;
+    var editorId = options.id || ("tag-editor-" + String(Date.now()) + "-" + String(Math.floor(Math.random() * 100000)));
+    var component = el("div", "tag-chip-editor");
+    var chipsBox = el("div", "tag-chip-editor-chips chips");
+    var inputRow = el("div", "tag-chip-input-row");
+    var input = document.createElement("input");
+    input.type = "text";
+    input.className = "tag-chip-editor-input";
+    input.placeholder = options.placeholder || "Digite uma tag e pressione Enter ou vírgula";
+    input.setAttribute("aria-label", "Adicionar tag");
+    var datalistId = editorId + "-suggestions";
+    input.setAttribute("list", datalistId);
+    var datalist = document.createElement("datalist");
+    datalist.id = datalistId;
+    var suggestionsBox = el("div", "tag-suggestions");
+    suggestionsBox.hidden = true;
+    inputRow.appendChild(input);
+    inputRow.appendChild(datalist);
+    component.appendChild(chipsBox);
+    component.appendChild(inputRow);
+    component.appendChild(suggestionsBox);
+
+    function renderChips() {
+      chipsBox.replaceChildren();
+      tags.forEach(function (tag) {
+        var chip = el("span", "tag-chip", tag);
+        var removeBtn = el("button", "chip-remove", "×");
+        removeBtn.type = "button";
+        removeBtn.setAttribute("aria-label", "Remover tag " + tag);
+        removeBtn.addEventListener("click", function () {
+          commit(tags.filter(function (item) { return item !== tag; }));
+        });
+        chip.appendChild(removeBtn);
+        chipsBox.appendChild(chip);
+      });
+    }
+
+    function renderSuggestions(showBox) {
+      var query = String(input.value || "").trim().toLowerCase();
+      var available = catalog.filter(function (item) {
+        return tags.indexOf(item.tag) === -1;
+      });
+      datalist.replaceChildren();
+      available.slice(0, 120).forEach(function (item) {
+        var option = document.createElement("option");
+        option.value = item.tag;
+        option.label = String(item.count || 0) + " uso(s)";
+        datalist.appendChild(option);
+      });
+      suggestionsBox.replaceChildren();
+      var filtered = available.filter(function (item) {
+        return !query || item.tag.toLowerCase().indexOf(query) !== -1;
+      });
+      filtered.slice(0, 12).forEach(function (item) {
+        var suggestion = el("button", "tag-suggestion", item.tag);
+        suggestion.type = "button";
+        suggestion.addEventListener("mousedown", function (event) { event.preventDefault(); });
+        suggestion.addEventListener("click", function (event) {
+          event.preventDefault();
+          input.value = "";
+          var next = tags.slice();
+          if (next.indexOf(item.tag) === -1) { next.push(item.tag); }
+          commit(next);
+          renderSuggestions(document.activeElement === input);
+        });
+        suggestionsBox.appendChild(suggestion);
+      });
+      suggestionsBox.hidden = !(showBox === true && filtered.length > 0);
+    }
+
+    function commit(nextTags) {
+      var previous = tags.slice();
+      tags = nextTags.slice();
+      renderChips();
+      var currentRevision = ++revision;
+      var result;
+      try {
+        result = typeof options.onChange === "function"
+          ? options.onChange(tags.slice())
+          : null;
+      } catch (error) {
+        tags = previous;
+        renderChips();
+        toast(error && error.message ? error.message : String(error), "error");
+        return Promise.resolve(tags);
+      }
+      if (!result || typeof result.then !== "function") {
+        if (Array.isArray(result)) {
+          tags = result.slice();
+          renderChips();
+        }
+        return Promise.resolve(tags);
+      }
+      return result.then(function (updated) {
+        if (currentRevision === revision) {
+          if (Array.isArray(updated)) { tags = updated.slice(); }
+          renderChips();
+        }
+        return tags;
+      }).catch(function (error) {
+        if (currentRevision === revision) {
+          tags = previous;
+          renderChips();
+          toast(error && error.message ? error.message : String(error), "error");
+        }
+        return tags;
+      });
+    }
+
+    function addFromInput() {
+      var raw = String(input.value || "").trim().replace(/,$/, "").trim();
+      if (!raw) { return; }
+      input.value = "";
+      var tokens = raw.indexOf(",") !== -1
+        ? raw.split(",").map(function (part) { return part.trim(); }).filter(Boolean)
+        : [raw];
+      var next = tags.slice();
+      tokens.forEach(function (token) {
+        if (next.indexOf(token) === -1) { next.push(token); }
+      });
+      commit(next);
+      renderSuggestions(document.activeElement === input);
+    }
+
+    function refreshCatalog() {
+      if (Array.isArray(options.suggestions)) {
+        catalog = normalizeTagCatalog(options.suggestions);
+        renderSuggestions(document.activeElement === input);
+        return Promise.resolve(catalog);
+      }
+      return loadTags(mediaType, false)
+        .then(function (rows) {
+          catalog = normalizeTagCatalog(rows);
+          renderSuggestions(document.activeElement === input);
+          return catalog;
+        })
+        .catch(function () { return catalog; });
+    }
+
+    input.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" || event.key === ",") {
+        event.preventDefault();
+        addFromInput();
+        return;
+      }
+      if (event.key === "Escape") { suggestionsBox.hidden = true; }
+    });
+    input.addEventListener("input", function () {
+      if (String(input.value || "").slice(-1) === ",") { addFromInput(); }
+      renderSuggestions(document.activeElement === input);
+    });
+    input.addEventListener("focus", function () {
+      refreshCatalog();
+      renderSuggestions(true);
+    });
+
+    component.setTags = function (nextTags) {
+      tags = Array.isArray(nextTags) ? nextTags.map(String) : [];
+      renderChips();
+      renderSuggestions(document.activeElement === input);
+    };
+    component.getTags = function () { return tags.slice(); };
+    component.tagEditor = {
+      addTag: function (tag) {
+        var clean = String(tag || "").trim();
+        if (!clean) { return Promise.resolve(tags); }
+        var next = tags.slice();
+        if (next.indexOf(clean) === -1) { next.push(clean); }
+        return commit(next);
+      },
+      getTags: component.getTags,
+      setTags: component.setTags,
+    };
+
+    renderChips();
+    refreshCatalog();
+    return component;
+  }
+
+  function createLabelPicker(opts) {
+    var options = opts || {};
+    var labels = Array.isArray(options.labels) ? options.labels.slice() : null;
+    var selected = Array.isArray(options.selected) ? options.selected.map(String) : [];
+    var revision = 0;
+    var component = el("div", "label-picker");
+
+    function render() {
+      component.replaceChildren();
+      var available = labels || [];
+      if (!available.length) {
+        component.appendChild(el("span", "muted", "Nenhuma label cadastrada."));
+        return;
+      }
+      available.forEach(function (label) {
+        var slug = String(label && label.slug ? label.slug : "");
+        if (!slug) { return; }
+        var color = label && /^#[0-9a-fA-F]{6}$/.test(String(label.color || ""))
+          ? String(label.color)
+          : "#4f8cff";
+        var active = selected.indexOf(slug) !== -1;
+        var pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "label-pill" + (active ? " active" : "");
+        pill.dataset.labelSlug = slug;
+        pill.style.borderColor = color;
+        if (active) { pill.style.background = color; }
+        pill.textContent = String(label.name || slug);
+        pill.title = String(label.description || label.name || slug);
+        pill.setAttribute("aria-pressed", active ? "true" : "false");
+        pill.addEventListener("click", function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+          var next = selected.slice();
+          var index = next.indexOf(slug);
+          if (index === -1) { next.push(slug); } else { next.splice(index, 1); }
+          commit(next);
+        });
+        component.appendChild(pill);
+      });
+    }
+
+    function commit(nextSelected) {
+      var previous = selected.slice();
+      selected = nextSelected.slice();
+      render();
+      var currentRevision = ++revision;
+      var result;
+      try {
+        result = typeof options.onChange === "function"
+          ? options.onChange(selected.slice())
+          : null;
+      } catch (error) {
+        selected = previous;
+        render();
+        toast(error && error.message ? error.message : String(error), "error");
+        return Promise.resolve(selected);
+      }
+      if (!result || typeof result.then !== "function") {
+        if (Array.isArray(result)) {
+          selected = result.map(String);
+          render();
+        }
+        return Promise.resolve(selected);
+      }
+      return result.then(function (updated) {
+        if (currentRevision === revision) {
+          if (Array.isArray(updated)) { selected = updated.map(String); }
+          render();
+        }
+        return selected;
+      }).catch(function (error) {
+        if (currentRevision === revision) {
+          selected = previous;
+          render();
+          toast(error && error.message ? error.message : String(error), "error");
+        }
+        return selected;
+      });
+    }
+
+    component.setLabels = function (nextLabels) {
+      labels = Array.isArray(nextLabels) ? nextLabels.slice() : [];
+      render();
+    };
+    component.getSelected = function () { return selected.slice(); };
+    component.setSelected = function (nextSelected) {
+      selected = Array.isArray(nextSelected) ? nextSelected.map(String) : [];
+      render();
+    };
+    component.labelPicker = {
+      getSelected: component.getSelected,
+      setSelected: component.setSelected,
+      setLabels: component.setLabels,
+    };
+
+    render();
+    if (labels === null) {
+      loadLabels()
+        .then(function (loaded) {
+          labels = loaded.slice();
+          render();
+        })
+        .catch(function () {
+          labels = [];
+          render();
+        });
+    }
+    labelPickers.push({
+      node: component,
+      update: function (newLabels) {
+        labels = Array.isArray(newLabels) ? newLabels.slice() : [];
+        if (labels.length) {
+          var valid = {};
+          labels.forEach(function (label) {
+            valid[String(label && label.slug ? label.slug : "")] = true;
+          });
+          selected = selected.filter(function (slug) { return valid[slug]; });
+        }
+        render();
+      },
+    });
+    return component;
+  }
+
+  async function generateBrollFromAsset(asset, opts) {
+    if (!asset) { throw new Error("Asset inválido para gerar B-roll"); }
+    var options = opts || {};
+    var response = await apiFetch("/api/assets/" + asset.id + "/generate-broll", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_approve: Boolean(options.autoApprove) }),
+    });
+    var created = await response.json();
+    toast(
+      "B-roll gerado (#" + String(created && created.id != null ? created.id : "?") + ").",
+      "success"
+    );
+    if (typeof options.onDone === "function") {
+      await options.onDone(created);
+    } else {
+      refreshBadges().catch(function () {});
+    }
+    return created;
+  }
+
+  function createGenerateBrollButton(asset, opts) {
+    var options = opts || {};
+    var button = el("button", "secondary generate-broll-btn", "Gerar B-roll (Vídeo)");
+    button.type = "button";
+    button.setAttribute(
+      "data-tooltip",
+      "Gera um vídeo B-roll vinculado à imagem sem apagar a imagem original"
+    );
+    button.addEventListener("click", function (event) {
+      event.stopPropagation();
+      withLoading(button, async function () {
+        try {
+          await generateBrollFromAsset(asset, options);
+        } catch (error) {
+          toast(error && error.message ? error.message : String(error), "error");
+        }
+      });
+    });
+    return button;
+  }
+
   /* ---------------- Biblioteca de wallpapers ---------------- */
 
   var wallpaperLibrary = { presets: [], images: [] };
@@ -653,7 +1102,14 @@
 
   function openAssetDrawer(asset, onChanged) {
     if (!asset) { return; }
-    drawerAsset = Object.assign({}, asset, { tags: listCopy(asset.tags) });
+    drawerAsset = Object.assign(
+      {},
+      asset,
+      {
+        tags: listCopy(asset.tags),
+        labels: listCopy(asset.labels)
+      }
+    );
     drawerOnChanged = typeof onChanged === "function" ? onChanged : null;
 
     var mediaBox = drawerEl("drawer-media");
@@ -668,6 +1124,12 @@
         video.playsInline = true;
         if (drawerAsset.thumb_path) { video.poster = mediaUrl("thumbs", drawerAsset.id); }
         mediaBox.appendChild(video);
+      } else if (drawerAsset.media_type === "image") {
+        var drawerImage = document.createElement("img");
+        drawerImage.className = "drawer-image-preview";
+        drawerImage.src = mediaUrl("media", drawerAsset.id);
+        drawerImage.alt = drawerAsset.title || "Imagem";
+        mediaBox.appendChild(drawerImage);
       } else {
         var wave = el("img", "waveform");
         wave.src = mediaUrl("thumbs", drawerAsset.id);
@@ -680,6 +1142,12 @@
         mediaBox.appendChild(audio);
       }
     }
+    var brollSection = drawerEl("drawer-broll-section");
+    if (brollSection) {
+      brollSection.hidden = drawerAsset.media_type !== "image";
+    }
+    var brollStatus = drawerEl("drawer-broll-status");
+    if (brollStatus) { brollStatus.textContent = ""; }
     renderDrawerMeta(drawerAsset);
     renderDrawerWallpaperSection(drawerAsset);
 
@@ -704,9 +1172,33 @@
     var tagsError = drawerEl("drawer-tags-error");
     if (tagsError) { tagsError.textContent = ""; }
     renderDrawerChips();
+    renderDrawerLabels();
+    loadLabels().catch(function () {});
 
     var drawer = drawerEl("asset-drawer");
     if (drawer) { drawer.classList.add("open"); }
+  }
+
+  function renderDrawerLabels() {
+    var box = drawerEl("drawer-labels-picker");
+    if (!box || !drawerAsset) { return; }
+    box.replaceChildren();
+    var picker = createLabelPicker({
+      labels: labelLibrary.slice(),
+      selected: listCopy(drawerAsset.labels),
+      onChange: async function (nextLabels) {
+        var response = await apiFetch("/api/assets/" + drawerAsset.id + "/labels", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ labels: nextLabels }),
+        });
+        var updated = await response.json();
+        drawerAsset.labels = Array.isArray(updated.labels) ? updated.labels : nextLabels;
+        if (drawerOnChanged) { await drawerOnChanged(); }
+        return drawerAsset.labels;
+      },
+    });
+    box.appendChild(picker);
   }
 
   function listCopy(value) {
@@ -828,6 +1320,32 @@
         document.body.appendChild(anchor);
         anchor.click();
         anchor.remove();
+      });
+    }
+
+    var generateBrollBtn = drawerEl("drawer-generate-broll-btn");
+    if (generateBrollBtn) {
+      generateBrollBtn.addEventListener("click", function () {
+        if (!drawerAsset || drawerAsset.media_type !== "image") { return; }
+        withLoading(generateBrollBtn, async function () {
+          var status = drawerEl("drawer-broll-status");
+          if (status) { status.textContent = "Gerando B-roll..."; }
+          try {
+            await generateBrollFromAsset(drawerAsset, {
+              autoApprove: drawerAsset.status === "approved",
+              onDone: async function (created) {
+                if (status) {
+                  status.textContent = "B-roll #" + String(created && created.id != null ? created.id : "?") + " criado.";
+                }
+                if (drawerOnChanged) { await drawerOnChanged(); }
+                await refreshBadges().catch(function () {});
+              },
+            });
+          } catch (error) {
+            if (status) { status.textContent = error && error.message ? error.message : String(error); }
+            toast(error && error.message ? error.message : String(error), "error");
+          }
+        });
       });
     }
 
@@ -956,7 +1474,7 @@
     ];
     cmdPaletteCommands = [
       { label: "Ir para Inbox", keywords: "inbox curadoria fila", run: function () { cmdActivateTab("inbox"); } },
-      { label: "Ir para Acervo", keywords: "acervo galeria assets", run: function () { cmdActivateTab("gallery"); } },
+      { label: "Ir para Collection", keywords: "collection galeria assets aprovados", run: function () { cmdActivateTab("gallery"); } },
       { label: "Ir para Ingestão & Criação", keywords: "ingestao urls upload", run: function () { cmdActivateTab("ingest"); } },
       { label: "Ir para Entidades & YouTube", keywords: "entidades youtube descobrir", run: function () { cmdActivateTab("entities"); } },
       { label: "Ir para Roteiro & FCPXML", keywords: "roteiro script srt fcpxml", run: function () { cmdActivateTab("script"); } },
@@ -1065,6 +1583,14 @@
     closeAssetDrawer: closeAssetDrawer,
     openVideoModal: openVideoModal,
     closeVideoModal: closeVideoModal,
+    loadLabels: loadLabels,
+    getLabels: getLabels,
+    createLabelPicker: createLabelPicker,
+    createTagChipEditor: createTagChipEditor,
+    loadTags: loadTags,
+    invalidateTags: invalidateTags,
+    generateBrollFromAsset: generateBrollFromAsset,
+    createGenerateBrollButton: createGenerateBrollButton,
     CmdPalette: {
       open: cmdPaletteOpen,
       close: cmdPaletteClose,

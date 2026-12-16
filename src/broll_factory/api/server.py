@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import inspect
 import json
 import mimetypes
 import shutil
 import tempfile
 import threading
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -31,11 +32,15 @@ from broll_factory.db import (
     AssetRepository,
     AssetSortBy,
     AssetStatus,
+    BatchUpdateResult,
     CardPresetRecord,
     DuplicateAssetError,
+    HtmlTemplateRecord,
+    LabelRecord,
     LibraryStats,
     MediaType,
     OrientationFilter,
+    coerce_tag,
     normalize_tag,
 )
 from broll_factory.doctor import DoctorReport, run_doctor
@@ -92,6 +97,11 @@ from broll_factory.pipeline.matcher import (
     parse_srt,
 )
 from broll_factory.pipeline.music import MusicIngestPipeline
+from broll_factory.pipeline.recipes import (
+    BUILTIN_RECIPES,
+    IngestRecipe,
+    list_all_recipes,
+)
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.cards import (
     CARD_REGISTRY,
@@ -115,6 +125,10 @@ from broll_factory.render.styles_config import (
     CARD_STYLE_PRESETS,
     AspectPreset,
     CardStyleConfig,
+)
+from broll_factory.render.templates_manager import (
+    preview_managed_template_lorem,
+    render_managed_template,
 )
 from broll_factory.render.wallpapers import (
     WALLPAPER_PRESETS,
@@ -150,6 +164,19 @@ _HEADLINE_TEMPLATE = (
 )
 _QUOTE_TEMPLATE = (
     Path(__file__).resolve().parent.parent / "render" / "templates" / "quote_card.html"
+)
+_PACKAGE_TEMPLATES_DIR = _TWEET_TEMPLATE.parent
+_BUILTIN_TEMPLATE_CREATED_AT = datetime(2026, 1, 1, tzinfo=UTC)
+_IMAGE_UPLOAD_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+_IMAGE_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_MEDIA_TYPE_FILTERS: frozenset[str] = frozenset(
+    {"video", "image", "sfx", "music"}
 )
 
 
@@ -236,6 +263,9 @@ class JobsIngestRequest(BaseModel):
     clips_per_video: int = Field(default=5, ge=1, le=40)
     look_effect: VideoLookEffect = "none"
     transition_effect: VideoTransitionEffect = "none"
+    default_recipe: str | None = None
+    url_recipes: dict[str, str] | None = None
+    labels: list[str] = Field(default_factory=list)
 
 
 class JobSliceRequest(BaseModel):
@@ -397,6 +427,179 @@ class PreviewUrlsRequest(BaseModel):
     site_config: SiteRenderConfig | None = None
 
 
+class PreviewUrlsResponse(UrlGroupingPlan):
+    recipes: list[IngestRecipe] = Field(default_factory=list)
+
+
+class GenerateBrollRequest(BaseModel):
+    motion: KenBurnsMotion = "zoom_in"
+    duration_sec: float = 5.0
+    look_effect: VideoLookEffect = "none"
+    transition_effect: VideoTransitionEffect = "none"
+    extra_tags: list[str] = Field(default_factory=list)
+    auto_approve: bool = False
+
+
+class LabelCreateRequest(BaseModel):
+    name: str
+    color: str = "#4f8cff"
+    description: str = ""
+    slug: str | None = None
+
+
+class LabelUpdateRequest(BaseModel):
+    name: str | None = None
+    color: str | None = None
+    description: str | None = None
+
+
+class AssetLabelsUpdate(BaseModel):
+    labels: list[str] = Field(default_factory=list)
+
+
+class BatchLabelsRequest(BaseModel):
+    asset_ids: list[int] = Field(default_factory=list)
+    add_labels: list[str] = Field(default_factory=list)
+    remove_labels: list[str] = Field(default_factory=list)
+
+
+class TagCount(BaseModel):
+    tag: str
+    count: int
+    media_type: str
+
+
+class TagRenameRequest(BaseModel):
+    old_tag: str
+    new_tag: str
+    media_type: MediaType | None = None
+
+
+class HtmlTemplateCreateRequest(BaseModel):
+    name: str
+    html_content: str
+    description: str = ""
+    slug: str | None = None
+    sample_data: dict[str, object] = Field(default_factory=dict)
+    default_duration_sec: float = 5.0
+    tags: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
+
+
+class HtmlTemplateUpdateRequest(BaseModel):
+    name: str | None = None
+    html_content: str | None = None
+    description: str | None = None
+    sample_data: dict[str, object] | None = None
+    default_duration_sec: float | None = None
+    tags: list[str] | None = None
+    labels: list[str] | None = None
+
+
+class HtmlTemplatePreviewRequest(BaseModel):
+    sample_data: dict[str, object] | None = None
+    style: dict[str, object] | None = None
+    aspect_preset: AspectPreset = "landscape_16_9"
+    sample_t: float = 0.5
+
+
+class HtmlTemplateRenderRequest(BaseModel):
+    payload: dict[str, object] | None = None
+    style: dict[str, object] | None = None
+    duration_sec: float = 5.0
+    fps: int = 30
+    aspect_preset: AspectPreset = "landscape_16_9"
+    source_url: str = ""
+    extra_tags: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
+    auto_approve: bool = False
+
+
+class RecipeCreateRequest(BaseModel):
+    slug: str
+    name: str
+    description: str = ""
+    target_kind: str = "any"
+    config: dict[str, object] = Field(default_factory=dict)
+
+
+def _builtin_html_templates() -> list[HtmlTemplateRecord]:
+    """Registros sintéticos dos templates HTML embarcados no pacote."""
+    card_by_file = {
+        info.template_name: info for info in CARD_REGISTRY.values()
+    }
+    records: list[HtmlTemplateRecord] = []
+    for index, path in enumerate(
+        sorted(_PACKAGE_TEMPLATES_DIR.glob("*.html"), key=lambda item: item.name),
+        start=1,
+    ):
+        info = card_by_file.get(path.name)
+        slug: str
+        name: str
+        description: str
+        tags: list[str]
+        sample_data: dict[str, object]
+        if info is not None:
+            slug = str(info.kind)
+            name = info.label
+            description = info.description
+            tags = [info.default_tag]
+            sample_data = dict(info.example)
+        elif path.name == "site_3d.html":
+            slug = "site_3d"
+            name = "Site 3D"
+            description = "Página web em perspectiva 3D com scroll suave."
+            tags = ["tipo:template"]
+            sample_data = {}
+        else:
+            slug = path.stem
+            name = path.stem.replace("_", " ").title()
+            description = "Template HTML built-in."
+            tags = ["tipo:template"]
+            sample_data = {}
+        records.append(
+            HtmlTemplateRecord(
+                id=-index,
+                slug=slug,
+                name=name,
+                description=description,
+                file_path=path,
+                sample_data=sample_data,
+                default_duration_sec=5.0,
+                tags=tags,
+                labels=[],
+                created_at=_BUILTIN_TEMPLATE_CREATED_AT,
+                updated_at=_BUILTIN_TEMPLATE_CREATED_AT,
+            )
+        )
+    return records
+
+
+def _managed_template_effective_alpha(
+    payload_data: Mapping[str, object],
+    style: object,
+) -> bool:
+    """Detecta alpha efetivo de payload/style de template HTML gerenciado."""
+    if bool(payload_data.get("alpha")):
+        return True
+    candidates: list[object] = [style]
+    payload_style = payload_data.get("style")
+    if isinstance(payload_style, Mapping):
+        candidates.append(payload_style)
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            continue
+        if bool(candidate.get("alpha")):
+            return True
+        wallpaper = candidate.get("wallpaper")
+        if (
+            isinstance(wallpaper, Mapping)
+            and str(wallpaper.get("mode", "")) == "transparent"
+        ):
+            return True
+    return False
+
+
 def _not_found(asset_id: int) -> HTTPException:
     return HTTPException(status_code=404, detail=f"asset não encontrado: {asset_id}")
 
@@ -404,6 +607,10 @@ def _not_found(asset_id: int) -> HTTPException:
 def _media_type(path: Path) -> str:
     mime, _encoding = mimetypes.guess_type(str(path))
     return mime or "application/octet-stream"
+
+
+def _image_media_type(path: Path) -> str:
+    return _IMAGE_MIME_TYPES.get(path.suffix.lower(), _media_type(path))
 
 
 _PREVIEW_LOCKS_GUARD = threading.Lock()
@@ -614,12 +821,79 @@ def create_app(
         directory.mkdir(parents=True, exist_ok=True)
         return directory
 
+    def _templates_dir() -> Path:
+        directory = Path(
+            resolved_settings.templates_dir
+            or (resolved_settings.data_dir / "templates")
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def _parse_media_type_filter(value: str | None) -> MediaType | None:
+        cleaned = str(value or "").strip().lower()
+        if not cleaned:
+            return None
+        if cleaned not in _MEDIA_TYPE_FILTERS:
+            raise HTTPException(
+                status_code=400, detail=f"media_type inválido: {value!r}"
+            )
+        return cast(MediaType, cleaned)
+
+    def _coerce_tags(tags: Sequence[str]) -> list[str]:
+        try:
+            return list(
+                dict.fromkeys(coerce_tag(tag) for tag in tags)
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _clean_labels(labels: Sequence[str]) -> list[str]:
+        return list(
+            dict.fromkeys(
+                str(label).strip() for label in labels if str(label).strip()
+            )
+        )
+
+    def _ingest_image_file_fn() -> Callable[..., list[AssetRecord]]:
+        fn = getattr(resolved_pipeline, "ingest_image_file", None)
+        if callable(fn):
+            return cast(Callable[..., list[AssetRecord]], fn)
+        fallback = IngestPipeline(
+            resolved_settings, resolved_repo, resolved_embedder
+        )
+        return cast(Callable[..., list[AssetRecord]], fallback.ingest_image_file)
+
+    def _generate_broll_image_fn() -> Callable[..., AssetRecord]:
+        fn = getattr(resolved_pipeline, "generate_broll_from_image", None)
+        if callable(fn):
+            return cast(Callable[..., AssetRecord], fn)
+        fallback = IngestPipeline(
+            resolved_settings, resolved_repo, resolved_embedder
+        )
+        return cast(
+            Callable[..., AssetRecord], fallback.generate_broll_from_image
+        )
+
+    def _get_template_or_404(slug: str) -> HtmlTemplateRecord:
+        existing = resolved_repo.get_html_template(slug)
+        if existing is not None:
+            return existing
+        for builtin in _builtin_html_templates():
+            if builtin.slug == slug:
+                return builtin
+        raise HTTPException(
+            status_code=404, detail=f"template não encontrado: {slug!r}"
+        )
+
     def _register_manual_file(
         temp_file: Path,
         stem_hint: str,
         source_type: str,
         title: str,
         tags: Sequence[str],
+        *,
+        source_url: str | None = None,
+        labels: Sequence[str] = (),
     ) -> AssetRecord:
         registrar = IngestPipeline(
             resolved_settings, resolved_repo, resolved_embedder
@@ -627,10 +901,11 @@ def create_app(
         return registrar._register_file(
             temp_file=temp_file,
             stem_hint=stem_hint,
-            source_url=None,
+            source_url=source_url,
             source_type=source_type,
             title=title,
             tags=list(tags),
+            labels=list(labels),
         )
 
     def _render_preview_bytes(
@@ -854,9 +1129,10 @@ def create_app(
         response: Response,
         status: AssetStatus | None = None,
         tags: Annotated[list[str] | None, Query()] = None,
+        labels: Annotated[list[str] | None, Query()] = None,
         limit: Annotated[int, Query(ge=0)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
-        media_type: MediaType | None = None,
+        media_type: str | None = None,
         q: str | None = None,
         sort_by: AssetSortBy = "newest",
         min_bpm: float | None = None,
@@ -865,18 +1141,26 @@ def create_app(
         min_duration_sec: float | None = None,
         max_duration_sec: float | None = None,
     ) -> list[AssetRecord]:
-        normalized_tags: list[str] = []
-        for tag_item in tags or []:
-            for part in str(tag_item).split(","):
-                cleaned = part.strip()
-                if cleaned:
-                    normalized_tags.append(cleaned)
+        def _flatten(values: Sequence[str] | None) -> list[str]:
+            parts: list[str] = []
+            for item in values or []:
+                for part in str(item).split(","):
+                    cleaned = part.strip()
+                    if cleaned:
+                        parts.append(cleaned)
+            return parts
+
+        normalized_tags = _flatten(tags)
+        normalized_labels = _flatten(labels)
         effective_tags: list[str] | None = normalized_tags or None
+        effective_labels: list[str] | None = normalized_labels or None
+        resolved_media_type = _parse_media_type_filter(media_type)
         try:
             total = resolved_repo.count_assets(
                 status=status,
-                media_type=media_type,
+                media_type=resolved_media_type,
                 tags=effective_tags,
+                labels=effective_labels,
                 search_text=q,
                 orientation=orientation,
                 min_duration_sec=min_duration_sec,
@@ -885,9 +1169,10 @@ def create_app(
             assets = resolved_repo.list_assets(
                 status=status,
                 tags=effective_tags,
+                labels=effective_labels,
                 limit=limit,
                 offset=offset,
-                media_type=media_type,
+                media_type=resolved_media_type,
                 search_text=q,
                 sort_by=sort_by,
                 min_bpm=min_bpm,
@@ -930,8 +1215,9 @@ def create_app(
 
     @app.put("/api/assets/{asset_id}/tags", response_model=AssetRecord)
     async def replace_asset_tags(asset_id: int, body: TagsUpdate) -> AssetRecord:
+        coerced_tags = _coerce_tags(body.tags)
         try:
-            return resolved_repo.replace_tags(asset_id, body.tags)
+            return resolved_repo.replace_tags(asset_id, coerced_tags)
         except AssetNotFoundError as exc:
             raise _not_found(asset_id) from exc
         except ValueError as exc:
@@ -1182,31 +1468,49 @@ def create_app(
 
     @app.post("/api/jobs/ingest", status_code=202, response_model=JobRecord)
     async def submit_ingest_job(body: JobsIngestRequest) -> JobRecord:
+        submit_fn = resolved_job_manager.submit_ingest_urls
+        parameters = inspect.signature(submit_fn).parameters.values()
+        accepts_labels = any(
+            parameter.name == "labels"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+        submit_kwargs: dict[str, object] = {
+            "extra_tags": list(body.extra_tags),
+            "alpha": bool(body.alpha),
+            "include_ken_burns": bool(body.include_ken_burns),
+            "fit_mode": body.fit_mode,
+            "site_config": body.site_config,
+            "slice_long_videos": bool(body.slice_long_videos),
+            "clips_per_video": int(body.clips_per_video),
+            "look_effect": body.look_effect,
+            "transition_effect": body.transition_effect,
+            "default_recipe": body.default_recipe,
+            "url_recipes": body.url_recipes,
+        }
+        if accepts_labels:
+            submit_kwargs["labels"] = list(body.labels)
         try:
-            return resolved_job_manager.submit_ingest_urls(
-                list(body.urls),
-                extra_tags=list(body.extra_tags),
-                alpha=bool(body.alpha),
-                include_ken_burns=bool(body.include_ken_burns),
-                fit_mode=body.fit_mode,
-                site_config=body.site_config,
-                slice_long_videos=bool(body.slice_long_videos),
-                clips_per_video=int(body.clips_per_video),
-                look_effect=body.look_effect,
-                transition_effect=body.transition_effect,
+            return cast(
+                JobRecord,
+                cast(Any, submit_fn)(list(body.urls), **submit_kwargs),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/ingest/preview-urls", response_model=UrlGroupingPlan)
-    async def preview_ingest_urls(body: PreviewUrlsRequest) -> UrlGroupingPlan:
+    @app.post("/api/ingest/preview-urls", response_model=PreviewUrlsResponse)
+    async def preview_ingest_urls(body: PreviewUrlsRequest) -> PreviewUrlsResponse:
         if not body.urls:
             raise HTTPException(status_code=400, detail="urls não pode ser vazia")
-        return group_urls_for_ingest(
+        plan = group_urls_for_ingest(
             list(body.urls),
             repo=resolved_repo,
             site_config=body.site_config,
         )
+        recipes = list_all_recipes(resolved_repo.list_custom_recipes())
+        data = plan.model_dump()
+        data["recipes"] = [recipe.model_dump() for recipe in recipes]
+        return PreviewUrlsResponse.model_validate(data)
 
     @app.get("/api/web/session-status")
     async def web_session_status() -> dict[str, object]:
@@ -1440,11 +1744,13 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="informe add_tags e/ou remove_tags"
             )
+        coerced_add = _coerce_tags(body.add_tags)
+        coerced_remove = _coerce_tags(body.remove_tags)
         try:
             result = resolved_repo.batch_update_tags(
                 list(body.asset_ids),
-                add_tags=list(body.add_tags),
-                remove_tags=list(body.remove_tags),
+                add_tags=coerced_add,
+                remove_tags=coerced_remove,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2370,12 +2676,548 @@ def create_app(
                 with contextlib.suppress(OSError):
                     temp_path.unlink(missing_ok=True)
 
+    # -- labels (pastas) -------------------------------------------------
+
+    @app.get("/api/labels", response_model=list[LabelRecord])
+    async def list_labels_endpoint() -> list[LabelRecord]:
+        return resolved_repo.list_labels()
+
+    @app.post("/api/labels", status_code=201, response_model=LabelRecord)
+    async def create_label_endpoint(body: LabelCreateRequest) -> LabelRecord:
+        try:
+            return resolved_repo.create_label(
+                body.name,
+                color=body.color,
+                description=body.description,
+                slug=body.slug,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch("/api/labels/{slug}", response_model=LabelRecord)
+    async def update_label_endpoint(
+        slug: str, body: LabelUpdateRequest
+    ) -> LabelRecord:
+        existing = next(
+            (
+                item
+                for item in resolved_repo.list_labels()
+                if item.slug == slug
+            ),
+            None,
+        )
+        if existing is None:
+            raise HTTPException(
+                status_code=404, detail=f"label não encontrada: {slug}"
+            )
+        try:
+            return resolved_repo.update_label(
+                slug,
+                name=body.name,
+                color=body.color,
+                description=body.description,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/labels/{slug}")
+    async def delete_label_endpoint(slug: str) -> dict[str, object]:
+        deleted = resolved_repo.delete_label(slug)
+        if not deleted:
+            raise HTTPException(
+                status_code=404, detail=f"label não encontrada: {slug}"
+            )
+        return {"deleted": True, "slug": slug}
+
+    @app.put("/api/assets/{asset_id}/labels", response_model=AssetRecord)
+    async def replace_asset_labels(
+        asset_id: int, body: AssetLabelsUpdate
+    ) -> AssetRecord:
+        try:
+            return resolved_repo.set_asset_labels(asset_id, body.labels)
+        except AssetNotFoundError as exc:
+            raise _not_found(asset_id) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/assets/batch-labels", response_model=BatchUpdateResult)
+    async def batch_labels(body: BatchLabelsRequest) -> BatchUpdateResult:
+        if not body.asset_ids:
+            raise HTTPException(status_code=400, detail="asset_ids não pode ser vazio")
+        if not body.add_labels and not body.remove_labels:
+            raise HTTPException(
+                status_code=400, detail="informe add_labels e/ou remove_labels"
+            )
+        try:
+            return resolved_repo.batch_update_labels(
+                list(body.asset_ids),
+                add_labels=list(body.add_labels),
+                remove_labels=list(body.remove_labels),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # -- tags por media_type ---------------------------------------------
+
+    @app.get("/api/tags", response_model=list[TagCount])
+    async def list_tags_endpoint(
+        media_type: str | None = Query(default=None),
+    ) -> list[TagCount]:
+        resolved_media_type = _parse_media_type_filter(media_type)
+        try:
+            rows = resolved_repo.list_tags_by_media_type(resolved_media_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return [
+            TagCount(
+                tag=str(item.get("tag", "")),
+                count=int(cast(int, item.get("count", 0))),
+                media_type=str(item.get("media_type", "")),
+            )
+            for item in rows
+        ]
+
+    @app.post("/api/tags/rename")
+    async def rename_tag_endpoint(body: TagRenameRequest) -> dict[str, int]:
+        try:
+            old_tag = coerce_tag(body.old_tag)
+            new_tag = coerce_tag(body.new_tag)
+            updated = resolved_repo.rename_tag(old_tag, new_tag, body.media_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"updated": int(updated)}
+
+    @app.delete("/api/tags")
+    async def delete_tag_endpoint(
+        tag: str,
+        media_type: str | None = Query(default=None),
+    ) -> dict[str, int]:
+        resolved_media_type = _parse_media_type_filter(media_type)
+        try:
+            normalized = coerce_tag(tag)
+            removed = resolved_repo.delete_tag(normalized, resolved_media_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"removed": int(removed)}
+
+    # -- imagens & conversão B-roll --------------------------------------
+
+    @app.post(
+        "/api/upload/image", status_code=201, response_model=list[AssetRecord]
+    )
+    async def upload_image(
+        file: Annotated[UploadFile, File()],
+        tags: str = Form(default=""),
+        labels: str = Form(default=""),
+        source_url: str = Form(default=""),
+        generate_broll: bool = Form(default=False),
+        auto_approve: bool = Form(default=False),
+    ) -> list[AssetRecord]:
+        suffix = Path(file.filename or "").suffix.lower()
+        if suffix not in _IMAGE_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "extensão de imagem não suportada: "
+                    f"{suffix or '<sem extensão>'}"
+                ),
+            )
+        parsed_tags = [
+            part.strip()
+            for part in tags.replace(",", " ").split()
+            if part.strip()
+        ]
+        validated_tags = _validate_extra_tags(parsed_tags)
+        parsed_labels = [
+            part.strip()
+            for part in labels.replace(",", " ").replace(";", " ").split()
+            if part.strip()
+        ]
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="upload-image-",
+                suffix=suffix,
+                dir=str(_tmp_dir()),
+                delete=False,
+            ) as handle:
+                temp_path = Path(handle.name)
+                total = 0
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 100 * 1024 * 1024:
+                        raise HTTPException(
+                            status_code=413, detail="arquivo excede 100 MB"
+                        )
+                    handle.write(chunk)
+            ingest_image_fn = _ingest_image_file_fn()
+            records = await asyncio.to_thread(
+                ingest_image_fn,
+                temp_path,
+                title=Path(file.filename or "image").stem or "image",
+                source_url=str(source_url or "").strip() or None,
+                extra_tags=validated_tags,
+                labels=parsed_labels,
+                auto_approve=bool(auto_approve),
+                generate_broll=bool(generate_broll),
+            )
+            return records
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
+            await file.close()
+
+    @app.post(
+        "/api/assets/{asset_id}/generate-broll",
+        status_code=201,
+        response_model=AssetRecord,
+    )
+    async def generate_broll_endpoint(
+        asset_id: int,
+        body: GenerateBrollRequest | None = None,
+    ) -> AssetRecord:
+        request = body or GenerateBrollRequest()
+        record = _get_asset_or_404(asset_id)
+        if record.media_type != "image":
+            raise HTTPException(
+                status_code=400,
+                detail="generate-broll exige um asset de imagem",
+            )
+        if float(request.duration_sec) <= 0:
+            raise HTTPException(
+                status_code=400, detail="duration_sec deve ser > 0"
+            )
+        validated_tags = _validate_extra_tags(request.extra_tags)
+        generate_fn = _generate_broll_image_fn()
+        try:
+            created = await asyncio.to_thread(
+                generate_fn,
+                asset_id,
+                motion=request.motion,
+                duration_sec=float(request.duration_sec),
+                encoder=resolved_settings.video_encoder,
+                look_effect=request.look_effect,
+                transition_effect=request.transition_effect,
+                extra_tags=validated_tags,
+                auto_approve=bool(request.auto_approve),
+            )
+            return created
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            detail = str(exc)
+            status_code = 404 if "não encontrado" in detail else 400
+            raise HTTPException(status_code=status_code, detail=detail) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # -- templates HTML gerenciados --------------------------------------
+
+    @app.get("/api/templates", response_model=list[HtmlTemplateRecord])
+    async def list_templates_endpoint() -> list[HtmlTemplateRecord]:
+        return [*_builtin_html_templates(), *resolved_repo.list_html_templates()]
+
+    @app.post(
+        "/api/templates", status_code=201, response_model=HtmlTemplateRecord
+    )
+    async def create_template_endpoint(
+        body: HtmlTemplateCreateRequest,
+    ) -> HtmlTemplateRecord:
+        if not str(body.html_content or "").strip():
+            raise HTTPException(
+                status_code=400, detail="html_content não pode ser vazio"
+            )
+        validated_tags = _validate_extra_tags(body.tags)
+        labels = _clean_labels(body.labels)
+        try:
+            return resolved_repo.create_html_template(
+                body.name,
+                description=body.description,
+                slug=body.slug,
+                sample_data=body.sample_data,
+                default_duration_sec=float(body.default_duration_sec),
+                tags=validated_tags,
+                labels=labels,
+                html_content=body.html_content,
+                templates_dir=_templates_dir(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/templates/{slug}", response_model=HtmlTemplateRecord)
+    async def update_template_endpoint(
+        slug: str, body: HtmlTemplateUpdateRequest
+    ) -> HtmlTemplateRecord:
+        existing = resolved_repo.get_html_template(slug)
+        if existing is None:
+            if any(item.slug == slug for item in _builtin_html_templates()):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"template built-in não pode ser alterado: {slug!r}",
+                )
+            raise HTTPException(
+                status_code=404, detail=f"template não encontrado: {slug!r}"
+            )
+        if body.html_content is not None and not body.html_content.strip():
+            raise HTTPException(
+                status_code=400, detail="html_content não pode ser vazio"
+            )
+        tags_to_update: list[str] | None = None
+        if body.tags is not None:
+            tags_to_update = _validate_extra_tags(body.tags)
+        labels_to_update = (
+            _clean_labels(body.labels) if body.labels is not None else None
+        )
+        try:
+            return resolved_repo.update_html_template(
+                slug,
+                name=body.name,
+                description=body.description,
+                sample_data=body.sample_data,
+                default_duration_sec=(
+                    float(body.default_duration_sec)
+                    if body.default_duration_sec is not None
+                    else None
+                ),
+                tags=tags_to_update,
+                labels=labels_to_update,
+                html_content=body.html_content,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/templates/{slug}")
+    async def delete_template_endpoint(slug: str) -> dict[str, object]:
+        existing = resolved_repo.get_html_template(slug)
+        if existing is None:
+            if any(item.slug == slug for item in _builtin_html_templates()):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"template built-in não pode ser deletado: {slug!r}",
+                )
+            raise HTTPException(
+                status_code=404, detail=f"template não encontrado: {slug!r}"
+            )
+        deleted = resolved_repo.delete_html_template(slug)
+        if deleted:
+            with contextlib.suppress(OSError):
+                Path(existing.file_path).unlink(missing_ok=True)
+        return {"deleted": True, "slug": slug}
+
+    @app.post("/api/templates/{slug}/preview")
+    async def preview_template_endpoint(
+        slug: str,
+        body: HtmlTemplatePreviewRequest | None = None,
+    ) -> Response:
+        template_record = _get_template_or_404(slug)
+        request = body or HtmlTemplatePreviewRequest()
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                prefix="template-preview-",
+                suffix=".png",
+                dir=str(_tmp_dir()),
+                delete=False,
+            ) as handle:
+                temp_path = Path(handle.name)
+            await asyncio.to_thread(
+                preview_managed_template_lorem,
+                template_record,
+                temp_path,
+                sample_data=request.sample_data,
+                style=request.style,
+                aspect_preset=request.aspect_preset,
+                sample_t=float(request.sample_t),
+                wallpapers_dir=_wallpapers_dir(),
+            )
+            return Response(
+                content=temp_path.read_bytes(), media_type="image/png"
+            )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            if temp_path is not None:
+                with contextlib.suppress(OSError):
+                    temp_path.unlink(missing_ok=True)
+
+    @app.post(
+        "/api/templates/{slug}/render",
+        status_code=201,
+        response_model=AssetRecord,
+    )
+    async def render_template_endpoint(
+        slug: str,
+        body: HtmlTemplateRenderRequest | None = None,
+    ) -> AssetRecord:
+        template_record = _get_template_or_404(slug)
+        request = body or HtmlTemplateRenderRequest()
+        if float(request.duration_sec) <= 0:
+            raise HTTPException(
+                status_code=400, detail="duration_sec deve ser > 0"
+            )
+        if int(request.fps) not in (24, 25, 30, 50, 60):
+            raise HTTPException(
+                status_code=400,
+                detail="fps deve ser um de (24, 25, 30, 50, 60)",
+            )
+        validated_tags = _validate_extra_tags(request.extra_tags)
+        labels = _clean_labels(request.labels)
+        effective_payload: Mapping[str, object] = (
+            request.payload
+            if request.payload is not None
+            else (template_record.sample_data or {})
+        )
+        effective_style: object = request.style
+        if effective_style is None:
+            raw_style = effective_payload.get("style")
+            effective_style = raw_style if isinstance(raw_style, Mapping) else None
+        alpha_effective = _managed_template_effective_alpha(
+            effective_payload, effective_style
+        )
+
+        def _render_job() -> AssetRecord:
+            work_dir = Path(
+                tempfile.mkdtemp(
+                    prefix="template-render-", dir=str(_tmp_dir())
+                )
+            )
+            try:
+                suffix = (
+                    f".{resolved_settings.default_alpha_format}"
+                    if alpha_effective
+                    else ".mp4"
+                )
+                temp_output = (
+                    work_dir / f"template-{template_record.slug}{suffix}"
+                )
+                render_managed_template(
+                    template_record,
+                    temp_output,
+                    payload=request.payload,
+                    style=request.style,
+                    options=RenderOptions(
+                        duration_sec=float(request.duration_sec),
+                        fps=int(request.fps),
+                        alpha=alpha_effective,
+                        alpha_format=resolved_settings.default_alpha_format,
+                        encoder=resolved_settings.video_encoder,
+                    ),
+                    aspect_preset=request.aspect_preset,
+                    wallpapers_dir=_wallpapers_dir(),
+                )
+                uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
+                tags = list(
+                    dict.fromkeys(
+                        [*template_record.tags, uso_tag, *validated_tags]
+                    )
+                )
+                record = _register_manual_file(
+                    temp_output,
+                    f"template_{template_record.slug}",
+                    "template",
+                    template_record.name,
+                    tags,
+                    source_url=str(request.source_url or "").strip() or None,
+                    labels=labels,
+                )
+                if request.auto_approve and record.status != "approved":
+                    record = resolved_repo.set_status(record.id, "approved")
+                return record
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        try:
+            return await asyncio.to_thread(_render_job)
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # -- receitas customizadas -------------------------------------------
+
+    @app.get("/api/recipes", response_model=list[IngestRecipe])
+    async def list_recipes_endpoint() -> list[IngestRecipe]:
+        return list_all_recipes(resolved_repo.list_custom_recipes())
+
+    @app.post("/api/recipes", status_code=201, response_model=IngestRecipe)
+    async def create_recipe_endpoint(body: RecipeCreateRequest) -> IngestRecipe:
+        slug_clean = str(body.slug or "").strip()
+        if slug_clean in BUILTIN_RECIPES:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "receita built-in não pode ser sobrescrita: "
+                    f"{slug_clean!r}"
+                ),
+            )
+        try:
+            record = resolved_repo.save_recipe(
+                slug_clean,
+                body.name,
+                description=body.description,
+                target_kind=body.target_kind,
+                config=body.config,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return IngestRecipe(
+            slug=record.slug,
+            name=record.name,
+            description=record.description,
+            target_kind=record.target_kind,
+            config=dict(record.config),
+        )
+
+    @app.delete("/api/recipes/{slug}")
+    async def delete_recipe_endpoint(slug: str) -> dict[str, object]:
+        if slug in BUILTIN_RECIPES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"receita built-in não pode ser deletada: {slug!r}",
+            )
+        deleted = resolved_repo.delete_recipe(slug)
+        if not deleted:
+            raise HTTPException(
+                status_code=404, detail=f"receita não encontrada: {slug!r}"
+            )
+        return {"deleted": True, "slug": slug}
+
     @app.get("/media/{asset_id}", include_in_schema=False)
     async def asset_media(asset_id: int, web_preview: bool = False) -> FileResponse:
         record = _get_asset_or_404(asset_id)
         media_path = Path(record.file_path)
         if not media_path.exists():
             raise HTTPException(status_code=404, detail="arquivo de mídia ausente")
+        if record.media_type == "image":
+            return FileResponse(
+                str(media_path),
+                media_type=_image_media_type(media_path),
+                filename=media_path.name,
+            )
         if (
             web_preview
             and record.media_type == "video"
@@ -2437,8 +3279,15 @@ def create_app(
         thumb_path = Path(record.thumb_path)
         if not thumb_path.exists():
             raise HTTPException(status_code=404, detail="arquivo de thumbnail ausente")
+        thumb_media_type = (
+            _image_media_type(thumb_path)
+            if record.media_type == "image"
+            else _media_type(thumb_path)
+        )
         return FileResponse(
-            str(thumb_path), media_type=_media_type(thumb_path), filename=thumb_path.name
+            str(thumb_path),
+            media_type=thumb_media_type,
+            filename=thumb_path.name,
         )
 
     return app
@@ -2446,20 +3295,31 @@ def create_app(
 
 __all__ = [
     "ApplyWallpaperRequest",
+    "AssetLabelsUpdate",
     "AssetMetadataUpdate",
     "AssetStatusUpdate",
+    "BatchLabelsRequest",
     "BatchStatusRequest",
     "BatchStatusResult",
     "BatchTagsRequest",
     "BatchTagsResult",
     "ExportFcpxmlRequest",
     "ExtractNewsMetaRequest",
+    "GenerateBrollRequest",
+    "HtmlTemplateCreateRequest",
+    "HtmlTemplatePreviewRequest",
+    "HtmlTemplateRenderRequest",
+    "HtmlTemplateUpdateRequest",
     "IngestRequest",
     "JobSliceRequest",
     "JobsIngestRequest",
+    "LabelCreateRequest",
+    "LabelUpdateRequest",
     "MusicFolderRequest",
     "MusicSearchRequest",
     "MusicUrlRequest",
+    "PreviewUrlsResponse",
+    "RecipeCreateRequest",
     "StatsResponse",
     "MaintenanceGcRequest",
     "MaintenanceReindexRequest",
@@ -2474,6 +3334,8 @@ __all__ = [
     "SfxFolderRequest",
     "SfxSearchRequest",
     "SfxUrlRequest",
+    "TagCount",
+    "TagRenameRequest",
     "TagsUpdate",
     "create_app",
 ]

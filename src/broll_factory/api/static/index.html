@@ -1,15 +1,21 @@
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
+<!-- broll-factory WebUI v0.12 (evolução da v0.11) -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>broll-factory — Biblioteca de B-rolls & SFX</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
 <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">broll-factory <span>v0.11</span></div>
+    <div class="brand">
+      <img src="/static/favicon.svg" class="brand-icon" alt="">
+      <span class="brand-word">broll-factory</span>
+      <span class="brand-version">v0.12.0</span>
+    </div>
     <div class="status-line">
       <span id="api-status-dot" data-tooltip="Saúde da conexão com a API local (atualizado pela UI)"></span>
       <span>Jobs ativos:</span><span class="badge-count" id="badge-jobs-count">0</span>
@@ -17,7 +23,7 @@
     <button type="button" id="cmd-palette-btn" class="secondary cmd-palette-btn" data-tooltip="Paleta de comandos: navegue e crie cards sem o mouse">Busca rápida (Ctrl+K)</button>
     <nav id="tabs">
       <button type="button" class="tab-btn active" data-tab="inbox" data-tooltip="Fila de curadoria: aprove, rejeite e edite tags dos itens recém-ingresados">Inbox <span class="badge-count" id="badge-inbox-count">0</span></button>
-      <button type="button" class="tab-btn" data-tab="gallery" data-tooltip="Acervo completo: busque, filtre e edite metadados de qualquer asset">Acervo</button>
+      <button type="button" class="tab-btn" data-tab="gallery" data-tooltip="Collection: recursos aprovados com busca livre, abas por tipo e Labels (pastas)">Collection</button>
       <button type="button" class="tab-btn" data-tab="ingest" data-tooltip="Ingerir URLs em lote, enviar arquivos locais ou criar cards manuais">Ingestão &amp; Criação</button>
       <button type="button" class="tab-btn" data-tab="entities" data-tooltip="Descobrir vídeos no YouTube e fatiar uma entidade em B-rolls">Entidades &amp; YouTube</button>
       <button type="button" class="tab-btn" data-tab="script" data-tooltip="Planejar B-rolls a partir de um roteiro SRT e exportar FCPXML">Roteiro &amp; FCPXML</button>
@@ -45,6 +51,7 @@
         <div class="inbox-main">
           <div class="row" role="group" aria-label="Tipo de mídia do inbox">
             <button type="button" class="mode-btn" data-media-type="video" data-tooltip="Fila de vídeos recém-ingresados">Vídeos</button>
+            <button type="button" class="mode-btn secondary" data-media-type="image" data-tooltip="Imagens recém-enviadas aguardando curadoria">Imagens</button>
             <button type="button" class="mode-btn secondary" data-media-type="sfx" data-tooltip="Efeitos sonoros curtos (one-shots) no inbox">Efeitos Sonoros (SFX)</button>
             <button type="button" class="mode-btn secondary" data-media-type="music" data-tooltip="Músicas de fundo (BGM) no inbox">Músicas (BGM)</button>
           </div>
@@ -99,25 +106,41 @@
 
     <section id="tab-gallery" class="tab-panel">
       <div class="page-header">
-        <h2>Acervo (Galeria)</h2>
-        <p>Busque em toda a biblioteca, selecione em lote e abra <strong>Detalhes / Editar</strong> para corrigir metadados sem sair da tela.</p>
+        <h2>Collection</h2>
+        <p>Somente recursos aprovados para produção: busque livremente no topo, separe por tipo de recurso e organize com Labels (pastas).</p>
+      </div>
+      <div class="surface collection-search-hero">
+        <div class="row">
+          <label class="field-label collection-search-field" for="gallery-q">Busca livre na Collection
+            <input type="search" id="gallery-q" placeholder="Digite para buscar por título, descrição ou tags..." data-tooltip="Busca livre com atualização automática enquanto você digita (debounce de 220ms)">
+          </label>
+          <button type="button" id="gallery-filter-btn" class="secondary" data-tooltip="Busca textual imediata nos campos título, descrição e tags">Buscar textual</button>
+          <button type="button" id="gallery-semantic-btn" class="secondary" data-tooltip="Busca semântica (SigLIP) pela query ao lado">Busca Semântica</button>
+          <button type="button" id="gallery-clear-btn" class="secondary" data-tooltip="Limpa todos os filtros e recarrega a Collection">Limpar filtros</button>
+        </div>
+        <p class="muted collection-hero-hint">A Collection mostra exclusivamente itens <strong>approved</strong>; os pendentes ficam no Inbox.</p>
       </div>
       <div class="surface">
-        <div class="row">
-          <label class="field-label" for="gallery-media-type">Tipo
-            <select id="gallery-media-type" data-tooltip="Filtra por tipo de mídia (vídeo, SFX ou música)">
+        <div class="gallery-type-tabs" role="tablist" aria-label="Tipo de recurso na Collection">
+          <button type="button" class="gallery-type-tab active" data-gallery-type="" data-tooltip="Mostra todos os recursos aprovados">Todos</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="video" data-tooltip="Vídeos aprovados">Vídeos</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="image" data-tooltip="Imagens aprovadas (recursos estáticos e fontes de B-roll)">Imagens</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="sfx" data-tooltip="Efeitos sonoros aprovados">Efeitos (SFX)</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="music" data-tooltip="Músicas de fundo aprovadas">Músicas (BGM)</button>
+        </div>
+        <div class="row label-bar-row">
+          <span class="muted">Labels (Pastas):</span>
+          <div id="gallery-labels-bar" class="label-bar" aria-label="Filtro por Labels (Pastas)"></div>
+          <button type="button" id="gallery-new-label-btn" class="secondary" data-tooltip="Abre o formulário para criar uma nova Label (pasta)">+ Nova Label</button>
+        </div>
+        <div class="row compact-controls">
+          <label class="field-label" for="gallery-media-type">Tipo (sincronizado)
+            <select id="gallery-media-type" data-tooltip="Filtra por tipo de recurso: vídeo, imagem, SFX ou música">
               <option value="">Todos os tipos</option>
               <option value="video">Vídeos</option>
+              <option value="image">Imagens</option>
               <option value="sfx">SFX</option>
               <option value="music">Músicas (BGM)</option>
-            </select>
-          </label>
-          <label class="field-label" for="gallery-status">Status
-            <select id="gallery-status" data-tooltip="Filtra por estágio de curadoria">
-              <option value="">Todos os status</option>
-              <option value="approved">approved</option>
-              <option value="inbox">inbox</option>
-              <option value="rejected">rejected</option>
             </select>
           </label>
           <label class="field-label" for="gallery-orientation">Orientação
@@ -127,40 +150,69 @@
               <option value="portrait">portrait</option>
             </select>
           </label>
-          <label class="field-label" for="gallery-tag">Tag(s)
-            <input type="text" id="gallery-tag" placeholder="tag (ex.: ent:sam-altman)" data-tooltip="Uma ou várias tags separadas por vírgula; o resultado exige todas">
+          <label class="field-label" for="gallery-tag">Tag(s) com autocomplete
+            <input type="text" id="gallery-tag" list="gallery-tag-suggestions" placeholder="tag (ex.: ent:sam-altman)" data-tooltip="Autocomplete filtrado pelo tipo de recurso selecionado; use vírgula para exigir várias tags">
           </label>
-          <label class="field-label" for="gallery-q">Busca
-            <input type="text" id="gallery-q" placeholder="busca textual" data-tooltip="Texto livre usado na busca textual e na busca semântica">
-          </label>
+          <datalist id="gallery-tag-suggestions"></datalist>
           <label class="field-label" for="gallery-sort">Ordenação
-            <select id="gallery-sort" data-tooltip="Ordem dos resultados da galeria">
-              <option value="newest">newest</option>
-              <option value="oldest">oldest</option>
-              <option value="least_used">least_used</option>
-              <option value="most_used">most_used</option>
-              <option value="duration_desc">duration_desc</option>
-              <option value="duration_asc">duration_asc</option>
-              <option value="bpm_asc">bpm_asc</option>
-              <option value="bpm_desc">bpm_desc</option>
+            <select id="gallery-sort" data-tooltip="Ordem dos resultados da Collection">
+              <option value="newest" selected>Mais novos aprovados (newest)</option>
+              <option value="oldest">Mais antigos (oldest)</option>
+              <option value="least_used">Menos usados (least_used)</option>
+              <option value="most_used">Mais usados (most_used)</option>
+              <option value="duration_desc">Maior duração (duration_desc)</option>
+              <option value="duration_asc">Menor duração (duration_asc)</option>
+              <option value="bpm_asc">Menor BPM (bpm_asc)</option>
+              <option value="bpm_desc">Maior BPM (bpm_desc)</option>
             </select>
           </label>
-        </div>
-        <div class="row">
-          <button type="button" id="gallery-filter-btn" data-tooltip="Busca textual nos campos título, descrição e tags">Buscar textual</button>
-          <button type="button" id="gallery-semantic-btn" class="secondary" data-tooltip="Busca semântica (SigLIP) pela query ao lado">Buscar semântica</button>
-          <button type="button" id="gallery-clear-btn" class="secondary" data-tooltip="Limpa todos os filtros e recarrega o acervo">Limpar filtros</button>
         </div>
         <div class="row">
           <label class="check"><input type="checkbox" id="gallery-select-page"> Selecionar página</label>
           <span id="gallery-selected-count" class="muted">0 selecionado(s)</span>
           <input type="text" id="gallery-batch-tags" placeholder="tags em lote (separadas por vírgula)" data-tooltip="Tags aplicadas/removidas em lote nos itens selecionados">
-          <button type="button" id="gallery-batch-approve-btn" data-tooltip="Aprova os itens selecionados da galeria">Aprovar</button>
-          <button type="button" id="gallery-batch-reject-btn" class="danger secondary" data-tooltip="Rejeita os itens selecionados da galeria">Rejeitar</button>
+          <button type="button" id="gallery-batch-approve-btn" data-tooltip="Aprova os itens selecionados">Aprovar</button>
+          <button type="button" id="gallery-batch-reject-btn" class="danger secondary" data-tooltip="Rejeita os itens selecionados">Rejeitar</button>
           <button type="button" id="gallery-apply-tags-btn" class="secondary" data-tooltip="Adiciona as tags do campo aos itens selecionados">Adicionar tags</button>
           <button type="button" id="gallery-remove-tags-btn" class="secondary" data-tooltip="Remove as tags do campo dos itens selecionados">Remover tags</button>
         </div>
       </div>
+      <details id="collection-manage-panel" class="surface manage-panel" open>
+        <summary>Gerenciar Tags &amp; Labels por tipo</summary>
+        <div class="two-col manage-columns">
+          <div class="manage-block">
+            <h4>Labels (Pastas)</h4>
+            <div id="labels-manager-list" class="manage-list"></div>
+            <div id="labels-create-form" class="manage-form">
+              <label class="field-label" for="label-create-name">Nome da Label
+                <input type="text" id="label-create-name" placeholder="Ex.: Canal Paula">
+              </label>
+              <label class="field-label" for="label-create-color">Cor
+                <input type="color" id="label-create-color" value="#4f8cff">
+              </label>
+              <label class="field-label" for="label-create-slug">Slug (opcional)
+                <input type="text" id="label-create-slug" placeholder="canal-paula">
+              </label>
+              <label class="field-label" for="label-create-description">Descrição
+                <input type="text" id="label-create-description" placeholder="Descrição curta (opcional)">
+              </label>
+              <button type="button" id="label-create-save">Criar Label</button>
+            </div>
+          </div>
+          <div class="manage-block">
+            <h4>Tags por tipo de recurso</h4>
+            <label class="field-label" for="tags-manage-media-type">Tipo
+              <select id="tags-manage-media-type" data-tooltip="Gerencia somente as tags do tipo de recurso selecionado">
+                <option value="video">Vídeos</option>
+                <option value="image">Imagens</option>
+                <option value="sfx">Efeitos (SFX)</option>
+                <option value="music">Músicas (BGM)</option>
+              </select>
+            </label>
+            <div id="tags-manage-list" class="manage-list"></div>
+          </div>
+        </div>
+      </details>
       <div id="gallery-results"></div>
       <div id="gallery-grid"></div>
       <div class="spacer"></div>
@@ -180,12 +232,25 @@
         <button type="button" class="subtab-btn active" data-subtab="urls" data-tooltip="Ingere várias URLs em uma fila com progresso">URLs em Lote</button>
         <button type="button" class="subtab-btn" data-subtab="upload" data-tooltip="Envia arquivos locais por upload ou arraste e solte">Upload Local</button>
         <button type="button" class="subtab-btn" data-subtab="studio" data-tooltip="Cria cards de Tweet, Manchete ou Citação com preview">Estúdio de Cards</button>
+        <button type="button" class="subtab-btn" data-subtab="templates" data-tooltip="Gerencia templates HTML como assets, com preview Lorem Ipsum e geração de B-roll animado">Templates HTML</button>
       </nav>
 
       <div id="subtab-urls" class="subtab-panel active">
         <div class="surface">
           <h3>Ingestão em lote (jobs)</h3>
           <p class="muted">Uma URL por linha. Tweets viram cards (ou baixam o vídeo nativo), YouTube/Facebook são baixados e fatiados, sites viram captura 3D.</p>
+          <div class="surface recipe-bar-surface" aria-label="Receitas 1-clique">
+            <div class="row">
+              <strong>Receitas 1-Clique</strong>
+              <span class="muted">Clique para aplicar uma configuração pronta aos controles e usar como receita padrão do lote.</span>
+            </div>
+            <div id="ingest-recipe-bar" class="recipe-bar" aria-live="polite"></div>
+            <div class="row">
+              <input type="text" id="ingest-recipe-name" placeholder="Nome da nova receita" data-tooltip="Nome exibido para a receita salva">
+              <input type="text" id="ingest-recipe-slug" placeholder="slug-da-receita" data-tooltip="Identificador único em minúsculas com hífens">
+              <button type="button" id="ingest-save-recipe-btn" class="secondary" data-tooltip="Salva as configurações atuais dos controles como receita customizada">Salvar configurações como receita</button>
+            </div>
+          </div>
           <label class="field-label" for="ingest-urls">URLs (uma por linha)
             <textarea id="ingest-urls" placeholder="Cole URLs (uma por linha): x.com/..., youtube.com/..., sites"></textarea>
           </label>
@@ -202,6 +267,10 @@
             </label>
             <label class="check"><input type="checkbox" id="ingest-alpha"> Fundo transparente (alpha)</label>
             <label class="check"><input type="checkbox" id="ingest-ken-burns" data-tooltip="Converte imagens de sites em clipes com movimento de câmera"> Ken Burns em imagens</label>
+          </div>
+          <div class="row">
+            <span class="muted">Labels (Pastas) do lote:</span>
+            <div id="ingest-labels-picker" class="label-picker-wrap"></div>
           </div>
           <div class="surface" aria-label="Opções de Sites e Vídeos">
             <h4 style="margin-top:0">Opções de Sites &amp; Vídeos</h4>
@@ -247,6 +316,16 @@
                   <option value="wide">Ampla</option>
                   <option value="fullscreen">Tela quase cheia</option>
                   <option value="compact">Compacta</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-page-zoom">Preenchimento interno (page_zoom)
+                <input type="number" id="ingest-page-zoom" value="1.08" min="0.85" max="1.6" step="0.01" data-tooltip="Escala/crop interno da página dentro da janela (0.85 a 1.60; 1.08 corta margens brancas laterais)">
+              </label>
+              <label class="field-label" for="ingest-window-distance">Distância da janela
+                <select id="ingest-window-distance" data-tooltip="close: janela preenche quase todo o quadro; medium: intermediária; far: janela distante com bastante wallpaper ao redor">
+                  <option value="close" selected>Próxima (close) — padrão</option>
+                  <option value="medium">Média (medium)</option>
+                  <option value="far">Distante (far)</option>
                 </select>
               </label>
               <label class="field-label" for="ingest-site-dedup-mode">Links de sites (dedup)
@@ -395,7 +474,7 @@
             </div>
           </div>
           <div class="row">
-            <button type="button" id="ingest-group-btn" class="secondary" data-tooltip="Organiza os links por tipo e prevê criação, reúso e duplicados sem baixar nada">Organizar links por tipo</button>
+            <button type="button" id="ingest-group-btn" class="secondary" data-tooltip="Analisa os links por tipo, prevê criação/reúso/duplicados e permite escolher a receita individual de cada link sem baixar nada">Analisar &amp; Pré-visualizar Links</button>
           </div>
           <p class="muted">Regra de páginas: por passagem (#:~:text=) é o padrão (cada trecho distinto gera 1 B-roll e links repetidos com a mesma âncora são reutilizados); por página única ignora âncoras e gera 1 B-roll por página.</p>
           <div id="ingest-groups" aria-live="polite"></div>
@@ -472,7 +551,13 @@
             </label>
           </div>
           <div class="row">
+            <input type="text" id="upload-image-labels" placeholder="labels da imagem (vírgula)" data-tooltip="Labels (pastas) aplicadas à imagem enviada">
+            <input type="text" id="upload-image-source-url" placeholder="source_url da imagem (opcional)" data-tooltip="URL de origem preservada no asset de imagem">
+            <label class="check"><input type="checkbox" id="upload-image-generate-broll" data-tooltip="Gera também um B-roll de vídeo vinculado à imagem"> Gerar B-roll da imagem</label>
+          </div>
+          <div class="row">
             <button type="button" id="upload-media-btn" data-endpoint="/api/upload/media" data-tooltip="Envia vídeo ou imagem (imagem vira clipe com movimento)">Enviar vídeo/imagem</button>
+            <button type="button" id="upload-image-btn" class="secondary" data-endpoint="/api/upload/image" data-tooltip="Envia a imagem como recurso de imagem, preservando o arquivo original (opcionalmente gera B-roll)">Upload de Imagem</button>
             <button type="button" id="upload-sfx-btn" class="secondary" data-endpoint="/api/upload/sfx">Enviar SFX</button>
             <button type="button" id="upload-music-btn" class="secondary" data-endpoint="/api/upload/music">Enviar música</button>
           </div>
@@ -598,7 +683,7 @@
         </div>
         <div class="surface studio-visual">
           <h3>Estúdio Visual de Cards</h3>
-          <p class="muted">13 tipos de card com estilo, curvas, zoom, wallpaper e proporção — preview rápido com scrubber e geração direto para o acervo.</p>
+          <p class="muted">13 tipos de card com estilo, curvas, zoom, wallpaper e proporção — preview rápido com scrubber e geração direto para a Collection.</p>
           <div id="studio-card-types" class="card-type-grid"></div>
           <div id="studio-news-fetch" class="surface" style="display:none">
             <div class="row">
@@ -863,6 +948,87 @@
           </div>
         </div>
       </div>
+
+      <div id="subtab-templates" class="subtab-panel">
+        <div class="surface">
+          <h3>Templates HTML como Assets</h3>
+          <p class="muted">Crie templates HTML livres (com <code>{{chaves}}</code> ou <code>[data-slot]</code>) ou completos (<code>__initTemplate</code>/<code>__renderFrame</code>), veja o preview "Lorem Ipsum" e gere B-rolls animados preservando a URL de origem.</p>
+          <div class="two-col">
+            <div>
+              <label class="field-label" for="tpl-name">Nome do template
+                <input type="text" id="tpl-name" placeholder="Ex.: Card editorial animado">
+              </label>
+              <label class="field-label" for="tpl-description">Descrição
+                <input type="text" id="tpl-description" placeholder="Descrição curta do template">
+              </label>
+              <label class="field-label" for="tpl-html">HTML do template
+                <textarea id="tpl-html" style="min-height:160px" placeholder="&lt;div&gt;&lt;h1 data-slot=&quot;title&quot;&gt;&lt;/h1&gt;&lt;/div&gt;"></textarea>
+              </label>
+              <div class="row">
+                <label class="field-label" for="tpl-file">Carregar arquivo .html
+                  <input type="file" id="tpl-file" accept=".html,.htm,text/html">
+                </label>
+                <label class="field-label" for="tpl-duration">Duração padrão (s)
+                  <input type="number" id="tpl-duration" value="5" min="0.5" max="60" step="0.5">
+                </label>
+              </div>
+              <div class="row">
+                <div class="field-label">Tags do template
+                  <div id="tpl-tags"></div>
+                </div>
+              </div>
+              <div class="row">
+                <div class="field-label">Labels (Pastas) do template
+                  <div id="tpl-labels" class="label-picker-wrap"></div>
+                </div>
+              </div>
+              <div class="row">
+                <button type="button" id="tpl-save-btn">Criar Template</button>
+                <button type="button" id="tpl-clear-btn" class="secondary">Limpar formulário</button>
+              </div>
+              <div id="tpl-status" class="muted"></div>
+              <div id="tpl-form-error" class="field-error" role="alert"></div>
+            </div>
+            <div>
+              <h4 style="margin-top:0">Preview (Lorem Ipsum)</h4>
+              <div class="tpl-preview-stage">
+                <img id="tpl-preview-img" alt="Preview do template HTML" style="display:none">
+              </div>
+              <label class="field-label" for="tpl-payload">Payload JSON (opcional)
+                <textarea id="tpl-payload" placeholder='{"title": "Olá mundo"}'></textarea>
+              </label>
+              <label class="field-label" for="tpl-style">Style JSON (opcional)
+                <textarea id="tpl-style" placeholder='{"theme": "dark", "wallpaper": {"mode": "gradient"}}'></textarea>
+              </label>
+              <div class="row compact-controls">
+                <label class="field-label" for="tpl-aspect">Proporção
+                  <select id="tpl-aspect">
+                    <option value="landscape_16_9" selected>16:9 Paisagem</option>
+                    <option value="portrait_9_16">9:16 Vertical</option>
+                    <option value="square_1_1">1:1 Quadrado</option>
+                  </select>
+                </label>
+                <label class="field-label" for="tpl-render-duration">Duração do render (s)
+                  <input type="number" id="tpl-render-duration" value="1.0" min="0.2" step="0.5">
+                </label>
+                <label class="field-label" for="tpl-render-fps">FPS
+                  <input type="number" id="tpl-render-fps" value="24" min="1" max="120">
+                </label>
+              </div>
+              <label class="field-label" for="tpl-source-url">URL de origem (source_url)
+                <input type="text" id="tpl-source-url" placeholder="https://... (opcional, preservada no asset gerado)">
+              </label>
+              <div class="row">
+                <button type="button" id="tpl-preview-btn" class="secondary" data-tooltip="Gera um PNG rápido com dados Lorem Ipsum padrão">Preview (Lorem Ipsum)</button>
+                <button type="button" id="tpl-render-btn" data-tooltip="Renderiza o template como vídeo animado e cria o asset no inbox">Gerar B-roll Animado</button>
+              </div>
+              <div id="tpl-render-status" class="muted"></div>
+            </div>
+          </div>
+          <h4>Templates cadastrados</h4>
+          <div id="tpl-list" class="template-grid"></div>
+        </div>
+      </div>
     </section>
 
     <section id="tab-entities" class="tab-panel">
@@ -1062,6 +1228,10 @@
     <button type="button" id="drawer-close-btn" class="secondary" data-tooltip="Fecha o painel (Esc também fecha)">×</button>
   </div>
   <div id="drawer-media"></div>
+  <div id="drawer-broll-section" hidden>
+    <button type="button" id="drawer-generate-broll-btn" class="secondary" data-tooltip="Gera um vídeo B-roll vinculado à imagem, mantendo a imagem original intacta">Gerar B-roll (Vídeo)</button>
+    <div id="drawer-broll-status" class="muted"></div>
+  </div>
   <div id="drawer-meta" class="muted"></div>
   <div id="drawer-wallpaper-section" class="drawer-wallpaper-section" hidden>
     <h4>Aplicar Wallpaper (criar versão opaca MP4)</h4>
@@ -1131,6 +1301,10 @@
       <input type="number" id="drawer-peak" step="0.01" min="0">
     </label>
   </div>
+  <div id="drawer-labels-section">
+    <h4>Labels (Pastas)</h4>
+    <div id="drawer-labels-picker" class="label-picker-wrap"></div>
+  </div>
   <div id="drawer-tags-chips" class="chips"></div>
   <div class="row">
     <input type="text" id="drawer-tags-input" placeholder="nova tag (prefixo:slug)" data-tooltip="Formato prefixo:slug; Enter ou Adicionar salva na hora">
@@ -1197,6 +1371,7 @@
 </div>
 <script src="/static/ui_helpers.js"></script>
 <script src="/static/card_studio.js"></script>
+<script src="/static/html_templates.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

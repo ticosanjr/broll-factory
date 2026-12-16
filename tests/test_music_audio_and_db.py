@@ -264,7 +264,7 @@ def test_get_stats(tmp_path: Path) -> None:
 
     stats = repo.get_stats()
     assert stats.total_assets == 4
-    assert stats.by_media_type == {"video": 2, "sfx": 1, "music": 1}
+    assert stats.by_media_type == {"video": 2, "image": 0, "sfx": 1, "music": 1}
     assert stats.by_status == {"inbox": 3, "approved": 1, "rejected": 0}
     assert stats.top_entities == [("ent:ana", 2)]
     assert stats.top_moods == [("mood:calm", 1)]

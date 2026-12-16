@@ -38,7 +38,7 @@ def test_root_page_has_six_tabs(client: TestClient) -> None:
     body = response.text
     for label in [
         "Inbox",
-        "Acervo",
+        "Collection",
         "Ingestão &amp; Criação",
         "Entidades &amp; YouTube",
         "Roteiro &amp; FCPXML",

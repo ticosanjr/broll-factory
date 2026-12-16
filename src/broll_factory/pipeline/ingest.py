@@ -11,10 +11,11 @@ import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 import numpy as np
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
 from broll_factory.cancellation import OperationCancelledError, check_cancelled
@@ -23,6 +24,8 @@ from broll_factory.db import (
     AssetCreate,
     AssetRecord,
     AssetRepository,
+    MediaType,
+    RecipeRecord,
     format_dhash,
     normalize_tag,
 )
@@ -48,11 +51,12 @@ from broll_factory.extractors.web_utils import (
     parse_text_fragment,
 )
 from broll_factory.http_utils import build_http_client, clean_source_url, download_with_limit
-from broll_factory.io_utils import move_atomic
+from broll_factory.io_utils import move_atomic, write_bytes_atomic
 from broll_factory.logging_utils import log_event
 from broll_factory.media.ffmpeg import (
     FitMode,
     KenBurnsMotion,
+    VideoEncoder,
     VideoLookEffect,
     VideoTransitionEffect,
     compute_sha256,
@@ -62,6 +66,12 @@ from broll_factory.media.ffmpeg import (
     probe_media,
 )
 from broll_factory.media.quality import compute_dhash, hamming_distance
+from broll_factory.pipeline.recipes import (
+    IngestRecipe,
+    apply_recipe_to_ingest_kwargs,
+    suggest_recipe_for_url,
+)
+from broll_factory.pipeline.tagging import infer_smart_tags
 from broll_factory.render.renderer import (
     ELEGANT_SITE_PRESETS,
     RenderOptions,
@@ -76,7 +86,15 @@ from broll_factory.render.renderer import (
 from broll_factory.render.styles_config import resolve_aspect_dimensions
 from broll_factory.search.embedder import Embedder, SemanticSearchEngine
 
-UrlKind = Literal["tweet", "video", "image", "website", "data_video", "data_image"]
+UrlKind = Literal[
+    "tweet",
+    "video",
+    "social",
+    "image",
+    "website",
+    "data_video",
+    "data_image",
+]
 
 _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 
@@ -119,6 +137,8 @@ def classify_url(url: str) -> UrlKind:
     path = parsed.path or ""
     if host in ("x.com", "twitter.com") and "/status/" in path:
         return "tweet"
+    if host in ("instagram.com", "instagr.am"):
+        return "social"
     if host in ("youtube.com", "youtu.be", "facebook.com", "fb.watch"):
         return "video"
     if path.lower().endswith(_IMAGE_EXTENSIONS):
@@ -130,6 +150,7 @@ UrlPlanAction = Literal["create", "reuse_db", "dedup_batch", "invalid"]
 
 _GROUP_ORDER: tuple[tuple[str, str], ...] = (
     ("video", "Vídeos (YouTube / Facebook)"),
+    ("social", "Redes Sociais (Instagram)"),
     ("website", "Sites & Artigos"),
     ("tweet", "Tweets (X)"),
     ("image", "Imagens Diretas"),
@@ -152,6 +173,7 @@ class UrlGroupItem(BaseModel):
     action: UrlPlanAction
     existing_asset_id: int | None = None
     reason: str = ""
+    suggested_recipe: str = ""
 
 
 class UrlGroupBucket(BaseModel):
@@ -294,6 +316,7 @@ def group_urls_for_ingest(
             action=action,
             existing_asset_id=existing_id,
             reason=reason,
+            suggested_recipe=suggest_recipe_for_url(raw_url),
         )
         bucket = buckets[kind]
         bucket.total += 1
@@ -326,6 +349,14 @@ def _merged_tags(mandatory: Sequence[str], extra_tags: Sequence[str]) -> list[st
     merged = [normalize_tag(tag) for tag in mandatory]
     merged.extend(normalize_tag(tag) for tag in extra_tags)
     return list(dict.fromkeys(merged))
+
+
+def _custom_recipes(pipeline: IngestPipeline) -> list[RecipeRecord]:
+    repo_obj = getattr(pipeline, "repo", None)
+    lister = getattr(repo_obj, "list_custom_recipes", None)
+    if not callable(lister):
+        return []
+    return list(lister())
 
 
 def _validate_max_duplicate_sim(value: float | None) -> None:
@@ -439,6 +470,10 @@ class IngestPipeline:
         license: str = "local_curated",
         canonical_url: str = "",
         anchor_key: str = "",
+        media_type: MediaType = "video",
+        parent_asset_id: int | None = None,
+        labels: Sequence[str] = (),
+        description: str = "",
     ) -> AssetRecord:
         source_temp = Path(temp_file)
         if not source_temp.exists():
@@ -464,7 +499,7 @@ class IngestPipeline:
         )
         candidate_dhash = compute_dhash(thumb_path)
         candidate_dhash_hex = format_dhash(candidate_dhash)
-        if max_dhash_distance is not None:
+        if max_dhash_distance is not None and media_type == "video":
             for existing_id, existing_hash in self.repo.list_dhashes(
                 media_type="video", statuses=("inbox", "approved")
             ):
@@ -479,7 +514,11 @@ class IngestPipeline:
                         with contextlib.suppress(OSError):
                             thumb_path.unlink(missing_ok=True)
                         return existing_record
-        if self.embedder is not None and max_duplicate_sim is not None:
+        if (
+            media_type == "video"
+            and self.embedder is not None
+            and max_duplicate_sim is not None
+        ):
             duplicate_id = self._find_visual_duplicate(
                 thumb_path, float(max_duplicate_sim)
             )
@@ -491,6 +530,19 @@ class IngestPipeline:
                     with contextlib.suppress(OSError):
                         thumb_path.unlink(missing_ok=True)
                     return existing_record
+        inferred_tags = infer_smart_tags(
+            media_type=media_type,
+            title=title or "",
+            description=description,
+            source_url=source_url,
+            source_type=source_type,
+            file_path=final_path,
+            width=int(info.width),
+            height=int(info.height),
+            has_alpha=bool(info.has_alpha),
+            duration_sec=float(info.duration_sec),
+        )
+        merged_tags = _merged_tags([*list(tags), *inferred_tags], [])
         payload = AssetCreate(
             file_path=final_path,
             sha256=sha256,
@@ -507,12 +559,186 @@ class IngestPipeline:
             has_alpha=bool(info.has_alpha),
             status="inbox",
             title=title or "",
+            media_type=media_type,
+            parent_asset_id=parent_asset_id,
+            labels=list(labels),
+            description=description,
             dhash=candidate_dhash_hex,
         )
-        record = self.repo.create_asset(payload, tags=list(tags))
+        record = self.repo.create_asset(payload, tags=list(merged_tags))
         if self.embedder is not None:
             SemanticSearchEngine(self.repo, self.embedder).index_asset(record.id)
         return record
+
+    def ingest_image_file(
+        self,
+        image_path: Path,
+        *,
+        title: str = "",
+        description: str = "",
+        source_url: str | None = None,
+        extra_tags: Sequence[str] = (),
+        labels: Sequence[str] = (),
+        auto_approve: bool = False,
+        generate_broll: bool = False,
+        motion: KenBurnsMotion = "zoom_in",
+        duration_sec: float = 5.0,
+        look_effect: VideoLookEffect = "none",
+        transition_effect: VideoTransitionEffect = "none",
+    ) -> list[AssetRecord]:
+        """Registra imagem real como ``media_type='image'`` (opcionalmente gera B-roll)."""
+        source = Path(image_path)
+        if not source.exists():
+            raise FileNotFoundError(f"imagem não encontrada: {source}")
+        validated_extra = _merged_tags([], list(extra_tags))
+        try:
+            with Image.open(source) as probe:
+                probe.verify()
+            with Image.open(source) as probe:
+                probe.load()
+                width, height = int(probe.size[0]), int(probe.size[1])
+                image_format = str(probe.format or "PNG").upper()
+                thumb_image = ImageOps.exif_transpose(probe).convert("RGB")
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise ValueError(f"imagem inválida: {source}: {exc}") from exc
+        suffix_map = {
+            "PNG": ".png",
+            "JPEG": ".jpg",
+            "WEBP": ".webp",
+            "GIF": ".gif",
+        }
+        source_suffix = source.suffix.lower()
+        suffix = (
+            source_suffix
+            if source_suffix in _IMAGE_EXTENSIONS
+            else suffix_map.get(image_format, ".png")
+        )
+        sha256 = compute_sha256(source)
+        existing = self.repo.get_by_sha256(sha256)
+        if existing is not None:
+            return [existing]
+        resolved_title = (title or "").strip() or source.stem or "image"
+        stem = f"{_slugify(resolved_title, fallback='image')}_{sha256[:12]}"
+        images_root = Path(
+            self.settings.images_dir or (self.settings.data_dir / "images")
+        )
+        images_root.mkdir(parents=True, exist_ok=True)
+        final_path = images_root / f"{stem}{suffix}"
+        write_bytes_atomic(final_path, source.read_bytes())
+        thumb_root = Path(
+            self.settings.thumb_dir or (self.settings.data_dir / "thumbs")
+        )
+        thumb_root.mkdir(parents=True, exist_ok=True)
+        thumb_path = thumb_root / f"{stem}.png"
+        thumb_image.thumbnail((512, 512))
+        thumb_image.save(thumb_path, format="PNG")
+        candidate_dhash_hex = format_dhash(compute_dhash(thumb_path))
+        inferred_tags = infer_smart_tags(
+            media_type="image",
+            title=resolved_title,
+            description=description,
+            source_url=source_url,
+            source_type="image",
+            file_path=final_path,
+            width=width,
+            height=height,
+        )
+        merged_tags = _merged_tags(inferred_tags, validated_extra)
+        payload = AssetCreate(
+            file_path=final_path,
+            sha256=sha256,
+            thumb_path=thumb_path,
+            source_url=clean_source_url(source_url) or None,
+            source_type="image",
+            duration_sec=0.0,
+            width=width,
+            height=height,
+            has_alpha=False,
+            status="approved" if auto_approve else "inbox",
+            title=resolved_title,
+            media_type="image",
+            description=description,
+            labels=list(labels),
+            dhash=candidate_dhash_hex,
+        )
+        try:
+            record = self.repo.create_asset(payload, tags=merged_tags)
+        except Exception:
+            with contextlib.suppress(OSError):
+                final_path.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                thumb_path.unlink(missing_ok=True)
+            raise
+        if self.embedder is not None:
+            SemanticSearchEngine(self.repo, self.embedder).index_asset(record.id)
+        if not generate_broll:
+            return [record]
+        child = self.generate_broll_from_image(
+            record.id,
+            motion=motion,
+            duration_sec=float(duration_sec),
+            encoder=self.settings.video_encoder,
+            look_effect=look_effect,
+            transition_effect=transition_effect,
+            extra_tags=list(extra_tags),
+            auto_approve=auto_approve,
+        )
+        return [record, child]
+
+    def generate_broll_from_image(
+        self,
+        image_asset_id: int,
+        *,
+        motion: KenBurnsMotion = "zoom_in",
+        duration_sec: float = 5.0,
+        encoder: VideoEncoder | None = None,
+        look_effect: VideoLookEffect = "none",
+        transition_effect: VideoTransitionEffect = "none",
+        extra_tags: Sequence[str] = (),
+        auto_approve: bool = False,
+    ) -> AssetRecord:
+        """Gera B-roll ``video`` filho de um asset ``image`` sem destruir o original."""
+        image_record = self.repo.get_asset(int(image_asset_id))
+        if image_record is None:
+            raise ValueError(f"asset não encontrado: {image_asset_id}")
+        if image_record.media_type != "image":
+            raise ValueError("asset não é imagem")
+        image_path = Path(image_record.file_path)
+        if not image_path.exists():
+            raise FileNotFoundError(f"arquivo de imagem ausente: {image_path}")
+        resolved_encoder: VideoEncoder = encoder or self.settings.video_encoder
+        work_dir = self._work_dir()
+        try:
+            temp_output = work_dir / "image_broll.mp4"
+            image_to_ken_burns(
+                image_path,
+                temp_output,
+                duration_sec=float(duration_sec),
+                encoder=resolved_encoder,
+                motion=motion,
+                look_effect=look_effect,
+                transition_effect=transition_effect,
+            )
+            tags = _merged_tags(
+                ["tipo:kenburns", "uso:fullscreen"], list(extra_tags)
+            )
+            record = self._register_file(
+                temp_file=temp_output,
+                stem_hint=f"broll_{image_path.stem}",
+                source_url=image_record.source_url,
+                source_type="image",
+                title=image_record.title or image_path.stem,
+                tags=tags,
+                max_duplicate_sim=None,
+                max_dhash_distance=None,
+                media_type="video",
+                parent_asset_id=int(image_record.id),
+            )
+            if auto_approve and record.status != "approved":
+                record = self.repo.set_status(record.id, "approved")
+            return record
+        finally:
+            self._cleanup_dir(work_dir)
 
     def _work_dir(self) -> Path:
         tmp_dir = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
@@ -636,6 +862,8 @@ class IngestPipeline:
         cancel_event: threading.Event | None = None,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        extract_media: bool = True,
+        labels: Sequence[str] = (),
     ) -> list[AssetRecord]:
         canonical_url = _safe_canonical(url)
         existing = self.repo.find_by_canonical_url(canonical_url, anchor_key=None)
@@ -671,6 +899,49 @@ class IngestPipeline:
             )
             raise
         records: list[AssetRecord] = []
+
+        def _maybe_extract_tweet_image() -> None:
+            if not extract_media or not tweet.media_urls:
+                return
+            media_url = str(tweet.media_urls[0] or "").strip()
+            if not media_url:
+                return
+            try:
+                data_uri = download_image_as_data_uri(media_url)
+                if not data_uri:
+                    return
+                decoded_path, decoded_kind = decode_data_uri_to_file(
+                    data_uri, work_dir / "tweet-media", "image"
+                )
+                if decoded_kind != "image":
+                    return
+                records.extend(
+                    self.ingest_image_file(
+                        decoded_path,
+                        title=(tweet.text or "")[:80] or "tweet image",
+                        source_url=url,
+                        extra_tags=extra_tags,
+                        labels=labels,
+                        generate_broll=False,
+                    )
+                )
+            except OperationCancelledError:
+                raise
+            except Exception as exc:
+                log_event(
+                    "WARNING",
+                    "ingest",
+                    "tweet_media_skipped",
+                    f"mídia do tweet ignorada ({url}): {exc}",
+                    url=url,
+                    canonical_url=canonical_url,
+                    stage="tweet",
+                    details={
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    },
+                )
+
         if tweet.has_video and prefer_tweet_video:
             download_target = tweet.video_url or url
             downloaded = download_video_section(
@@ -706,9 +977,11 @@ class IngestPipeline:
                     creator=f"@{tweet.author_handle}" if tweet.author_handle else "",
                     license="social_embed",
                     canonical_url=canonical_url,
+                    labels=labels,
                 )
             )
             if not alpha:
+                _maybe_extract_tweet_image()
                 log_event(
                     "INFO",
                     "ingest",
@@ -767,8 +1040,10 @@ class IngestPipeline:
             creator=f"@{tweet.author_handle}" if tweet.author_handle else "",
             license="social_embed",
             canonical_url=canonical_url,
+            labels=labels,
         )
         records.append(record)
+        _maybe_extract_tweet_image()
         log_event(
             "INFO",
             "ingest",
@@ -796,6 +1071,10 @@ class IngestPipeline:
         cancel_event: threading.Event | None = None,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        extract_primary_image: bool = True,
+        extract_embedded_videos: bool = True,
+        max_embedded_videos: int = 3,
+        labels: Sequence[str] = (),
         *,
         _precaptured: WebCaptureResult | Exception | None = None,
     ) -> list[AssetRecord]:
@@ -968,6 +1247,9 @@ class IngestPipeline:
             aspect_preset=resolved_site_config.aspect_preset,
             show_chrome=bool(resolved_site_config.show_chrome),
             wallpaper=resolved_wallpaper_model,
+            page_zoom=float(resolved_site_config.page_zoom),
+            window_distance=resolved_site_config.window_distance,
+            window_scale=resolved_site_config.window_scale,
         )
         render_w, render_h = resolve_aspect_dimensions(
             resolved_site_config.aspect_preset
@@ -1004,6 +1286,7 @@ class IngestPipeline:
                 max_dhash_distance=effective_max_dhash,
                 canonical_url=canonical_url,
                 anchor_key=save_anchor_key,
+                labels=labels,
             )
         ]
         if include_ken_burns:
@@ -1035,9 +1318,188 @@ class IngestPipeline:
                         tags=ken_tags,
                         max_duplicate_sim=effective_max_sim,
                         max_dhash_distance=effective_max_dhash,
+                        labels=labels,
                     )
                 )
+        primary_image_url = getattr(result, "primary_image_url", None)
+        if (
+            extract_primary_image
+            and isinstance(primary_image_url, str)
+            and primary_image_url.strip()
+        ):
+            try:
+                image_dir = work_dir / "primary_image"
+                image_dir.mkdir(parents=True, exist_ok=True)
+                image_suffix = Path(urlparse(primary_image_url).path).suffix.lower()
+                if image_suffix not in _IMAGE_EXTENSIONS:
+                    image_suffix = ".jpg"
+                primary_path = image_dir / f"primary_image{image_suffix}"
+                with build_http_client(timeout=30.0) as client:
+                    download_with_limit(
+                        client,
+                        primary_image_url,
+                        primary_path,
+                        max_bytes=15 * 1024 * 1024,
+                    )
+                records.extend(
+                    self.ingest_image_file(
+                        primary_path,
+                        title=title or url,
+                        source_url=url,
+                        extra_tags=extra_tags,
+                        labels=labels,
+                        generate_broll=False,
+                    )
+                )
+            except OperationCancelledError:
+                raise
+            except Exception as exc:
+                log_event(
+                    "WARNING",
+                    "ingest",
+                    "primary_image_skipped",
+                    f"imagem principal ignorada ({url}): {exc}",
+                    url=url,
+                    canonical_url=canonical_url,
+                    stage="website",
+                    details={
+                        "image_url": primary_image_url,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    },
+                )
+        embedded_urls = list(getattr(result, "embedded_video_urls", []) or [])
+        embedded_limit = max(0, int(max_embedded_videos))
+        if extract_embedded_videos and embedded_urls and embedded_limit > 0:
+            for embedded_index, embedded_url_obj in enumerate(
+                embedded_urls[:embedded_limit], start=1
+            ):
+                embedded_url = str(embedded_url_obj or "").strip()
+                if not embedded_url:
+                    continue
+                try:
+                    embedded_dir = work_dir / f"embedded_{embedded_index}"
+                    embedded_dir.mkdir(parents=True, exist_ok=True)
+                    parsed_embedded = urlparse(embedded_url)
+                    embedded_host = (parsed_embedded.hostname or "").lower()
+                    embedded_path = parsed_embedded.path.lower()
+                    is_stream = (
+                        embedded_path.endswith(".m3u8")
+                        or embedded_host.endswith("youtube.com")
+                        or embedded_host.endswith("youtu.be")
+                        or embedded_host.endswith("vimeo.com")
+                    )
+                    if is_stream:
+                        downloaded_embedded = download_video_section(
+                            embedded_url,
+                            embedded_dir,
+                            cookies_file=self.settings.ytdlp_cookies_file,
+                            cookies_from_browser=(
+                                self.settings.ytdlp_cookies_from_browser
+                            ),
+                            js_runtime=self.settings.ytdlp_js_runtime,
+                            remote_components=(
+                                self.settings.ytdlp_remote_components
+                            ),
+                        )
+                        embedded_path_obj = Path(downloaded_embedded)
+                    else:
+                        embedded_suffix = (
+                            ".webm"
+                            if embedded_path.endswith(".webm")
+                            else ".mp4"
+                        )
+                        embedded_path_obj = (
+                            embedded_dir / f"embedded_video{embedded_suffix}"
+                        )
+                        with build_http_client(timeout=30.0) as client:
+                            download_with_limit(
+                                client,
+                                embedded_url,
+                                embedded_path_obj,
+                                max_bytes=40 * 1024 * 1024,
+                            )
+                    embedded_tags = _merged_tags(
+                        ["tipo:footage", "uso:fullscreen"], extra_tags
+                    )
+                    records.append(
+                        self._register_file(
+                            temp_file=embedded_path_obj,
+                            stem_hint=f"embedded_video_{embedded_index}",
+                            source_url=url,
+                            source_type="video",
+                            title=(
+                                f"{title or url} (vídeo {embedded_index})"
+                            ),
+                            tags=embedded_tags,
+                            max_duplicate_sim=None,
+                            max_dhash_distance=None,
+                            labels=labels,
+                        )
+                    )
+                except OperationCancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        "WARNING",
+                        "ingest",
+                        "embedded_video_skipped",
+                        f"vídeo embutido ignorado ({url}): {exc}",
+                        url=url,
+                        canonical_url=canonical_url,
+                        stage="website",
+                        details={
+                            "embedded_url": embedded_url,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
         return records
+
+    def _social_photo_fallback(
+        self,
+        url: str,
+        work_dir: Path,
+        extra_tags: Sequence[str],
+        labels: Sequence[str],
+        cancel_event: threading.Event | None,
+    ) -> list[AssetRecord]:
+        """Fallback para post social de foto: captura ``og:image``/hero e salva image."""
+        capture_dir = work_dir / "social-photo-capture"
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        result = capture_website(
+            url,
+            capture_dir,
+            session=self._resolved_web_session(None),
+            cancel_event=cancel_event,
+        )
+        primary_url = getattr(result, "primary_image_url", None)
+        if not isinstance(primary_url, str) or not primary_url.strip():
+            raise ValueError(
+                "imagem principal não encontrada no fallback social"
+            )
+        image_dir = work_dir / "social-photo-image"
+        image_dir.mkdir(parents=True, exist_ok=True)
+        suffix = Path(urlparse(primary_url).path).suffix.lower()
+        if suffix not in _IMAGE_EXTENSIONS:
+            suffix = ".jpg"
+        target = image_dir / f"social_image{suffix}"
+        with build_http_client(timeout=30.0) as client:
+            download_with_limit(
+                client,
+                primary_url.strip(),
+                target,
+                max_bytes=15 * 1024 * 1024,
+            )
+        page_title = str(getattr(result, "title", "") or "").strip() or url
+        return self.ingest_image_file(
+            target,
+            title=page_title,
+            source_url=url,
+            extra_tags=extra_tags,
+            labels=labels,
+            generate_broll=False,
+        )
 
     def _ingest_video(
         self,
@@ -1056,6 +1518,7 @@ class IngestPipeline:
         cancel_event: threading.Event | None = None,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        labels: Sequence[str] = (),
     ) -> list[AssetRecord]:
         canonical_url = _safe_canonical(url)
         if start_sec is None and end_sec is None and not slice_long_videos:
@@ -1118,6 +1581,7 @@ class IngestPipeline:
                             max_duplicate_sim=max_duplicate_sim,
                             max_dhash_distance=max_dhash_distance,
                             canonical_url=canonical_url,
+                            labels=labels,
                         )
                     )
                 sliced = True
@@ -1145,11 +1609,65 @@ class IngestPipeline:
                     max_duplicate_sim=max_duplicate_sim,
                     max_dhash_distance=max_dhash_distance,
                     canonical_url=canonical_url,
+                    labels=labels,
                 )
                 records = [record]
         except OperationCancelledError:
             raise
         except Exception as exc:
+            host = (urlparse(url).hostname or "").lower()
+            bare_host = host[4:] if host.startswith("www.") else host
+            is_social_post = (
+                bare_host in {
+                    "facebook.com",
+                    "fb.watch",
+                    "instagram.com",
+                    "instagr.am",
+                }
+                or bare_host.endswith(".facebook.com")
+                or bare_host.endswith(".instagram.com")
+            )
+            if is_social_post:
+                try:
+                    fallback_records = self._social_photo_fallback(
+                        url,
+                        work_dir,
+                        extra_tags,
+                        labels,
+                        cancel_event,
+                    )
+                except OperationCancelledError:
+                    raise
+                except Exception as fallback_exc:
+                    log_event(
+                        "WARNING",
+                        "ingest",
+                        "social_photo_fallback_error",
+                        f"fallback de foto falhou ({url}): {fallback_exc}",
+                        url=url,
+                        canonical_url=canonical_url,
+                        stage="video_download",
+                        details={
+                            "error_type": type(fallback_exc).__name__,
+                            "error": str(fallback_exc),
+                            "original_error": str(exc),
+                        },
+                    )
+                else:
+                    log_event(
+                        "WARNING",
+                        "ingest",
+                        "video_photo_fallback",
+                        f"vídeo indisponível; imagem salva ({url})",
+                        url=url,
+                        canonical_url=canonical_url,
+                        stage="video_download",
+                        details={
+                            "records": len(fallback_records),
+                            "reason": str(exc),
+                        },
+                    )
+                    return fallback_records
             log_event(
                 "ERROR",
                 "ingest",
@@ -1190,36 +1708,27 @@ class IngestPipeline:
         cancel_event: threading.Event | None = None,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        labels: Sequence[str] = (),
+        generate_broll: bool = False,
     ) -> list[AssetRecord]:
+        _ = (max_duplicate_sim, max_dhash_distance)
         check_cancelled(cancel_event, "image_download")
         image_path = work_dir / "downloaded_image"
         with build_http_client(timeout=30.0) as client:
             download_with_limit(
                 client, url, image_path, max_bytes=15 * 1024 * 1024
             )
-        temp_ken = work_dir / "image_normalized.mp4"
-        image_to_ken_burns(
+        stem = Path(urlparse(url).path).stem or "image"
+        return self.ingest_image_file(
             image_path,
-            temp_ken,
-            duration_sec=2.0,
-            encoder=self.settings.video_encoder,
+            title=stem,
+            source_url=url,
+            extra_tags=extra_tags,
+            labels=labels,
+            generate_broll=bool(generate_broll),
             look_effect=look_effect,
             transition_effect=transition_effect,
         )
-        tags = _merged_tags(["tipo:kenburns", "uso:fullscreen"], extra_tags)
-        stem = Path(urlparse(url).path).stem or "image"
-        record = self._register_file(
-            temp_file=temp_ken,
-            stem_hint=f"image_{stem}",
-            source_url=url,
-            source_type="image",
-            title=stem,
-            tags=tags,
-            max_duplicate_sim=max_duplicate_sim,
-            max_dhash_distance=max_dhash_distance,
-            canonical_url=_safe_canonical(url),
-        )
-        return [record]
 
     def _ingest_data_uri(
         self,
@@ -1232,6 +1741,8 @@ class IngestPipeline:
         cancel_event: threading.Event | None = None,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        labels: Sequence[str] = (),
+        generate_broll: bool = False,
     ) -> list[AssetRecord]:
         check_cancelled(cancel_event, "data_uri_decode")
         canonical_url = _safe_canonical(url)
@@ -1259,31 +1770,19 @@ class IngestPipeline:
                 max_duplicate_sim=max_duplicate_sim,
                 max_dhash_distance=max_dhash_distance,
                 canonical_url=canonical_url,
+                labels=labels,
             )
             return [record]
-        temp_ken = work_dir / "data_image_normalized.mp4"
-        image_to_ken_burns(
+        return self.ingest_image_file(
             decoded_path,
-            temp_ken,
-            duration_sec=2.0,
-            min_width=320,
-            encoder=self.settings.video_encoder,
+            title="data image",
+            source_url=None,
+            extra_tags=extra_tags,
+            labels=labels,
+            generate_broll=bool(generate_broll),
             look_effect=look_effect,
             transition_effect=transition_effect,
         )
-        tags = _merged_tags(["tipo:kenburns", "uso:fullscreen"], extra_tags)
-        record = self._register_file(
-            temp_file=temp_ken,
-            stem_hint="data_image",
-            source_url=None,
-            source_type="image",
-            title="data image",
-            tags=tags,
-            max_duplicate_sim=max_duplicate_sim,
-            max_dhash_distance=max_dhash_distance,
-            canonical_url=canonical_url,
-        )
-        return [record]
 
     # -- API pública ---------------------------------------------------------
 
@@ -1307,9 +1806,52 @@ class IngestPipeline:
         cancel_event: threading.Event | None = None,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        labels: Sequence[str] = (),
+        generate_broll: bool = False,
+        extract_media: bool = True,
+        extract_primary_image: bool = True,
+        extract_embedded_videos: bool = True,
+        max_embedded_videos: int = 3,
+        recipe: str | IngestRecipe | None = None,
         *,
         _precaptured: WebCaptureResult | Exception | None = None,
     ) -> list[AssetRecord]:
+        if recipe is not None:
+            applied = apply_recipe_to_ingest_kwargs(
+                recipe,
+                {
+                    "extra_tags": extra_tags,
+                    "alpha": alpha,
+                    "start_sec": start_sec,
+                    "end_sec": end_sec,
+                    "include_ken_burns": include_ken_burns,
+                    "prefer_tweet_video": prefer_tweet_video,
+                    "max_duplicate_sim": max_duplicate_sim,
+                    "max_dhash_distance": max_dhash_distance,
+                    "fit_mode": fit_mode,
+                    "site_config": site_config,
+                    "web_session": web_session,
+                    "slice_long_videos": slice_long_videos,
+                    "long_video_threshold_sec": long_video_threshold_sec,
+                    "clips_per_video": clips_per_video,
+                    "cancel_event": cancel_event,
+                    "look_effect": look_effect,
+                    "transition_effect": transition_effect,
+                    "labels": labels,
+                    "generate_broll": generate_broll,
+                    "extract_media": extract_media,
+                    "extract_primary_image": extract_primary_image,
+                    "extract_embedded_videos": extract_embedded_videos,
+                    "max_embedded_videos": max_embedded_videos,
+                    "_precaptured": _precaptured,
+                },
+                site_config,
+                custom_recipes=_custom_recipes(self),
+            )
+            return cast(
+                list[AssetRecord],
+                cast(Any, self.ingest_url)(url, **applied),
+            )
         self._reset_reused_ids()
         _validate_max_duplicate_sim(max_duplicate_sim)
         _validate_max_dhash_distance(max_dhash_distance)
@@ -1334,6 +1876,8 @@ class IngestPipeline:
                     cancel_event=cancel_event,
                     look_effect=look_effect,
                     transition_effect=transition_effect,
+                    extract_media=bool(extract_media),
+                    labels=labels,
                 )
             if kind == "website":
                 return self._ingest_website(
@@ -1349,6 +1893,10 @@ class IngestPipeline:
                     cancel_event=cancel_event,
                     look_effect=look_effect,
                     transition_effect=transition_effect,
+                    extract_primary_image=bool(extract_primary_image),
+                    extract_embedded_videos=bool(extract_embedded_videos),
+                    max_embedded_videos=int(max_embedded_videos),
+                    labels=labels,
                     _precaptured=_precaptured,
                 )
             if kind == "image":
@@ -1361,6 +1909,8 @@ class IngestPipeline:
                     cancel_event=cancel_event,
                     look_effect=look_effect,
                     transition_effect=transition_effect,
+                    labels=labels,
+                    generate_broll=bool(generate_broll),
                 )
             if kind in ("data_video", "data_image"):
                 return self._ingest_data_uri(
@@ -1373,6 +1923,8 @@ class IngestPipeline:
                     cancel_event=cancel_event,
                     look_effect=look_effect,
                     transition_effect=transition_effect,
+                    labels=labels,
+                    generate_broll=bool(generate_broll),
                 )
             return self._ingest_video(
                 url,
@@ -1390,6 +1942,7 @@ class IngestPipeline:
                 cancel_event=cancel_event,
                 look_effect=look_effect,
                 transition_effect=transition_effect,
+                labels=labels,
             )
         finally:
             self._cleanup_dir(work_dir)
@@ -1482,6 +2035,13 @@ class IngestPipeline:
         cancel_event: threading.Event | None = None,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        labels: Sequence[str] = (),
+        generate_broll: bool = False,
+        extract_media: bool = True,
+        extract_primary_image: bool = True,
+        extract_embedded_videos: bool = True,
+        max_embedded_videos: int = 3,
+        recipe: str | IngestRecipe | None = None,
     ) -> BatchIngestReport:
         report = BatchIngestReport()
         url_list = [str(url) for url in urls]
@@ -1524,6 +2084,13 @@ class IngestPipeline:
                         cancel_event=cancel_event,
                         look_effect=look_effect,
                         transition_effect=transition_effect,
+                        labels=labels,
+                        generate_broll=bool(generate_broll),
+                        extract_media=bool(extract_media),
+                        extract_primary_image=bool(extract_primary_image),
+                        extract_embedded_videos=bool(extract_embedded_videos),
+                        max_embedded_videos=int(max_embedded_videos),
+                        recipe=recipe,
                         _precaptured=precaptured_for_url,
                     )
                     report.created.extend(records)

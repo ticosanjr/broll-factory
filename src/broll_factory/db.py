@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
-from collections.abc import Sequence
+import unicodedata
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +18,7 @@ from broll_factory.config import Settings
 from broll_factory.render.styles_config import CARD_STYLE_PRESETS, CardStyleConfig
 
 AssetStatus = Literal["inbox", "approved", "rejected"]
-MediaType = Literal["video", "sfx", "music"]
+MediaType = Literal["video", "image", "sfx", "music"]
 OrientationFilter = Literal["landscape", "portrait", "any"]
 AssetSortBy = Literal[
     "newest",
@@ -37,8 +39,13 @@ ALLOWED_TAG_PREFIXES: tuple[str, ...] = (
     "sfx",
     "music",
     "mood",
+    "fmt",
+    "orient",
+    "src",
+    "img",
+    "vid",
 )
-_MEDIA_TYPES: tuple[str, ...] = ("video", "sfx", "music")
+_MEDIA_TYPES: tuple[str, ...] = ("video", "image", "sfx", "music")
 _ASSET_SORT_ORDERS: dict[AssetSortBy, str] = {
     "newest": "a.created_at DESC, a.id DESC",
     "oldest": "a.created_at ASC, a.id ASC",
@@ -98,9 +105,47 @@ CREATE TABLE IF NOT EXISTS card_presets (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS labels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT '#4f8cff',
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS asset_labels (
+    asset_id INTEGER NOT NULL,
+    label_id INTEGER NOT NULL,
+    PRIMARY KEY (asset_id, label_id),
+    FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE,
+    FOREIGN KEY (label_id) REFERENCES labels(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS html_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    file_path TEXT NOT NULL,
+    sample_data_json TEXT NOT NULL DEFAULT '{}',
+    default_duration_sec REAL NOT NULL DEFAULT 5.0,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    labels_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recipes (
+    slug TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    target_kind TEXT NOT NULL DEFAULT 'any',
+    config_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 _CARD_PRESET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,39}$")
+_COLOR_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 class AssetNotFoundError(LookupError):
@@ -141,6 +186,37 @@ def normalize_tag(raw: str) -> str:
     return f"{prefix}:{slug}"
 
 
+def _ascii_slug(value: object) -> str:
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    text = text.casefold()
+    text = re.sub(r"[^a-z0-9]+", "-", text)
+    return text.strip("-")
+
+
+def coerce_tag(raw: str, default_prefix: str = "tema") -> str:
+    """Aceita tag livre do usuário e normaliza para ``prefixo:slug``."""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("tag não pode ser vazia")
+    raw_prefix, sep, remainder = text.partition(":")
+    prefix_candidate = _ascii_slug(raw_prefix) if sep else ""
+    if sep and prefix_candidate in ALLOWED_TAG_PREFIXES:
+        prefix = prefix_candidate
+        slug_source = remainder
+    else:
+        prefix = (
+            default_prefix
+            if default_prefix in ALLOWED_TAG_PREFIXES
+            else "tema"
+        )
+        slug_source = text
+    slug = _ascii_slug(slug_source)
+    if not slug:
+        raise ValueError(f"tag inválida (vazia após limpeza): {raw!r}")
+    return f"{prefix}:{slug}"
+
+
 def _normalize_tags(tags: Sequence[str]) -> list[str]:
     normalized = (normalize_tag(tag) for tag in tags)
     return list(dict.fromkeys(normalized))
@@ -161,6 +237,28 @@ def _format_dt(value: datetime) -> str:
 
 def _now_utc() -> datetime:
     return datetime.now(UTC)
+
+
+def _parse_json_dict(raw: object) -> dict[str, object]:
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _parse_json_str_list(raw: object) -> list[str]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in parsed if isinstance(item, str)]
 
 
 def _canonical_peak_offset(value: float | None) -> float | None:
@@ -209,8 +307,10 @@ class AssetCreate(BaseModel):
     dhash: str | None = None
     bpm: float | None = None
     musical_key: str = ""
+    parent_asset_id: int | None = None
     created_at: datetime | None = None
     tags: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
 
     @field_validator("dhash", mode="after")
     @classmethod
@@ -259,10 +359,12 @@ class AssetRecord(BaseModel):
     dhash: str | None = None
     bpm: float | None = None
     musical_key: str = ""
+    parent_asset_id: int | None = None
     created_at: datetime
     last_used_at: datetime | None = None
     use_count: int = 0
     tags: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
 
     @field_validator("dhash", mode="after")
     @classmethod
@@ -299,6 +401,53 @@ class CardPresetRecord(BaseModel):
     style: CardStyleConfig
     builtin: bool = False
     updated_at: datetime | None = None
+
+
+class LabelRecord(BaseModel):
+    """Label (pasta) persistida para agrupar assets pré-aprovados."""
+
+    id: int
+    slug: str
+    name: str
+    color: str = "#4f8cff"
+    description: str = ""
+    created_at: datetime
+    asset_count: int = 0
+
+
+class BatchUpdateResult(BaseModel):
+    """Resultado de atualização em lote (ids atualizados e ausentes)."""
+
+    updated: list[int] = Field(default_factory=list)
+    missing: list[int] = Field(default_factory=list)
+
+
+class HtmlTemplateRecord(BaseModel):
+    """Template HTML gerenciado como asset (arquivo + metadados no SQLite)."""
+
+    id: int
+    slug: str
+    name: str
+    description: str = ""
+    file_path: Path
+    sample_data: dict[str, object] = Field(default_factory=dict)
+    default_duration_sec: float = 5.0
+    tags: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class RecipeRecord(BaseModel):
+    """Receita customizada de ingestão salva no SQLite."""
+
+    slug: str
+    name: str
+    description: str = ""
+    target_kind: str = "any"
+    config: dict[str, object] = Field(default_factory=dict)
+    created_at: datetime
+    updated_at: datetime
 
 
 class LibraryStats(BaseModel):
@@ -372,10 +521,15 @@ class AssetRepository:
                 "attribution_required": "INTEGER NOT NULL DEFAULT 0",
                 "canonical_url": "TEXT NOT NULL DEFAULT ''",
                 "anchor_key": "TEXT NOT NULL DEFAULT ''",
+                "parent_asset_id": "INTEGER NULL",
             }
             for column, ddl in migrations.items():
                 if column not in columns:
                     conn.execute(f"ALTER TABLE assets ADD COLUMN {column} {ddl}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_assets_parent "
+                "ON assets(parent_asset_id)"
+            )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_assets_media_type_status "
                 "ON assets(media_type, status)"
@@ -408,14 +562,36 @@ class AssetRepository:
             result[int(row["asset_id"])].append(str(row["name"]))
         return result
 
+    @staticmethod
+    def _labels_for(
+        conn: sqlite3.Connection, asset_ids: Sequence[int]
+    ) -> dict[int, list[str]]:
+        result: dict[int, list[str]] = {asset_id: [] for asset_id in asset_ids}
+        if not asset_ids:
+            return result
+        placeholders = ",".join("?" for _ in asset_ids)
+        rows = conn.execute(
+            "SELECT al.asset_id AS asset_id, l.slug AS slug "
+            "FROM asset_labels al JOIN labels l ON l.id = al.label_id "
+            f"WHERE al.asset_id IN ({placeholders}) ORDER BY al.asset_id, l.slug",
+            tuple(int(a) for a in asset_ids),
+        ).fetchall()
+        for row in rows:
+            result[int(row["asset_id"])].append(str(row["slug"]))
+        return result
+
     def _record_from_row(
         self, conn: sqlite3.Connection, row: sqlite3.Row
     ) -> AssetRecord:
-        tags = self._tags_for(conn, [int(row["id"])])[int(row["id"])]
-        return self._row_to_record(row, tags)
+        asset_id = int(row["id"])
+        tags = self._tags_for(conn, [asset_id])[asset_id]
+        labels = self._labels_for(conn, [asset_id])[asset_id]
+        return self._row_to_record(row, tags, labels)
 
     @staticmethod
-    def _row_to_record(row: sqlite3.Row, tags: list[str]) -> AssetRecord:
+    def _row_to_record(
+        row: sqlite3.Row, tags: list[str], labels: list[str] | None = None
+    ) -> AssetRecord:
         status = str(row["status"])
         if status not in ("inbox", "approved", "rejected"):
             raise ValueError(f"status inválido no banco: {status!r}")
@@ -433,6 +609,7 @@ class AssetRepository:
         peak_offset_value = col("peak_offset_sec")
         bpm_value = col("bpm")
         attribution_value = col("attribution_required", 0)
+        parent_value = col("parent_asset_id")
         thumb = row["thumb_path"]
         return AssetRecord(
             id=int(row["id"]),
@@ -466,12 +643,18 @@ class AssetRepository:
             dhash=str(col("dhash")) if col("dhash") is not None else None,
             bpm=float(bpm_value) if isinstance(bpm_value, (int, float)) else None,
             musical_key=str(col("musical_key", "") or ""),
+            parent_asset_id=(
+                int(parent_value)
+                if isinstance(parent_value, int)
+                else None
+            ),
             created_at=_parse_dt(str(row["created_at"])) or _now_utc(),
             last_used_at=_parse_dt(
                 str(row["last_used_at"]) if row["last_used_at"] is not None else None
             ),
             use_count=int(row["use_count"]),
             tags=list(tags),
+            labels=list(labels or []),
         )
 
     @staticmethod
@@ -486,7 +669,32 @@ class AssetRepository:
                 (asset_id, int(tag_row["id"])),
             )
 
-    def _require(self, conn: sqlite3.Connection, asset_id: int) -> sqlite3.Row:
+    @staticmethod
+    def _label_ids_for_slugs(
+        conn: sqlite3.Connection, slugs: Sequence[str]
+    ) -> list[tuple[str, int]]:
+        ordered: list[str] = []
+        for raw in slugs:
+            slug = str(raw).strip()
+            if not slug:
+                raise ValueError("slug de label não pode ser vazio")
+            if slug not in ordered:
+                ordered.append(slug)
+        if not ordered:
+            return []
+        placeholders = ",".join("?" for _ in ordered)
+        rows = conn.execute(
+            f"SELECT slug, id FROM labels WHERE slug IN ({placeholders})",
+            tuple(ordered),
+        ).fetchall()
+        by_slug = {str(row["slug"]): int(row["id"]) for row in rows}
+        missing = [slug for slug in ordered if slug not in by_slug]
+        if missing:
+            raise ValueError(f"label não cadastrada: {missing[0]!r}")
+        return [(slug, by_slug[slug]) for slug in ordered]
+
+    @staticmethod
+    def _require(conn: sqlite3.Connection, asset_id: int) -> sqlite3.Row:
         row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         if row is None:
             raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
@@ -503,16 +711,17 @@ class AssetRepository:
             raise ValueError("sha256 não pode ser vazio")
         created_at = payload.created_at or _now_utc()
         with closing(self._connect()) as conn, conn:
+            label_links = self._label_ids_for_slugs(conn, payload.labels)
             try:
                 cursor = conn.execute(
                     "INSERT INTO assets (file_path, sha256, thumb_path, source_url, "
-                    "canonical_url, anchor_key, "
-                    "source_type, duration_sec, width, height, has_alpha, status, "
-                    "title, created_at, last_used_at, use_count, media_type, "
-                    "description, lufs, peak_db, peak_offset_sec, creator, license, "
-                    "license_version, attribution_required, dhash, bpm, musical_key) "
+                    "canonical_url, anchor_key, source_type, duration_sec, width, "
+                    "height, has_alpha, status, title, created_at, last_used_at, "
+                    "use_count, media_type, description, lufs, peak_db, "
+                    "peak_offset_sec, creator, license, license_version, "
+                    "attribution_required, dhash, bpm, musical_key, parent_asset_id) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, "
-                    "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         str(payload.file_path),
                         sha256,
@@ -544,6 +753,7 @@ class AssetRepository:
                         payload.dhash,
                         float(payload.bpm) if payload.bpm is not None else None,
                         payload.musical_key,
+                        payload.parent_asset_id,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -554,6 +764,12 @@ class AssetRepository:
                 raise RuntimeError("falha ao obter id do asset inserido")
             asset_id = int(cursor.lastrowid)
             self._insert_tags(conn, asset_id, normalized)
+            for _slug, label_id in label_links:
+                conn.execute(
+                    "INSERT OR IGNORE INTO asset_labels (asset_id, label_id) "
+                    "VALUES (?, ?)",
+                    (asset_id, label_id),
+                )
         record = self.get_asset(asset_id)
         if record is None:
             raise AssetNotFoundError(f"asset não encontrado após inserção: {asset_id}")
@@ -625,11 +841,15 @@ class AssetRepository:
                 ).fetchall()
                 if not rows:
                     continue
-                tags_by_id = self._tags_for(conn, [int(row["id"]) for row in rows])
+                row_ids = [int(row["id"]) for row in rows]
+                tags_by_id = self._tags_for(conn, row_ids)
+                labels_by_id = self._labels_for(conn, row_ids)
                 for row in rows:
                     asset_id = int(row["id"])
                     result[asset_id] = self._row_to_record(
-                        row, tags_by_id.get(asset_id, [])
+                        row,
+                        tags_by_id.get(asset_id, []),
+                        labels_by_id.get(asset_id, []),
                     )
         return result
 
@@ -654,6 +874,7 @@ class AssetRepository:
         min_duration_sec: float | None = None,
         max_duration_sec: float | None = None,
         exclude_ids: Sequence[int] | None = None,
+        labels: Sequence[str] | None = None,
     ) -> tuple[str, list[object]]:
         if orientation not in ("landscape", "portrait", "any"):
             raise ValueError(f"orientation inválida: {orientation!r}")
@@ -677,6 +898,16 @@ class AssetRepository:
                 "WHERE at.asset_id = a.id AND t.name = ?)"
             )
             params.append(tag)
+        for raw_label in labels or []:
+            label_slug = str(raw_label).strip()
+            if not label_slug:
+                continue
+            clauses.append(
+                "EXISTS (SELECT 1 FROM asset_labels al "
+                "JOIN labels l ON l.id = al.label_id "
+                "WHERE al.asset_id = a.id AND l.slug = ?)"
+            )
+            params.append(label_slug)
         if search_text:
             terms = [term for term in re.findall(r"[a-z0-9]+", search_text.lower()) if term]
             if terms:
@@ -730,6 +961,7 @@ class AssetRepository:
         min_duration_sec: float | None = None,
         max_duration_sec: float | None = None,
         exclude_ids: Sequence[int] | None = None,
+        labels: Sequence[str] | None = None,
     ) -> list[AssetRecord]:
         normalized_tags = _normalize_tags(list(tags)) if tags else []
         if limit < 0 or offset < 0:
@@ -751,6 +983,7 @@ class AssetRepository:
             min_duration_sec=min_duration_sec,
             max_duration_sec=max_duration_sec,
             exclude_ids=exclude_ids,
+            labels=labels,
         )
         query = (
             "SELECT a.* FROM assets a "
@@ -761,9 +994,16 @@ class AssetRepository:
             rows = conn.execute(query, params).fetchall()
             if not rows:
                 return []
-            tags_by_asset = self._tags_for(conn, [int(r["id"]) for r in rows])
+            row_ids = [int(r["id"]) for r in rows]
+            tags_by_asset = self._tags_for(conn, row_ids)
+            labels_by_asset = self._labels_for(conn, row_ids)
             return [
-                self._row_to_record(row, tags_by_asset[int(row["id"])]) for row in rows
+                self._row_to_record(
+                    row,
+                    tags_by_asset[int(row["id"])],
+                    labels_by_asset[int(row["id"])],
+                )
+                for row in rows
             ]
 
     def count_assets(
@@ -776,6 +1016,7 @@ class AssetRepository:
         min_duration_sec: float | None = None,
         max_duration_sec: float | None = None,
         exclude_ids: Sequence[int] | None = None,
+        labels: Sequence[str] | None = None,
     ) -> int:
         if media_type is not None and media_type not in _MEDIA_TYPES:
             raise ValueError(f"media_type inválido: {media_type!r}")
@@ -791,6 +1032,7 @@ class AssetRepository:
             min_duration_sec=min_duration_sec,
             max_duration_sec=max_duration_sec,
             exclude_ids=exclude_ids,
+            labels=labels,
         )
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -1105,6 +1347,600 @@ class AssetRepository:
             deleted = cursor.rowcount
         return deleted > 0
 
+    # -- labels (pastas) --------------------------------------------------
+
+    @staticmethod
+    def _label_record(
+        row: sqlite3.Row, asset_count: int = 0
+    ) -> LabelRecord:
+        return LabelRecord(
+            id=int(row["id"]),
+            slug=str(row["slug"]),
+            name=str(row["name"]),
+            color=str(row["color"]),
+            description=str(row["description"] or ""),
+            created_at=_parse_dt(str(row["created_at"])) or _now_utc(),
+            asset_count=int(asset_count),
+        )
+
+    def create_label(
+        self,
+        name: str,
+        color: str = "#4f8cff",
+        description: str = "",
+        slug: str | None = None,
+    ) -> LabelRecord:
+        """Cria uma label (pasta); slug duplicado/inválido → ``ValueError``."""
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("nome da label não pode ser vazio")
+        clean_slug = _ascii_slug(slug if slug is not None else clean_name)
+        if not clean_slug or not _SLUG_RE.match(clean_slug):
+            raise ValueError(f"slug de label inválido: {slug!r}")
+        clean_color = str(color or "#4f8cff").strip()
+        if not _COLOR_HEX_RE.match(clean_color):
+            raise ValueError(
+                f"cor inválida: {color!r} (esperado #RRGGBB)"
+            )
+        clean_color = clean_color.lower()
+        now = _format_dt(_now_utc())
+        with closing(self._connect()) as conn, conn:
+            existing = conn.execute(
+                "SELECT id FROM labels WHERE slug = ?", (clean_slug,)
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"label já existe: {clean_slug!r}")
+            cursor = conn.execute(
+                "INSERT INTO labels (slug, name, color, description, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (clean_slug, clean_name, clean_color, str(description or ""), now),
+            )
+            if cursor.lastrowid is None:
+                raise RuntimeError("falha ao obter id da label inserida")
+            row = conn.execute(
+                "SELECT * FROM labels WHERE id = ?", (cursor.lastrowid,)
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("falha ao carregar label inserida")
+            return self._label_record(row, 0)
+
+    def list_labels(self) -> list[LabelRecord]:
+        """Lista labels com ``asset_count``, ordenadas por slug."""
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT l.*, COUNT(al.asset_id) AS asset_count "
+                "FROM labels l LEFT JOIN asset_labels al ON al.label_id = l.id "
+                "GROUP BY l.id ORDER BY l.slug ASC"
+            ).fetchall()
+        return [
+            self._label_record(row, int(row["asset_count"] or 0))
+            for row in rows
+        ]
+
+    def update_label(
+        self,
+        slug: str,
+        name: str | None = None,
+        color: str | None = None,
+        description: str | None = None,
+    ) -> LabelRecord:
+        clean_slug = str(slug or "").strip()
+        updates: dict[str, object] = {}
+        if name is not None:
+            clean_name = str(name).strip()
+            if not clean_name:
+                raise ValueError("nome da label não pode ser vazio")
+            updates["name"] = clean_name
+        if color is not None:
+            clean_color = str(color).strip()
+            if not _COLOR_HEX_RE.match(clean_color):
+                raise ValueError(
+                    f"cor inválida: {color!r} (esperado #RRGGBB)"
+                )
+            updates["color"] = clean_color.lower()
+        if description is not None:
+            updates["description"] = str(description)
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT * FROM labels WHERE slug = ?", (clean_slug,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"label não encontrada: {slug!r}")
+            if updates:
+                assignments = ", ".join(f"{column} = ?" for column in updates)
+                conn.execute(
+                    f"UPDATE labels SET {assignments} WHERE id = ?",
+                    [*updates.values(), int(row["id"])],
+                )
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS total FROM asset_labels WHERE label_id = ?",
+                (int(row["id"]),),
+            ).fetchone()
+            updated_row = conn.execute(
+                "SELECT * FROM labels WHERE id = ?", (int(row["id"]),)
+            ).fetchone()
+            if updated_row is None:
+                raise ValueError(f"label não encontrada: {slug!r}")
+            count = int(count_row["total"]) if count_row is not None else 0
+            return self._label_record(updated_row, count)
+
+    def delete_label(self, slug: str) -> bool:
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                "DELETE FROM labels WHERE slug = ?", (str(slug or "").strip(),)
+            )
+            deleted = cursor.rowcount
+        return deleted > 0
+
+    def set_asset_labels(
+        self, asset_id: int, label_slugs: Sequence[str]
+    ) -> AssetRecord:
+        with closing(self._connect()) as conn, conn:
+            self._require(conn, int(asset_id))
+            links = self._label_ids_for_slugs(conn, label_slugs)
+            conn.execute(
+                "DELETE FROM asset_labels WHERE asset_id = ?", (int(asset_id),)
+            )
+            for _slug, label_id in links:
+                conn.execute(
+                    "INSERT OR IGNORE INTO asset_labels (asset_id, label_id) "
+                    "VALUES (?, ?)",
+                    (int(asset_id), label_id),
+                )
+        record = self.get_asset(int(asset_id))
+        if record is None:
+            raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
+        return record
+
+    def batch_update_labels(
+        self,
+        asset_ids: Sequence[int],
+        add_labels: Sequence[str] = (),
+        remove_labels: Sequence[str] = (),
+    ) -> BatchUpdateResult:
+        ordered_ids = list(dict.fromkeys(int(item) for item in asset_ids))
+        updated: list[int] = []
+        missing: list[int] = []
+        with closing(self._connect()) as conn, conn:
+            add_links = self._label_ids_for_slugs(conn, add_labels)
+            remove_links = self._label_ids_for_slugs(conn, remove_labels)
+            for asset_id in ordered_ids:
+                row = conn.execute(
+                    "SELECT id FROM assets WHERE id = ?", (asset_id,)
+                ).fetchone()
+                if row is None:
+                    missing.append(asset_id)
+                    continue
+                for _slug, label_id in add_links:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO asset_labels (asset_id, label_id) "
+                        "VALUES (?, ?)",
+                        (asset_id, label_id),
+                    )
+                for _slug, label_id in remove_links:
+                    conn.execute(
+                        "DELETE FROM asset_labels "
+                        "WHERE asset_id = ? AND label_id = ?",
+                        (asset_id, label_id),
+                    )
+                updated.append(asset_id)
+        return BatchUpdateResult(updated=updated, missing=missing)
+
+    # -- tags separadas por media_type -----------------------------------
+
+    @staticmethod
+    def _validate_media_type_filter(
+        media_type: MediaType | None,
+    ) -> None:
+        if media_type is not None and media_type not in _MEDIA_TYPES:
+            raise ValueError(f"media_type inválido: {media_type!r}")
+
+    def list_tags_by_media_type(
+        self, media_type: MediaType | None = None
+    ) -> list[dict[str, object]]:
+        """Agrega tags por ``media_type`` (autocomplete/gestão na UI)."""
+        self._validate_media_type_filter(media_type)
+        clauses: list[str] = []
+        params: list[object] = []
+        if media_type is not None:
+            clauses.append("a.media_type = ?")
+            params.append(media_type)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = (
+            "SELECT t.name AS tag, COUNT(DISTINCT at.asset_id) AS total, "
+            "a.media_type AS media_type "
+            "FROM tags t JOIN asset_tags at ON at.tag_id = t.id "
+            "JOIN assets a ON a.id = at.asset_id "
+            f"{where} GROUP BY t.name, a.media_type "
+            "ORDER BY a.media_type ASC, t.name ASC"
+        )
+        with closing(self._connect()) as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [
+            {
+                "tag": str(row["tag"]),
+                "count": int(row["total"]),
+                "media_type": str(row["media_type"]),
+            }
+            for row in rows
+        ]
+
+    def rename_tag(
+        self,
+        old_tag: str,
+        new_tag: str,
+        media_type: MediaType | None = None,
+    ) -> int:
+        old_norm = normalize_tag(old_tag)
+        new_norm = normalize_tag(new_tag)
+        self._validate_media_type_filter(media_type)
+        if old_norm == new_norm:
+            return 0
+        with closing(self._connect()) as conn, conn:
+            old_row = conn.execute(
+                "SELECT id FROM tags WHERE name = ?", (old_norm,)
+            ).fetchone()
+            if old_row is None:
+                return 0
+            old_id = int(old_row["id"])
+            clauses = ["at.tag_id = ?"]
+            params: list[object] = [old_id]
+            if media_type is not None:
+                clauses.append("a.media_type = ?")
+                params.append(media_type)
+            rows = conn.execute(
+                "SELECT at.asset_id AS asset_id FROM asset_tags at "
+                "JOIN assets a ON a.id = at.asset_id "
+                f"WHERE {' AND '.join(clauses)}",
+                params,
+            ).fetchall()
+            target_ids = [int(row["asset_id"]) for row in rows]
+            if not target_ids:
+                return 0
+            conn.execute(
+                "INSERT OR IGNORE INTO tags (name) VALUES (?)", (new_norm,)
+            )
+            new_row = conn.execute(
+                "SELECT id FROM tags WHERE name = ?", (new_norm,)
+            ).fetchone()
+            if new_row is None:
+                raise RuntimeError(f"falha ao inserir tag {new_norm!r}")
+            new_id = int(new_row["id"])
+            for asset_id in target_ids:
+                conn.execute(
+                    "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id) "
+                    "VALUES (?, ?)",
+                    (asset_id, new_id),
+                )
+                conn.execute(
+                    "DELETE FROM asset_tags WHERE asset_id = ? AND tag_id = ?",
+                    (asset_id, old_id),
+                )
+            conn.execute(
+                "DELETE FROM tags WHERE id = ? AND NOT EXISTS "
+                "(SELECT 1 FROM asset_tags WHERE tag_id = ?)",
+                (old_id, old_id),
+            )
+            return len(target_ids)
+
+    def delete_tag(
+        self, tag: str, media_type: MediaType | None = None
+    ) -> int:
+        normalized = normalize_tag(tag)
+        self._validate_media_type_filter(media_type)
+        with closing(self._connect()) as conn, conn:
+            tag_row = conn.execute(
+                "SELECT id FROM tags WHERE name = ?", (normalized,)
+            ).fetchone()
+            if tag_row is None:
+                return 0
+            tag_id = int(tag_row["id"])
+            if media_type is None:
+                cursor = conn.execute(
+                    "DELETE FROM asset_tags WHERE tag_id = ?", (tag_id,)
+                )
+            else:
+                cursor = conn.execute(
+                    "DELETE FROM asset_tags WHERE tag_id = ? AND asset_id IN "
+                    "(SELECT id FROM assets WHERE media_type = ?)",
+                    (tag_id, media_type),
+                )
+            removed = int(cursor.rowcount or 0)
+            conn.execute(
+                "DELETE FROM tags WHERE id = ? AND NOT EXISTS "
+                "(SELECT 1 FROM asset_tags WHERE tag_id = ?)",
+                (tag_id, tag_id),
+            )
+            return removed
+
+    # -- templates HTML gerenciados --------------------------------------
+
+    @staticmethod
+    def _html_template_record(row: sqlite3.Row) -> HtmlTemplateRecord:
+        return HtmlTemplateRecord(
+            id=int(row["id"]),
+            slug=str(row["slug"]),
+            name=str(row["name"]),
+            description=str(row["description"] or ""),
+            file_path=Path(str(row["file_path"])),
+            sample_data=_parse_json_dict(row["sample_data_json"]),
+            default_duration_sec=float(row["default_duration_sec"]),
+            tags=_parse_json_str_list(row["tags_json"]),
+            labels=_parse_json_str_list(row["labels_json"]),
+            created_at=_parse_dt(str(row["created_at"])) or _now_utc(),
+            updated_at=_parse_dt(str(row["updated_at"])) or _now_utc(),
+        )
+
+    def create_html_template(
+        self,
+        name: str,
+        file_path: Path | str | None = None,
+        *,
+        description: str = "",
+        slug: str | None = None,
+        sample_data: Mapping[str, object] | None = None,
+        default_duration_sec: float = 5.0,
+        tags: Sequence[str] = (),
+        labels: Sequence[str] = (),
+        html_content: str | None = None,
+        templates_dir: Path | None = None,
+    ) -> HtmlTemplateRecord:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("nome do template não pode ser vazio")
+        clean_slug = _ascii_slug(slug if slug is not None else clean_name)
+        if not clean_slug or not _SLUG_RE.match(clean_slug):
+            raise ValueError(f"slug de template inválido: {slug!r}")
+        if float(default_duration_sec) <= 0:
+            raise ValueError("default_duration_sec deve ser > 0")
+        normalized_tags = _normalize_tags(list(tags))
+        clean_labels = list(
+            dict.fromkeys(str(label).strip() for label in labels if str(label).strip())
+        )
+        sample_payload = dict(sample_data or {})
+        resolved_path: Path
+        if file_path is not None:
+            resolved_path = Path(file_path)
+            if html_content is not None:
+                resolved_path.parent.mkdir(parents=True, exist_ok=True)
+                resolved_path.write_text(html_content, encoding="utf-8")
+        elif html_content is not None:
+            base = (
+                Path(templates_dir)
+                if templates_dir is not None
+                else Path("data") / "templates"
+            )
+            resolved_path = base / f"{clean_slug}.html"
+            resolved_path.parent.mkdir(parents=True, exist_ok=True)
+            resolved_path.write_text(html_content, encoding="utf-8")
+        else:
+            raise ValueError("file_path ou html_content é obrigatório")
+        sample_json = json.dumps(
+            sample_payload, ensure_ascii=False, sort_keys=True
+        )
+        tags_json = json.dumps(normalized_tags, ensure_ascii=False)
+        labels_json = json.dumps(clean_labels, ensure_ascii=False)
+        now = _format_dt(_now_utc())
+        with closing(self._connect()) as conn, conn:
+            existing = conn.execute(
+                "SELECT id FROM html_templates WHERE slug = ?", (clean_slug,)
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(f"template já existe: {clean_slug!r}")
+            cursor = conn.execute(
+                "INSERT INTO html_templates (slug, name, description, file_path, "
+                "sample_data_json, default_duration_sec, tags_json, labels_json, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    clean_slug,
+                    clean_name,
+                    str(description or ""),
+                    str(resolved_path),
+                    sample_json,
+                    float(default_duration_sec),
+                    tags_json,
+                    labels_json,
+                    now,
+                    now,
+                ),
+            )
+            if cursor.lastrowid is None:
+                raise RuntimeError("falha ao obter id do template inserido")
+            row = conn.execute(
+                "SELECT * FROM html_templates WHERE id = ?", (cursor.lastrowid,)
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("falha ao carregar template inserido")
+            return self._html_template_record(row)
+
+    def get_html_template(
+        self, slug_or_id: str | int
+    ) -> HtmlTemplateRecord | None:
+        with closing(self._connect()) as conn:
+            row: sqlite3.Row | None = None
+            if isinstance(slug_or_id, int) and not isinstance(slug_or_id, bool):
+                row = conn.execute(
+                    "SELECT * FROM html_templates WHERE id = ?", (slug_or_id,)
+                ).fetchone()
+            else:
+                text = str(slug_or_id).strip()
+                row = conn.execute(
+                    "SELECT * FROM html_templates WHERE slug = ?", (text,)
+                ).fetchone()
+                if row is None and text.isdigit():
+                    row = conn.execute(
+                        "SELECT * FROM html_templates WHERE id = ?", (int(text),)
+                    ).fetchone()
+            return self._html_template_record(row) if row is not None else None
+
+    def list_html_templates(self) -> list[HtmlTemplateRecord]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM html_templates ORDER BY name COLLATE NOCASE ASC, slug ASC"
+            ).fetchall()
+        return [self._html_template_record(row) for row in rows]
+
+    def update_html_template(
+        self,
+        slug_or_id: str | int,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        file_path: Path | str | None = None,
+        sample_data: Mapping[str, object] | None = None,
+        default_duration_sec: float | None = None,
+        tags: Sequence[str] | None = None,
+        labels: Sequence[str] | None = None,
+        html_content: str | None = None,
+    ) -> HtmlTemplateRecord:
+        existing = self.get_html_template(slug_or_id)
+        if existing is None:
+            raise ValueError(f"template não encontrado: {slug_or_id!r}")
+        updates: dict[str, object] = {}
+        if name is not None:
+            clean_name = str(name).strip()
+            if not clean_name:
+                raise ValueError("nome do template não pode ser vazio")
+            updates["name"] = clean_name
+        if description is not None:
+            updates["description"] = str(description)
+        if file_path is not None:
+            updates["file_path"] = str(Path(file_path))
+        if sample_data is not None:
+            updates["sample_data_json"] = json.dumps(
+                dict(sample_data), ensure_ascii=False, sort_keys=True
+            )
+        if default_duration_sec is not None:
+            if float(default_duration_sec) <= 0:
+                raise ValueError("default_duration_sec deve ser > 0")
+            updates["default_duration_sec"] = float(default_duration_sec)
+        if tags is not None:
+            updates["tags_json"] = json.dumps(
+                _normalize_tags(list(tags)), ensure_ascii=False
+            )
+        if labels is not None:
+            clean_labels = list(
+                dict.fromkeys(
+                    str(label).strip()
+                    for label in labels
+                    if str(label).strip()
+                )
+            )
+            updates["labels_json"] = json.dumps(clean_labels, ensure_ascii=False)
+        if html_content is not None:
+            target_path = Path(
+                str(updates.get("file_path", existing.file_path))
+            )
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(html_content, encoding="utf-8")
+        updates["updated_at"] = _format_dt(_now_utc())
+        with closing(self._connect()) as conn, conn:
+            assignments = ", ".join(f"{column} = ?" for column in updates)
+            conn.execute(
+                f"UPDATE html_templates SET {assignments} WHERE id = ?",
+                [*updates.values(), existing.id],
+            )
+        updated = self.get_html_template(existing.id)
+        if updated is None:
+            raise ValueError(f"template não encontrado: {slug_or_id!r}")
+        return updated
+
+    def delete_html_template(self, slug_or_id: str | int) -> bool:
+        existing = self.get_html_template(slug_or_id)
+        if existing is None:
+            return False
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                "DELETE FROM html_templates WHERE id = ?", (existing.id,)
+            )
+            deleted = cursor.rowcount
+        return deleted > 0
+
+    # -- receitas customizadas -------------------------------------------
+
+    @staticmethod
+    def _recipe_record(row: sqlite3.Row) -> RecipeRecord:
+        return RecipeRecord(
+            slug=str(row["slug"]),
+            name=str(row["name"]),
+            description=str(row["description"] or ""),
+            target_kind=str(row["target_kind"] or "any"),
+            config=_parse_json_dict(row["config_json"]),
+            created_at=_parse_dt(str(row["created_at"])) or _now_utc(),
+            updated_at=_parse_dt(str(row["updated_at"])) or _now_utc(),
+        )
+
+    def save_recipe(
+        self,
+        slug: str,
+        name: str,
+        description: str = "",
+        target_kind: str = "any",
+        config: Mapping[str, object] | BaseModel | None = None,
+    ) -> RecipeRecord:
+        clean_slug = _ascii_slug(slug)
+        if not clean_slug or not _SLUG_RE.match(clean_slug):
+            raise ValueError(f"slug de receita inválido: {slug!r}")
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("nome da receita não pode ser vazio")
+        if isinstance(config, BaseModel):
+            raw_config = config.model_dump(mode="json")
+        elif config is None:
+            raw_config = {}
+        elif isinstance(config, Mapping):
+            raw_config = dict(config)
+        else:
+            raise ValueError("config da receita deve ser um objeto")
+        try:
+            config_json = json.dumps(
+                raw_config, ensure_ascii=False, sort_keys=True
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"config da receita não serializável: {exc}") from exc
+        now = _format_dt(_now_utc())
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO recipes (slug, name, description, target_kind, "
+                "config_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(slug) DO UPDATE SET name = excluded.name, "
+                "description = excluded.description, "
+                "target_kind = excluded.target_kind, "
+                "config_json = excluded.config_json, "
+                "updated_at = excluded.updated_at",
+                (
+                    clean_slug,
+                    clean_name,
+                    str(description or ""),
+                    str(target_kind or "any"),
+                    config_json,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM recipes WHERE slug = ?", (clean_slug,)
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("falha ao carregar receita salva")
+            return self._recipe_record(row)
+
+    def list_custom_recipes(self) -> list[RecipeRecord]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM recipes ORDER BY slug ASC"
+            ).fetchall()
+        return [self._recipe_record(row) for row in rows]
+
+    def delete_recipe(self, slug: str) -> bool:
+        with closing(self._connect()) as conn, conn:
+            cursor = conn.execute(
+                "DELETE FROM recipes WHERE slug = ?",
+                (_ascii_slug(slug),),
+            )
+            deleted = cursor.rowcount
+        return deleted > 0
+
     # -- presets de estilo de cards --------------------------------------
 
     def save_card_preset(
@@ -1177,14 +2013,19 @@ __all__ = [
     "AssetNotFoundError",
     "AssetRecord",
     "AssetRepository",
+    "AssetSortBy",
     "AssetStatus",
+    "BatchUpdateResult",
     "CardPresetRecord",
     "DuplicateAssetError",
     "EmbeddingRow",
-    "AssetSortBy",
+    "HtmlTemplateRecord",
+    "LabelRecord",
     "LibraryStats",
     "MediaType",
     "OrientationFilter",
+    "RecipeRecord",
+    "coerce_tag",
     "format_dhash",
     "normalize_tag",
     "parse_dhash",

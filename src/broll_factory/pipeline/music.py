@@ -24,6 +24,7 @@ from broll_factory.media.audio import (
 from broll_factory.media.ffmpeg import compute_sha256
 from broll_factory.media.music_synth import MUSIC_PRESETS, synthesize_music
 from broll_factory.pipeline.ingest import BatchIngestReport
+from broll_factory.pipeline.tagging import infer_smart_tags
 from broll_factory.search.embedder import Embedder, SemanticSearchEngine
 
 _TAG_KEYWORDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -130,6 +131,17 @@ class MusicIngestPipeline:
             thumb_path = thumb_root / f"{stem}.png"
             generate_waveform_png(final_path, thumb_path)
             resolved_bpm = float(bpm) if bpm is not None else estimate_bpm(final_path)
+            inferred = infer_smart_tags(
+                media_type="music",
+                title=resolved_title,
+                description=description,
+                source_url=source_url,
+                source_type="music",
+                file_path=final_path,
+                duration_sec=float(info.duration_sec),
+                bpm=resolved_bpm,
+            )
+            tags = _merged_music_tags([*mandatory, *inferred], list(extra_tags))
             payload = AssetCreate(
                 file_path=final_path,
                 sha256=sha256,

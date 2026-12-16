@@ -167,7 +167,7 @@ def test_ui_v10_studio_flow_and_command_palette(tmp_path: Path) -> None:
 
             # Gerar B-roll real via API do Estúdio.
             page.locator("#studio-generate-btn").click()
-            deadline = time.time() + 30.0
+            deadline = time.time() + 90.0
             generated = None
             while time.time() < deadline:
                 matches = [

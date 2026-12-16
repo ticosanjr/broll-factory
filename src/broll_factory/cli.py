@@ -12,11 +12,17 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast, get_args
+from urllib.parse import urlparse
 
+import httpx
 from pydantic import ValidationError
 
 from broll_factory.config import Settings
-from broll_factory.db import AssetRepository, normalize_tag
+from broll_factory.db import (
+    AssetNotFoundError,
+    AssetRepository,
+    normalize_tag,
+)
 from broll_factory.doctor import run_doctor
 from broll_factory.extractors.tweet import TweetData, download_image_as_data_uri
 from broll_factory.extractors.video import search_youtube_urls
@@ -59,6 +65,7 @@ from broll_factory.pipeline.matcher import (
     parse_srt,
 )
 from broll_factory.pipeline.music import MusicIngestPipeline
+from broll_factory.pipeline.recipes import list_all_recipes
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.cards import (
     CARD_REGISTRY,
@@ -259,6 +266,8 @@ def _site_config_from_args(args: argparse.Namespace, settings: Settings) -> Site
     duration = getattr(args, "site_duration", None)
     zoom_start = getattr(args, "zoom_start", None)
     zoom_end = getattr(args, "zoom_end", None)
+    page_zoom_value = getattr(args, "page_zoom", 1.08)
+    page_zoom = 1.08 if page_zoom_value is None else float(page_zoom_value)
     return SiteRenderConfig(
         duration_sec=(
             float(duration)
@@ -286,6 +295,10 @@ def _site_config_from_args(args: argparse.Namespace, settings: Settings) -> Site
         or "landscape_16_9",
         show_chrome=not bool(getattr(args, "no_chrome", False)),
         wallpaper=_ingest_wallpaper_from_args(args),
+        page_zoom=page_zoom,
+        window_distance=cast(
+            Any, getattr(args, "window_distance", "close") or "close"
+        ),
     )
 
 
@@ -309,6 +322,13 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    labels = list(
+        dict.fromkeys(
+            str(label).strip()
+            for label in (getattr(args, "label", []) or [])
+            if str(label).strip()
+        )
+    )
     settings = _settings_from_args(args)
     repo = _build_repo(settings)
     try:
@@ -347,6 +367,8 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
             clips_per_video=int(getattr(args, "clips_per_video", 5) or 5),
             look_effect=getattr(args, "look_effect", "none") or "none",
             transition_effect=getattr(args, "transition_effect", "none") or "none",
+            labels=labels,
+            recipe=getattr(args, "recipe", None),
         )
     except Exception as exc:
         print(f"erro ao ingerir URLs: {exc}", file=sys.stderr)
@@ -1667,6 +1689,274 @@ def _cmd_apply_wallpaper(args: argparse.Namespace) -> int:
     return 0
 
 
+def _image_suffix_from_source(source_url: str, content_type: str) -> str:
+    suffix = Path(urlparse(source_url).path).suffix.lower()
+    if suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+        return suffix
+    mime = content_type.split(";", 1)[0].strip().lower()
+    return {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+    }.get(mime, ".png")
+
+
+def _download_image_to_temp(
+    source_url: str, settings: Settings
+) -> tuple[Path, Path]:
+    tmp_root = Path(
+        settings.tmp_dir or (Path(settings.data_dir) / "tmp")
+    )
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(
+        tempfile.mkdtemp(prefix="cli-image-", dir=str(tmp_root))
+    )
+    try:
+        with httpx.Client(
+            timeout=30.0, follow_redirects=True
+        ) as client:
+            response = client.get(source_url)
+            response.raise_for_status()
+            content = response.content
+        if len(content) > 50 * 1024 * 1024:
+            raise ValueError("imagem excede 50 MB")
+        suffix = _image_suffix_from_source(
+            source_url, response.headers.get("content-type", "")
+        )
+        input_path = work_dir / f"source{suffix}"
+        write_bytes_atomic(input_path, content)
+        return input_path, work_dir
+    except Exception:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise
+
+
+def _cmd_ingest_image(args: argparse.Namespace) -> int:
+    try:
+        tags = _validate_tags(list(getattr(args, "tag", []) or []))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    labels = list(
+        dict.fromkeys(
+            str(label).strip()
+            for label in (getattr(args, "label", []) or [])
+            if str(label).strip()
+        )
+    )
+    source = str(getattr(args, "source", "") or "").strip()
+    if not source:
+        print("source não pode ser vazio", file=sys.stderr)
+        return 2
+    duration_value = getattr(args, "duration", 5.0)
+    duration_sec = float(5.0 if duration_value is None else duration_value)
+    if duration_sec <= 0:
+        print("duration deve ser > 0", file=sys.stderr)
+        return 2
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    pipeline = _build_pipeline(
+        settings, repo, no_embed=bool(getattr(args, "no_embed", False))
+    )
+    work_dir: Path | None = None
+    try:
+        if source.startswith(("http://", "https://")):
+            input_path, work_dir = _download_image_to_temp(source, settings)
+            title_value = str(getattr(args, "title", None) or "").strip()
+            if not title_value:
+                title_value = (
+                    Path(urlparse(source).path).stem or "image"
+                )
+            resolved_source_url = (
+                getattr(args, "source_url", None) or source
+            )
+        else:
+            input_path = Path(source)
+            if not input_path.exists():
+                print(f"imagem não encontrada: {source}", file=sys.stderr)
+                return 1
+            title_value = str(getattr(args, "title", None) or "").strip()
+            resolved_source_url = getattr(args, "source_url", None)
+        source_url_value = (
+            str(resolved_source_url).strip()
+            if resolved_source_url is not None
+            else ""
+        )
+        records = pipeline.ingest_image_file(
+            input_path,
+            title=title_value,
+            description=str(getattr(args, "description", "") or ""),
+            source_url=source_url_value or None,
+            extra_tags=tags,
+            labels=labels,
+            auto_approve=bool(getattr(args, "approve", False)),
+            generate_broll=bool(getattr(args, "generate_broll", False)),
+            motion=cast(
+                Any, getattr(args, "motion", "zoom_in") or "zoom_in"
+            ),
+            duration_sec=duration_sec,
+            look_effect=cast(
+                Any, getattr(args, "look_effect", "none") or "none"
+            ),
+            transition_effect=cast(
+                Any,
+                getattr(args, "transition_effect", "none") or "none",
+            ),
+        )
+        if not records:
+            print("ingest-image não retornou asset", file=sys.stderr)
+            return 1
+        primary = records[0]
+        if getattr(args, "json", False):
+            print(primary.model_dump_json())
+        else:
+            print(f"#{primary.id} {primary.file_path}")
+        return 0
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except httpx.HTTPError as exc:
+        print(f"erro ao baixar imagem: {exc}", file=sys.stderr)
+        return 1
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except (OSError, RuntimeError) as exc:
+        print(f"erro ao ingerir imagem: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if work_dir is not None:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _cmd_labels(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    as_json = bool(getattr(args, "json", False))
+    try:
+        create_name = getattr(args, "create", None)
+        if create_name:
+            label_record = repo.create_label(
+                str(create_name),
+                color=str(getattr(args, "color", "#4f8cff") or "#4f8cff"),
+                description=str(getattr(args, "description", "") or ""),
+                slug=getattr(args, "slug", None),
+            )
+            if as_json:
+                print(label_record.model_dump_json())
+            else:
+                print(
+                    f"{label_record.slug}: {label_record.name} "
+                    f"({label_record.color})"
+                )
+            return 0
+        delete_slug = getattr(args, "delete", None)
+        if delete_slug:
+            deleted = repo.delete_label(str(delete_slug))
+            if not deleted:
+                print(
+                    f"label não encontrada: {delete_slug}",
+                    file=sys.stderr,
+                )
+                return 1
+            if as_json:
+                print(
+                    json.dumps(
+                        {"deleted": True, "slug": str(delete_slug)},
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"label removida: {delete_slug}")
+            return 0
+        asset_id = getattr(args, "asset_id", None)
+        assign_labels = [
+            str(label).strip()
+            for label in (getattr(args, "assign", []) or [])
+            if str(label).strip()
+        ]
+        if asset_id is not None and assign_labels:
+            asset_record = repo.set_asset_labels(
+                int(asset_id), assign_labels
+            )
+            if as_json:
+                print(asset_record.model_dump_json())
+            else:
+                print(
+                    f"#{asset_record.id} labels: "
+                    f"{', '.join(asset_record.labels)}"
+                )
+            return 0
+        labels = repo.list_labels()
+        if as_json:
+            print(
+                json.dumps(
+                    [
+                        item.model_dump(mode="json")
+                        for item in labels
+                    ],
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            for item in labels:
+                print(
+                    f"{item.slug}: {item.name} ({item.color}) · "
+                    f"{item.asset_count} asset(s)"
+                )
+        return 0
+    except AssetNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+def _cmd_recipes(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    recipes = list_all_recipes(repo.list_custom_recipes())
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                [recipe.model_dump(mode="json") for recipe in recipes],
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    for recipe in recipes:
+        suffix = (
+            f" — {recipe.description}" if recipe.description else ""
+        )
+        print(f"{recipe.slug}: {recipe.name}{suffix}")
+    return 0
+
+
+def _cmd_templates(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    templates = repo.list_html_templates()
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                [
+                    record.model_dump(mode="json")
+                    for record in templates
+                ],
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    for record in templates:
+        print(
+            f"{record.slug}: {record.name} "
+            f"({record.default_duration_sec}s)"
+        )
+    return 0
+
+
 # -- parser ------------------------------------------------------------------
 
 
@@ -1770,6 +2060,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="como agrupar sites: 1 B-roll por passagem (#:~:text=), "
         "âncoras só no modo estático, ou 1 B-roll por página única",
     )
+    p_ingest.add_argument("--page-zoom", type=float, default=1.08)
+    p_ingest.add_argument(
+        "--window-distance",
+        choices=["close", "medium", "far"],
+        default="close",
+    )
+    p_ingest.add_argument("--recipe", default=None)
+    p_ingest.add_argument("--label", action="append", default=[])
     p_ingest.add_argument("--site-static", action="store_true")
     p_ingest.add_argument("--site-flat", action="store_true")
     p_ingest.add_argument("--no-site-scroll", action="store_true")
@@ -2114,6 +2412,54 @@ def build_parser() -> argparse.ArgumentParser:
     p_search_music.add_argument("--no-embed", action="store_true")
     p_search_music.add_argument("--json", action="store_true")
     p_search_music.set_defaults(handler=_cmd_search_music)
+
+    p_ingest_image = subparsers.add_parser(
+        "ingest-image",
+        parents=[common],
+        help="ingerir imagem local ou URL como recurso image",
+    )
+    p_ingest_image.add_argument("source")
+    p_ingest_image.add_argument("--tag", action="append", default=[])
+    p_ingest_image.add_argument("--label", action="append", default=[])
+    p_ingest_image.add_argument("--source-url", default=None)
+    p_ingest_image.add_argument("--title", default=None)
+    p_ingest_image.add_argument("--description", default="")
+    p_ingest_image.add_argument("--generate-broll", action="store_true")
+    p_ingest_image.add_argument("--motion", default="zoom_in")
+    p_ingest_image.add_argument("--duration", type=float, default=5.0)
+    p_ingest_image.add_argument("--look-effect", default="none")
+    p_ingest_image.add_argument("--transition-effect", default="none")
+    p_ingest_image.add_argument("--approve", action="store_true")
+    p_ingest_image.add_argument("--no-embed", action="store_true")
+    p_ingest_image.add_argument("--json", action="store_true")
+    p_ingest_image.set_defaults(handler=_cmd_ingest_image)
+
+    p_labels = subparsers.add_parser(
+        "labels",
+        parents=[common],
+        help="listar/gerenciar Labels (pastas)",
+    )
+    p_labels.add_argument("--json", action="store_true")
+    p_labels.add_argument("--create", default=None)
+    p_labels.add_argument("--color", default="#4f8cff")
+    p_labels.add_argument("--description", default="")
+    p_labels.add_argument("--slug", default=None)
+    p_labels.add_argument("--delete", default=None)
+    p_labels.add_argument("--asset-id", type=int, default=None)
+    p_labels.add_argument("--assign", action="append", default=[])
+    p_labels.set_defaults(handler=_cmd_labels)
+
+    p_recipes = subparsers.add_parser(
+        "recipes", parents=[common], help="listar receitas de ingestão"
+    )
+    p_recipes.add_argument("--json", action="store_true")
+    p_recipes.set_defaults(handler=_cmd_recipes)
+
+    p_templates = subparsers.add_parser(
+        "templates", parents=[common], help="listar templates HTML gerenciados"
+    )
+    p_templates.add_argument("--json", action="store_true")
+    p_templates.set_defaults(handler=_cmd_templates)
 
     p_stats = subparsers.add_parser(
         "stats", parents=[common], help="estatísticas da biblioteca"

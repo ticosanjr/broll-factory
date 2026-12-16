@@ -10,12 +10,13 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field
 
 from broll_factory.cancellation import OperationCancelledError, check_cancelled
-from broll_factory.db import normalize_tag
+from broll_factory.db import RecipeRecord, normalize_tag
+from broll_factory.extractors.news_meta import extract_news_metadata_from_url
 from broll_factory.extractors.web import WebCaptureResult, WebSessionConfig
 from broll_factory.logging_utils import log_event
 from broll_factory.media.ffmpeg import FitMode, VideoLookEffect, VideoTransitionEffect
@@ -26,8 +27,16 @@ from broll_factory.pipeline.ingest import (
     group_urls_for_ingest,
     should_dedup_by_anchor,
 )
+from broll_factory.pipeline.recipes import (
+    IngestRecipe,
+    apply_recipe_to_ingest_kwargs,
+    resolve_recipe,
+)
 from broll_factory.pipeline.sfx import SfxIngestPipeline
-from broll_factory.render.renderer import SiteRenderConfig
+from broll_factory.pipeline.tagging import infer_smart_tags
+from broll_factory.render.cards import render_card
+from broll_factory.render.renderer import RenderOptions, SiteRenderConfig
+from broll_factory.render.styles_config import resolve_aspect_dimensions
 
 JobStatus = Literal[
     "queued", "running", "cancelling", "cancelled", "completed", "failed"
@@ -266,6 +275,125 @@ class JobManager:
                 current.cancel_requested = True
         self._finish(job_id, "cancelled")
 
+    def _custom_recipes(self) -> list[RecipeRecord]:
+        repo_obj = getattr(self.pipeline, "repo", None)
+        lister = getattr(repo_obj, "list_custom_recipes", None)
+        if not callable(lister):
+            return []
+        return list(lister())
+
+    @staticmethod
+    def _recipe_slug_for_url(
+        url: str,
+        default_recipe: str | None,
+        url_recipes: dict[str, str] | None,
+    ) -> str | None:
+        if url_recipes and url in url_recipes:
+            return url_recipes[url]
+        return default_recipe
+
+    def _ingest_news_card_recipe(
+        self,
+        url: str,
+        recipe: IngestRecipe,
+        extra_tags: Sequence[str],
+        cancel_event: threading.Event | None,
+    ) -> list[Any]:
+        check_cancelled(cancel_event, "news_card")
+        metadata = extract_news_metadata_from_url(url)
+        payload: dict[str, object] = {
+            "source_name": metadata.source_name or metadata.domain,
+            "headline": metadata.headline,
+            "category": metadata.category,
+            "published_at": metadata.published_at,
+            "summary": metadata.summary,
+            "key_points": list(metadata.key_points),
+            "source_domain": metadata.domain,
+            "image_data_uri": metadata.image_url,
+            "alpha": False,
+        }
+        settings_obj = getattr(self.pipeline, "settings", None)
+        if settings_obj is None:
+            raise RuntimeError(
+                "pipeline sem settings para executar receita site_news_card"
+            )
+        duration = float(cast(float, recipe.config.get("duration_sec", 5.0)))
+        fps = int(cast(int, recipe.config.get("fps", 30)))
+        aspect_preset = cast(
+            Any, str(recipe.config.get("aspect_preset", "landscape_16_9"))
+        )
+        alpha = bool(recipe.config.get("alpha", False))
+        width, height = resolve_aspect_dimensions(aspect_preset)
+        tmp_root = Path(
+            getattr(settings_obj, "tmp_dir", None)
+            or (Path(settings_obj.data_dir) / "tmp")
+        )
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(
+            tempfile.mkdtemp(prefix="news-card-", dir=str(tmp_root))
+        )
+        try:
+            alpha_format = str(
+                getattr(settings_obj, "default_alpha_format", "mov")
+            )
+            suffix = f".{alpha_format}" if alpha else ".mp4"
+            temp_output = work_dir / f"news_card{suffix}"
+            render_card(
+                "news_brief",
+                payload,
+                temp_output,
+                RenderOptions(
+                    width=width,
+                    height=height,
+                    duration_sec=duration,
+                    fps=fps,
+                    alpha=alpha,
+                    alpha_format=cast(Any, alpha_format),
+                    encoder=getattr(settings_obj, "video_encoder", "auto"),
+                ),
+                aspect_preset=aspect_preset,
+                wallpapers_dir=getattr(settings_obj, "wallpapers_dir", None),
+            )
+            uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
+            base_tags = list(
+                dict.fromkeys(["tipo:news", uso_tag, *list(extra_tags)])
+            )
+            tags = list(
+                dict.fromkeys(
+                    [
+                        *infer_smart_tags(
+                            media_type="video",
+                            title=metadata.headline,
+                            description=metadata.summary,
+                            source_url=url,
+                            source_type="news_brief",
+                            file_path=temp_output,
+                            width=width,
+                            height=height,
+                            has_alpha=alpha,
+                            duration_sec=duration,
+                        ),
+                        *base_tags,
+                    ]
+                )
+            )
+            registrar = getattr(self.pipeline, "_register_file", None)
+            if not callable(registrar):
+                raise RuntimeError(
+                    "pipeline não suporta _register_file para recipe site_news_card"
+                )
+            record = cast(Any, registrar)(
+                temp_file=temp_output,
+                stem_hint="news_card",
+                source_url=url,
+                source_type="news_brief",
+                title=metadata.headline or url,
+                tags=tags,
+            )
+            return [record]
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
     # -- submissões -----------------------------------------------------------
 
     def submit_ingest_urls(
@@ -280,11 +408,28 @@ class JobManager:
         clips_per_video: int = 5,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        default_recipe: str | None = None,
+        url_recipes: dict[str, str] | None = None,
     ) -> JobRecord:
         url_list = [str(url) for url in urls]
         if not url_list:
             raise ValueError("urls não pode ser vazia")
         validated_tags = [normalize_tag(tag) for tag in extra_tags]
+        custom_recipes = self._custom_recipes()
+        resolved_default = (
+            str(default_recipe).strip() if default_recipe is not None else None
+        )
+        if resolved_default:
+            resolve_recipe(resolved_default, custom_recipes)
+        else:
+            resolved_default = None
+        cleaned_url_recipes: dict[str, str] = {}
+        for raw_url, raw_slug in (url_recipes or {}).items():
+            slug = str(raw_slug or "").strip()
+            if not slug:
+                continue
+            resolve_recipe(slug, custom_recipes)
+            cleaned_url_recipes[str(raw_url)] = slug
         record = self._new_job("ingest_urls", len(url_list))
         self._executor.submit(
             self._run_ingest_urls,
@@ -299,6 +444,8 @@ class JobManager:
             int(clips_per_video),
             look_effect,
             transition_effect,
+            resolved_default,
+            cleaned_url_recipes or None,
         )
         return self._snapshot(record)
 
@@ -315,6 +462,8 @@ class JobManager:
         clips_per_video: int = 5,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        default_recipe: str | None = None,
+        url_recipes: dict[str, str] | None = None,
     ) -> None:
         cancel_event = self._cancel_event_for(job_id)
         try:
@@ -354,6 +503,23 @@ class JobManager:
             if pipeline_settings is not None
             else WebSessionConfig()
         )
+        custom_recipes = self._custom_recipes()
+
+        def _should_precapture_website(url_value: str) -> bool:
+            slug = self._recipe_slug_for_url(
+                url_value, default_recipe, url_recipes
+            )
+            if not slug:
+                return True
+            recipe = resolve_recipe(slug, custom_recipes)
+            if recipe.config.get("news_card") or slug == "site_news_card":
+                return False
+            recipe_viewport = recipe.config.get("viewport_mode")
+            return not (
+                recipe_viewport is not None
+                and str(recipe_viewport) != resolved_site_config.viewport_mode
+            )
+
         plan = None
         items_by_index: dict[int, UrlGroupItem] = {}
         try:
@@ -382,10 +548,14 @@ class JobManager:
             precapture_urls = [
                 urls[item.index]
                 for item in items_by_index.values()
-                if item.action == "create" and item.kind == "website"
+                if item.action == "create"
+                and item.kind == "website"
+                and _should_precapture_website(urls[item.index])
             ]
         else:
-            precapture_urls = list(urls)
+            precapture_urls = [
+                url for url in urls if _should_precapture_website(url)
+            ]
         precapture_dir: Path | None = None
         precaptured: dict[str, WebCaptureResult | Exception] = {}
         try:
@@ -486,21 +656,61 @@ class JobManager:
                             precaptured_for_url = precaptured.get(url)
                     except ValueError:
                         precaptured_for_url = None
-                    records = self.pipeline.ingest_url(
-                        url,
-                        extra_tags=extra_tags,
-                        alpha=alpha,
-                        include_ken_burns=include_ken_burns,
-                        fit_mode=fit_mode,
-                        site_config=resolved_site_config,
-                        web_session=resolved_session,
-                        slice_long_videos=bool(slice_long_videos),
-                        clips_per_video=int(clips_per_video),
-                        cancel_event=cancel_event,
-                        look_effect=look_effect,
-                        transition_effect=transition_effect,
-                        _precaptured=precaptured_for_url,
+                    recipe_slug = self._recipe_slug_for_url(
+                        url, default_recipe, url_recipes
                     )
+                    recipe_obj = (
+                        resolve_recipe(recipe_slug, custom_recipes)
+                        if recipe_slug
+                        else None
+                    )
+                    if recipe_obj is not None and (
+                        recipe_slug == "site_news_card"
+                        or bool(recipe_obj.config.get("news_card"))
+                    ):
+                        records = self._ingest_news_card_recipe(
+                            url, recipe_obj, extra_tags, cancel_event
+                        )
+                    elif recipe_obj is not None:
+                        base_kwargs: dict[str, object] = {
+                            "extra_tags": extra_tags,
+                            "alpha": alpha,
+                            "include_ken_burns": include_ken_burns,
+                            "fit_mode": fit_mode,
+                            "site_config": resolved_site_config,
+                            "web_session": resolved_session,
+                            "slice_long_videos": bool(slice_long_videos),
+                            "clips_per_video": int(clips_per_video),
+                            "cancel_event": cancel_event,
+                            "look_effect": look_effect,
+                            "transition_effect": transition_effect,
+                            "_precaptured": precaptured_for_url,
+                        }
+                        applied = apply_recipe_to_ingest_kwargs(
+                            recipe_obj,
+                            base_kwargs,
+                            resolved_site_config,
+                            custom_recipes=custom_recipes,
+                        )
+                        records = cast(Any, self.pipeline.ingest_url)(
+                            url, **applied
+                        )
+                    else:
+                        records = self.pipeline.ingest_url(
+                            url,
+                            extra_tags=extra_tags,
+                            alpha=alpha,
+                            include_ken_burns=include_ken_burns,
+                            fit_mode=fit_mode,
+                            site_config=resolved_site_config,
+                            web_session=resolved_session,
+                            slice_long_videos=bool(slice_long_videos),
+                            clips_per_video=int(clips_per_video),
+                            cancel_event=cancel_event,
+                            look_effect=look_effect,
+                            transition_effect=transition_effect,
+                            _precaptured=precaptured_for_url,
+                        )
                     reused_ids = _take_pipeline_reused_ids(self.pipeline)
                     reused_set = set(reused_ids)
                     created_ids = [

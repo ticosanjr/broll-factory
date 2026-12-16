@@ -177,11 +177,14 @@ def test_batch_tags_endpoint(tmp_path: Path) -> None:
         "/api/assets/batch-tags", json={"asset_ids": [first]}
     )
     assert empty_both.status_code == 400
-    bad_tag = client.post(
+    coerced_tag = client.post(
         "/api/assets/batch-tags",
         json={"asset_ids": [first], "add_tags": ["invalida"]},
     )
-    assert bad_tag.status_code == 400
+    assert coerced_tag.status_code == 200
+    updated_first = repo.get_asset(first)
+    assert updated_first is not None
+    assert "tema:invalida" in updated_first.tags
     empty_ids = client.post(
         "/api/assets/batch-tags",
         json={"asset_ids": [], "add_tags": ["mood:calm"]},

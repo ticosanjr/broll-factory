@@ -33,6 +33,9 @@ _SECRET_KEY_MARKERS: tuple[str, ...] = (
     "cookie",
     "authorization",
 )
+_NON_SECRET_KEYS: frozenset[str] = frozenset(
+    {"anchor_key", "musical_key", "sort_key"}
+)
 _SECRET_QUERY_RE = re.compile(
     r"([?&][^=&\s\"']*(?:token|key|secret|password|cookie|authorization)"
     r"[^=&\s\"']*=)[^&\s\"',;]+",
@@ -53,7 +56,9 @@ def redact_secrets(value: object) -> object:
         result: dict[object, object] = {}
         for key, item in value.items():
             key_text = str(key).casefold()
-            if any(marker in key_text for marker in _SECRET_KEY_MARKERS):
+            if key_text in _NON_SECRET_KEYS:
+                result[key] = redact_secrets(item)
+            elif any(marker in key_text for marker in _SECRET_KEY_MARKERS):
                 result[key] = _REDACTED
             else:
                 result[key] = redact_secrets(item)

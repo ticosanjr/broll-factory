@@ -54,6 +54,7 @@ SiteCameraPreset = Literal[
 ]
 SiteScrollMode = Literal["none", "down", "up", "down_up", "up_down"]
 SiteWindowFit = Literal["fill", "adaptive", "wide", "compact", "fullscreen"]
+WindowDistance = Literal["close", "medium", "far"]
 SiteDedupMode = Literal["per_anchor", "static_anchors_only", "per_page"]
 
 ELEGANT_SITE_PRESETS: tuple[SiteCameraPreset, ...] = (
@@ -90,6 +91,9 @@ class SiteRenderConfig(BaseModel):
     aspect_preset: AspectPreset = "landscape_16_9"
     show_chrome: bool = True
     wallpaper: WallpaperConfig | None = None
+    page_zoom: float = Field(default=1.08, ge=0.85, le=1.60)
+    window_distance: WindowDistance = "close"
+    window_scale: float | None = Field(default=None, ge=0.55, le=1.15)
 
     @model_validator(mode="after")
     def _validate_scroll_range(self) -> SiteRenderConfig:
@@ -151,6 +155,9 @@ class Site3DPayload(BaseModel):
     aspect_preset: AspectPreset = "landscape_16_9"
     show_chrome: bool = True
     wallpaper: WallpaperConfig | None = None
+    page_zoom: float = Field(default=1.08, ge=0.85, le=1.60)
+    window_distance: WindowDistance = "close"
+    window_scale: float | None = Field(default=None, ge=0.55, le=1.15)
 
 
 class HeadlineCardPayload(BaseModel):
@@ -569,6 +576,13 @@ def render_site_3d(
         "aspect_preset": payload.aspect_preset,
         "show_chrome": bool(payload.show_chrome),
         "wallpaper": wallpaper_payload,
+        "page_zoom": float(payload.page_zoom),
+        "window_distance": payload.window_distance,
+        "window_scale": (
+            float(payload.window_scale)
+            if payload.window_scale is not None
+            else None
+        ),
     }
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
     return render_html_template(

@@ -326,7 +326,7 @@ def test_ui_v9_controls_present(tmp_path: Path) -> None:
         "logs-clear",
         "logs-viewer",
         "Logs &amp; Debug (Exportar)",
-        "Organizar links por tipo",
+        "Analisar &amp; Pré-visualizar Links",
     ]:
         assert marker in body
 

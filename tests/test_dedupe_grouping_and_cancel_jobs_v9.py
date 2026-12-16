@@ -292,6 +292,7 @@ def test_grouping_54_links_animated_and_static() -> None:
     )
     assert [bucket.kind for bucket in animated.groups] == [
         "video",
+        "social",
         "website",
         "tweet",
         "image",
@@ -300,6 +301,7 @@ def test_grouping_54_links_animated_and_static() -> None:
         "invalid",
     ]
     by_kind = {bucket.kind: bucket for bucket in animated.groups}
+    assert by_kind["social"].total == 0
     assert by_kind["video"].total == 3
     assert by_kind["website"].total == 51
     assert by_kind["website"].to_create == 8

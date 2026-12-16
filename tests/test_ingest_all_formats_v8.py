@@ -246,7 +246,9 @@ def test_ingest_data_video_and_data_image_real(tmp_path: Path) -> None:
     image_uri = "data:image/png;base64," + base64.b64encode(_png_bytes()).decode()
     image_records = pipeline.ingest_url(image_uri, max_dhash_distance=None)
     assert len(image_records) == 1
-    assert "tipo:kenburns" in image_records[0].tags
+    assert image_records[0].media_type == "image"
+    assert "tipo:image" in image_records[0].tags
+    assert "tipo:kenburns" not in image_records[0].tags
 
 
 class _ImageHandler(BaseHTTPRequestHandler):
@@ -280,7 +282,9 @@ def test_ingest_http_direct_image(tmp_path: Path) -> None:
         server.server_close()
         thread.join(timeout=5)
     assert len(records) == 1
-    assert "tipo:kenburns" in records[0].tags
+    assert records[0].media_type == "image"
+    assert "tipo:image" in records[0].tags
+    assert "tipo:kenburns" not in records[0].tags
 
 
 def test_ingest_long_video_sliced(

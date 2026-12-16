@@ -5,12 +5,19 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import math
+import re
 import shutil
 import tempfile
-from collections.abc import Callable
+from array import array
+from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlparse
+
+import httpx
+from PIL import Image, UnidentifiedImageError
 
 try:
     from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]
@@ -35,7 +42,10 @@ from broll_factory.logging_utils import (
     configure_log_store,
     get_log_store,
 )
-from broll_factory.media.ffmpeg import compose_video_over_wallpaper
+from broll_factory.media.ffmpeg import (
+    KenBurnsMotion,
+    compose_video_over_wallpaper,
+)
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import (
     BatchIngestReport,
@@ -51,7 +61,9 @@ from broll_factory.pipeline.matcher import (
     parse_srt,
 )
 from broll_factory.pipeline.music import MusicIngestPipeline
+from broll_factory.pipeline.recipes import list_all_recipes
 from broll_factory.pipeline.sfx import SfxIngestPipeline
+from broll_factory.pipeline.tagging import infer_smart_tags
 from broll_factory.render.cards import (
     CARD_REGISTRY,
     CardKind,
@@ -65,6 +77,7 @@ from broll_factory.render.styles_config import (
     AspectPreset,
     CardStyleConfig,
 )
+from broll_factory.render.templates_manager import render_managed_template
 from broll_factory.render.wallpapers import (
     WallpaperConfig,
     render_wallpaper_png,
@@ -201,9 +214,12 @@ def _asset_to_dict(asset: Any) -> dict[str, object]:
             "media_type": asset.get("media_type", "video"),
             "status": asset.get("status"),
             "title": asset.get("title", ""),
+            "description": str(asset.get("description", "") or ""),
             "use_count": asset.get("use_count", 0),
             "last_used_at": str(asset["last_used_at"]) if asset.get("last_used_at") else None,
             "source_url": asset.get("source_url"),
+            "labels": list(asset.get("labels") or []),
+            "parent_asset_id": asset.get("parent_asset_id"),
             "creator": str(asset.get("creator", "") or ""),
             "license": str(asset.get("license", "local_curated") or "local_curated"),
             "license_version": str(asset.get("license_version", "") or ""),
@@ -220,9 +236,12 @@ def _asset_to_dict(asset: Any) -> dict[str, object]:
             "media_type": asset.media_type,
             "status": asset.status,
             "title": asset.title,
+            "description": asset.description,
             "use_count": int(asset.use_count),
             "last_used_at": asset.last_used_at.isoformat() if asset.last_used_at else None,
             "source_url": asset.source_url,
+            "labels": list(asset.labels),
+            "parent_asset_id": asset.parent_asset_id,
             "creator": asset.creator,
             "license": asset.license,
             "license_version": asset.license_version,
@@ -238,9 +257,12 @@ def _asset_to_dict(asset: Any) -> dict[str, object]:
         "media_type": getattr(asset, "media_type", "video"),
         "status": getattr(asset, "status", None),
         "title": getattr(asset, "title", ""),
+        "description": str(getattr(asset, "description", "") or ""),
         "use_count": getattr(asset, "use_count", 0),
         "last_used_at": str(getattr(asset, "last_used_at", "") or "") or None,
         "source_url": getattr(asset, "source_url", None),
+        "labels": list(getattr(asset, "labels", []) or []),
+        "parent_asset_id": getattr(asset, "parent_asset_id", None),
         "creator": str(getattr(asset, "creator", "") or ""),
         "license": str(getattr(asset, "license", "local_curated") or "local_curated"),
         "license_version": str(getattr(asset, "license_version", "") or ""),
@@ -342,10 +364,14 @@ def _report_to_dict(report: Any) -> dict[str, object]:
 
 _FIX_HINTS: dict[str, str] = {
     "asset_not_found": (
-        "confirme o asset_id com search_broll/search_sfx/search_music ou list_assets"
+        "confirme o asset_id com search_broll/search_sfx/search_music/search_images "
+        "ou list_assets"
     ),
     "duplicate_asset": "o arquivo já está na biblioteca; busque pelo sha256/título existente",
-    "invalid_media_type": "use a tool correspondente ao media_type do asset (video/sfx/music)",
+    "invalid_media_type": (
+        "use a tool correspondente ao media_type do asset "
+        "(video/image/sfx/music)"
+    ),
     "validation_error": (
         "corrija os parâmetros (query vazia, min_score ou faixa de duração inválida)"
     ),
@@ -377,6 +403,95 @@ def _error_code(exc: BaseException) -> str:
         if any(term in message for term in ("siglip", "embedder", "transformers", "torch")):
             return "embedder_unavailable"
     return "unexpected_error"
+
+
+def _clean_labels(labels: Sequence[str] | None) -> list[str]:
+    cleaned: list[str] = []
+    for raw in labels or []:
+        value = str(raw or "").strip()
+        if value and value not in cleaned:
+            cleaned.append(value)
+    return cleaned
+
+
+def _labels_satisfied(
+    asset_labels: Sequence[str], required: Sequence[str]
+) -> bool:
+    if not required:
+        return True
+    present = {str(label) for label in asset_labels}
+    return all(label in present for label in required)
+
+
+def _hit_asset_labels(
+    hit: Any, mapped: Mapping[str, object], repo_obj: AssetRepository
+) -> list[str]:
+    asset = getattr(hit, "asset", None)
+    if isinstance(asset, AssetRecord):
+        return list(asset.labels)
+    if isinstance(hit, dict):
+        raw_asset = hit.get("asset")
+        if isinstance(raw_asset, AssetRecord):
+            return list(raw_asset.labels)
+        if isinstance(raw_asset, dict):
+            return [str(label) for label in (raw_asset.get("labels") or [])]
+    mapped_labels = mapped.get("labels")
+    if isinstance(mapped_labels, list) and mapped_labels:
+        return [str(label) for label in mapped_labels]
+    mapped_id = mapped.get("id")
+    if mapped_id is not None:
+        record = repo_obj.get_asset(int(str(mapped_id)))
+        if record is not None:
+            return list(record.labels)
+    if isinstance(mapped_labels, list):
+        return [str(label) for label in mapped_labels]
+    return []
+
+
+def _map_hits(
+    hits: Sequence[Any],
+    *,
+    limit: int,
+    labels: Sequence[str] | None,
+    repo_obj: AssetRepository,
+) -> list[dict[str, object]]:
+    required = _clean_labels(labels)
+    if int(limit) <= 0:
+        return []
+    results: list[dict[str, object]] = []
+    for hit in list(hits):
+        mapped = _hit_to_dict(hit)
+        if mapped is None:
+            continue
+        if required and not _labels_satisfied(
+            _hit_asset_labels(hit, mapped, repo_obj), required
+        ):
+            continue
+        results.append(mapped)
+        if len(results) >= int(limit):
+            break
+    return results
+
+
+def _decode_vector(raw: bytes) -> list[float]:
+    values = array("f")
+    values.frombytes(raw)
+    return [float(value) for value in values]
+
+
+def _normalize_values(values: Sequence[float]) -> list[float]:
+    norm = math.sqrt(sum(float(value) * float(value) for value in values))
+    if norm <= 0.0:
+        return []
+    return [float(value) / norm for value in values]
+
+
+def _effective_query_limit(limit: int, labels: Sequence[str] | None) -> int:
+    if int(limit) < 0:
+        raise ValueError("limit deve ser >= 0")
+    if _clean_labels(labels) and int(limit) > 0:
+        return max(int(limit) * 5, 50)
+    return int(limit)
 
 
 def tool_guard(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -428,9 +543,11 @@ def search_broll(
     orientation: Literal["landscape", "portrait", "any"] = "any",
     min_duration_sec: float | None = None,
     max_duration_sec: float | None = None,
+    labels: list[str] | None = None,
 ) -> list[dict[str, object]]:
     """Busca B-rolls aprovados; lista vazia quando nada atinge ``min_score``."""
     context = _resolve_context()
+    effective_limit = _effective_query_limit(int(limit), labels)
     resolved_min_score = (
         context.settings.min_search_score
         if min_score is None
@@ -441,18 +558,18 @@ def search_broll(
         tags=tags,
         prefer_tags=prefer_tags,
         min_score=resolved_min_score,
-        limit=limit,
+        limit=effective_limit,
         exclude_ids=exclude_ids,
         orientation=orientation,
         min_duration_sec=min_duration_sec,
         max_duration_sec=max_duration_sec,
     )
-    results: list[dict[str, object]] = []
-    for hit in list(hits):
-        mapped = _hit_to_dict(hit)
-        if mapped is not None:
-            results.append(mapped)
-    return results
+    return _map_hits(
+        list(hits),
+        limit=int(limit),
+        labels=labels,
+        repo_obj=context.repo,
+    )
 
 
 def match_script_brolls(
@@ -503,24 +620,182 @@ def search_sfx(
     exclude_ids: list[int] | None = None,
     min_duration_sec: float | None = None,
     max_duration_sec: float | None = None,
+    labels: list[str] | None = None,
 ) -> list[dict[str, object]]:
     """Busca efeitos sonoros aprovados no banco local."""
     context = _resolve_context()
+    effective_limit = _effective_query_limit(int(limit), labels)
     hits = context.search_engine.search_sfx(
         query,
         tags=tags,
         prefer_tags=prefer_tags,
-        limit=limit,
+        limit=effective_limit,
         exclude_ids=exclude_ids,
         min_duration_sec=min_duration_sec,
         max_duration_sec=max_duration_sec,
     )
+    return _map_hits(
+        list(hits),
+        limit=int(limit),
+        labels=labels,
+        repo_obj=context.repo,
+    )
+
+
+def _image_result_dicts(
+    scored: Sequence[tuple[float, int, AssetRecord]], limit: int
+) -> list[dict[str, object]]:
+    ordered = sorted(scored, key=lambda item: (-item[0], item[1]))
     results: list[dict[str, object]] = []
-    for hit in list(hits):
-        mapped = _hit_to_dict(hit)
-        if mapped is not None:
-            results.append(mapped)
+    for score, _asset_id, asset in ordered[: max(0, int(limit))]:
+        item = _asset_to_dict(asset)
+        item["score"] = float(score)
+        item["base_similarity"] = float(score)
+        results.append(item)
     return results
+
+
+def search_images(
+    query: str,
+    tags: list[str] | None = None,
+    labels: list[str] | None = None,
+    limit: int = 5,
+    exclude_ids: list[int] | None = None,
+) -> list[dict[str, object]]:
+    """Busca exclusivamente imagens aprovadas (``media_type='image'``)."""
+    context = _resolve_context()
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query de busca de imagens não pode ser vazia")
+    if int(limit) < 0:
+        raise ValueError("limit deve ser >= 0")
+    if int(limit) == 0:
+        return []
+    required_labels = _clean_labels(labels)
+    excluded = {int(item) for item in (exclude_ids or [])}
+    tag_filter = [str(tag) for tag in tags] if tags else None
+    rows = context.repo.load_embeddings(
+        status="approved", tags=tag_filter, media_type="image"
+    )
+    model_id = str(getattr(context.search_engine.embedder, "model_id", ""))
+    compatible = [row for row in rows if str(row.model_id) == model_id]
+    scored: list[tuple[float, int, AssetRecord]] = []
+    if compatible:
+        query_vector = _normalize_values(
+            [
+                float(value)
+                for value in context.search_engine.embedder.embed_text(query)
+            ]
+        )
+        if query_vector:
+            ids = [int(row.asset_id) for row in compatible]
+            get_batch = getattr(context.repo, "get_assets_by_ids", None)
+            assets_by_id: dict[int, AssetRecord]
+            if callable(get_batch):
+                assets_by_id = cast(
+                    dict[int, AssetRecord], get_batch(ids)
+                )
+            else:
+                assets_by_id = {}
+                for image_id in ids:
+                    record = context.repo.get_asset(image_id)
+                    if record is not None:
+                        assets_by_id[image_id] = record
+            for row in compatible:
+                asset_id = int(row.asset_id)
+                if asset_id in excluded:
+                    continue
+                asset = assets_by_id.get(asset_id)
+                if (
+                    asset is None
+                    or asset.media_type != "image"
+                    or asset.status != "approved"
+                ):
+                    continue
+                if not _labels_satisfied(asset.labels, required_labels):
+                    continue
+                raw_vector = _decode_vector(row.vector)
+                if len(raw_vector) != len(query_vector):
+                    continue
+                vector = _normalize_values(raw_vector)
+                if not vector:
+                    continue
+                score = sum(
+                    left * right
+                    for left, right in zip(
+                        query_vector, vector, strict=True
+                    )
+                )
+                if score <= 0.0:
+                    continue
+                scored.append((float(score), asset_id, asset))
+    if scored:
+        return _image_result_dicts(scored, int(limit))
+
+    query_tokens = {
+        token
+        for token in re.findall(r"[a-z0-9]+", query.casefold())
+        if token
+    }
+    if not query_tokens:
+        return []
+    search_text_fn = getattr(context.repo, "search_assets_by_text", None)
+    if callable(search_text_fn):
+        raw_candidates = search_text_fn(
+            query,
+            media_type="image",
+            status="approved",
+            tags=tag_filter,
+            limit=100000,
+        )
+        candidates = list(cast(Sequence[AssetRecord], raw_candidates))
+    else:
+        candidates = context.repo.list_assets(
+            status="approved",
+            media_type="image",
+            tags=tag_filter,
+            limit=100000,
+        )
+    for asset in candidates:
+        if asset.media_type != "image" or asset.status != "approved":
+            continue
+        if int(asset.id) in excluded:
+            continue
+        if not _labels_satisfied(asset.labels, required_labels):
+            continue
+        searchable = (
+            f"{asset.title} {asset.description} {' '.join(asset.tags)}"
+        ).casefold()
+        field_tokens = set(re.findall(r"[a-z0-9]+", searchable))
+        overlap = len(query_tokens & field_tokens)
+        if overlap <= 0:
+            continue
+        scored.append(
+            (overlap / len(query_tokens), int(asset.id), asset)
+        )
+    return _image_result_dicts(scored, int(limit))
+
+
+def search_all_resources(
+    query: str,
+    labels: list[str] | None = None,
+    limit_per_type: int = 5,
+) -> dict[str, object]:
+    """Busca separadamente vídeos, imagens, SFX e músicas aprovados."""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query de busca não pode ser vazia")
+    if int(limit_per_type) < 0:
+        raise ValueError("limit_per_type deve ser >= 0")
+    limit = int(limit_per_type)
+    return {
+        "videos": search_broll(
+            query, labels=labels, limit=limit
+        ),
+        "images": search_images(
+            query, labels=labels, limit=limit
+        ),
+        "sfx": search_sfx(query, labels=labels, limit=limit),
+        "music": search_music(query, labels=labels, limit=limit),
+    }
 
 
 def mark_sfx_used(asset_id: int) -> dict[str, object]:
@@ -543,18 +818,33 @@ def ingest_sfx(
     context = _resolve_context()
     assert context.sfx_pipeline is not None
     tags = list(extra_tags or [])
-    if str(source).startswith(("http://", "https://")):
+    source_text = str(source)
+    if source_text.startswith(("http://", "https://")):
+        path_stem = Path(urlparse(source_text).path).stem
+        inferred = infer_smart_tags(
+            media_type="sfx",
+            title=path_stem,
+            source_url=source_text,
+            extra_text=path_stem,
+        )
+        tags = list(dict.fromkeys([*tags, *inferred]))
         record = context.sfx_pipeline.ingest_url(
-            str(source), extra_tags=tags, auto_approve=bool(auto_approve)
+            source_text, extra_tags=tags, auto_approve=bool(auto_approve)
         )
         return _asset_to_dict(record)
-    source_path = Path(str(source))
+    source_path = Path(source_text)
     if source_path.is_dir():
         report = context.sfx_pipeline.ingest_folder(
             source_path, extra_tags=tags, auto_approve=bool(auto_approve)
         )
         return _report_to_dict(report)
     if source_path.is_file():
+        inferred = infer_smart_tags(
+            media_type="sfx",
+            title=source_path.stem,
+            extra_text=source_path.stem,
+        )
+        tags = list(dict.fromkeys([*tags, *inferred]))
         record = context.sfx_pipeline.ingest_file(
             source_path, extra_tags=tags, auto_approve=bool(auto_approve)
         )
@@ -624,26 +914,28 @@ def search_music(
     exclude_ids: list[int] | None = None,
     min_duration_sec: float | None = None,
     max_duration_sec: float | None = None,
+    labels: list[str] | None = None,
 ) -> list[dict[str, object]]:
     """Busca músicas de fundo aprovadas (com filtro opcional de BPM)."""
     context = _resolve_context()
+    effective_limit = _effective_query_limit(int(limit), labels)
     hits = context.search_engine.search_music(
         query,
         tags=tags,
         prefer_tags=prefer_tags,
         min_bpm=min_bpm,
         max_bpm=max_bpm,
-        limit=limit,
+        limit=effective_limit,
         exclude_ids=exclude_ids,
         min_duration_sec=min_duration_sec,
         max_duration_sec=max_duration_sec,
     )
-    results: list[dict[str, object]] = []
-    for hit in list(hits):
-        mapped = _hit_to_dict(hit)
-        if mapped is not None:
-            results.append(mapped)
-    return results
+    return _map_hits(
+        list(hits),
+        limit=int(limit),
+        labels=labels,
+        repo_obj=context.repo,
+    )
 
 
 def mark_music_used(asset_id: int) -> dict[str, object]:
@@ -668,23 +960,333 @@ def ingest_music(
     context = _resolve_context()
     assert context.music_pipeline is not None
     tags = list(extra_tags or [])
-    if str(source).startswith(("http://", "https://")):
+    source_text = str(source)
+    if source_text.startswith(("http://", "https://")):
+        path_stem = Path(urlparse(source_text).path).stem
+        inferred = infer_smart_tags(
+            media_type="music",
+            title=path_stem,
+            source_url=source_text,
+            extra_text=path_stem,
+        )
+        tags = list(dict.fromkeys([*tags, *inferred]))
         record = context.music_pipeline.ingest_url(
-            str(source), extra_tags=tags, auto_approve=bool(auto_approve)
+            source_text, extra_tags=tags, auto_approve=bool(auto_approve)
         )
         return _asset_to_dict(record)
-    source_path = Path(str(source))
+    source_path = Path(source_text)
     if source_path.is_dir():
         report = context.music_pipeline.ingest_folder(
             source_path, extra_tags=tags, auto_approve=bool(auto_approve)
         )
         return _report_to_dict(report)
     if source_path.is_file():
+        inferred = infer_smart_tags(
+            media_type="music",
+            title=source_path.stem,
+            extra_text=source_path.stem,
+        )
+        tags = list(dict.fromkeys([*tags, *inferred]))
         record = context.music_pipeline.ingest_file(
             source_path, extra_tags=tags, auto_approve=bool(auto_approve)
         )
         return _asset_to_dict(record)
     raise FileNotFoundError(f"fonte de música não encontrada: {source}")
+
+
+def _mcp_image_suffix(source_url: str, content_type: str) -> str:
+    suffix = Path(urlparse(source_url).path).suffix.lower()
+    if suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+        return suffix
+    mime = content_type.split(";", 1)[0].strip().lower()
+    return {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+    }.get(mime, ".png")
+
+
+def ingest_image(
+    source: str,
+    extra_tags: list[str] | None = None,
+    labels: list[str] | None = None,
+    source_url: str | None = None,
+    generate_broll: bool = False,
+    auto_approve: bool = False,
+) -> dict[str, object]:
+    """Ingere imagem local ou URL como ``media_type='image'`` (preserva origem)."""
+    context = _resolve_context()
+    raw_source = str(source).strip()
+    if not raw_source:
+        raise ValueError("source não pode ser vazio")
+    validated_extra = [normalize_tag(tag) for tag in (extra_tags or [])]
+    cleaned_labels = _clean_labels(labels)
+    temp_dir: Path | None = None
+    try:
+        is_url = raw_source.startswith(("http://", "https://"))
+        if is_url:
+            tmp_root = Path(
+                context.settings.tmp_dir
+                or (Path(context.settings.data_dir) / "tmp")
+            )
+            tmp_root.mkdir(parents=True, exist_ok=True)
+            temp_dir = Path(
+                tempfile.mkdtemp(prefix="mcp-image-", dir=str(tmp_root))
+            )
+            with httpx.Client(
+                timeout=30.0, follow_redirects=True
+            ) as client:
+                response = client.get(raw_source)
+                response.raise_for_status()
+                content = response.content
+            if len(content) > 50 * 1024 * 1024:
+                raise ValueError("imagem excede 50 MB")
+            suffix = _mcp_image_suffix(
+                raw_source, response.headers.get("content-type", "")
+            )
+            input_path = temp_dir / f"source{suffix}"
+            write_bytes_atomic(input_path, content)
+            resolved_title = (
+                Path(urlparse(raw_source).path).stem or "image"
+            )
+        else:
+            input_path = Path(raw_source)
+            if not input_path.exists():
+                raise FileNotFoundError(
+                    f"imagem não encontrada: {raw_source}"
+                )
+            resolved_title = input_path.stem or "image"
+        try:
+            with Image.open(input_path) as probe:
+                width = int(probe.size[0])
+                height = int(probe.size[1])
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            raise ValueError(
+                f"imagem inválida: {raw_source}: {exc}"
+            ) from exc
+        resolved_source_url = (
+            str(source_url).strip() if source_url is not None else ""
+        )
+        if not resolved_source_url and is_url:
+            resolved_source_url = raw_source
+        inferred = infer_smart_tags(
+            media_type="image",
+            title=resolved_title,
+            source_url=resolved_source_url or None,
+            source_type="image",
+            file_path=input_path,
+            width=width,
+            height=height,
+        )
+        merged_tags = list(dict.fromkeys([*validated_extra, *inferred]))
+        records = context.pipeline.ingest_image_file(
+            input_path,
+            title=resolved_title,
+            extra_tags=merged_tags,
+            labels=cleaned_labels,
+            source_url=resolved_source_url or None,
+            auto_approve=bool(auto_approve),
+            generate_broll=bool(generate_broll),
+        )
+        if not records:
+            raise RuntimeError("ingest_image não retornou asset")
+        return _asset_to_dict(records[0])
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def generate_broll_from_image(
+    image_asset_id: int,
+    motion: str = "zoom_in",
+    duration_sec: float = 5.0,
+    extra_tags: list[str] | None = None,
+    auto_approve: bool = False,
+) -> dict[str, object]:
+    """Gera B-roll ``video`` filho de um asset ``image`` sem destruir o original."""
+    context = _resolve_context()
+    image_record = context.repo.get_asset(int(image_asset_id))
+    if image_record is None:
+        raise AssetNotFoundError(f"asset não encontrado: {image_asset_id}")
+    if image_record.media_type != "image":
+        raise ValueError(
+            f"asset {image_asset_id} não é imagem "
+            f"(media_type={image_record.media_type})"
+        )
+    if float(duration_sec) <= 0:
+        raise ValueError("duration_sec deve ser > 0")
+    validated_extra = [normalize_tag(tag) for tag in (extra_tags or [])]
+    inferred = infer_smart_tags(
+        media_type="video",
+        title=image_record.title,
+        source_url=image_record.source_url,
+        source_type="image",
+        file_path=Path("image_broll.mp4"),
+        width=int(image_record.width),
+        height=int(image_record.height),
+        duration_sec=float(duration_sec),
+    )
+    merged_tags = list(dict.fromkeys([*validated_extra, *inferred]))
+    record = context.pipeline.generate_broll_from_image(
+        int(image_asset_id),
+        motion=cast(KenBurnsMotion, motion),
+        duration_sec=float(duration_sec),
+        encoder=context.settings.video_encoder,
+        extra_tags=merged_tags,
+        auto_approve=bool(auto_approve),
+    )
+    return _asset_to_dict(record)
+
+
+def list_labels() -> list[dict[str, object]]:
+    """Lista Labels (pastas) cadastradas com contagem de assets."""
+    context = _resolve_context()
+    return [
+        label.model_dump(mode="json")
+        for label in context.repo.list_labels()
+    ]
+
+
+def assign_labels(asset_id: int, labels: list[str]) -> dict[str, object]:
+    """Atribui Labels (pastas) ao asset informado."""
+    context = _resolve_context()
+    record = context.repo.set_asset_labels(
+        int(asset_id), _clean_labels(labels)
+    )
+    return _asset_to_dict(record)
+
+
+def list_recipes() -> list[dict[str, object]]:
+    """Lista receitas built-in e customizadas."""
+    context = _resolve_context()
+    return [
+        recipe.model_dump(mode="json")
+        for recipe in list_all_recipes(context.repo.list_custom_recipes())
+    ]
+
+
+def list_html_templates() -> list[dict[str, object]]:
+    """Lista templates HTML gerenciados persistidos no banco."""
+    context = _resolve_context()
+    return [
+        record.model_dump(mode="json")
+        for record in context.repo.list_html_templates()
+    ]
+
+
+def _managed_template_payload_alpha(
+    payload: Mapping[str, object] | None,
+    sample_data: Mapping[str, object],
+) -> bool:
+    if payload is not None:
+        if bool(payload.get("alpha")):
+            return True
+        style_value: object = payload.get("style")
+    else:
+        if bool(sample_data.get("alpha")):
+            return True
+        style_value = sample_data.get("style")
+    if isinstance(style_value, Mapping):
+        if bool(style_value.get("alpha")):
+            return True
+        wallpaper = style_value.get("wallpaper")
+        if (
+            isinstance(wallpaper, Mapping)
+            and str(wallpaper.get("mode", "")) == "transparent"
+        ):
+            return True
+    return False
+
+
+def render_html_template_broll(
+    slug: str,
+    payload: dict[str, object] | None = None,
+    source_url: str = "",
+    duration_sec: float = 5.0,
+    extra_tags: list[str] | None = None,
+    labels: list[str] | None = None,
+    auto_approve: bool = False,
+) -> dict[str, object]:
+    """Renderiza um template HTML gerenciado como B-roll animado."""
+    context = _resolve_context()
+    if float(duration_sec) <= 0:
+        raise ValueError("duration_sec deve ser > 0")
+    template_record = context.repo.get_html_template(str(slug))
+    if template_record is None:
+        raise ValueError(f"template não encontrado: {slug!r}")
+    validated_extra = [normalize_tag(tag) for tag in (extra_tags or [])]
+    cleaned_labels = _clean_labels(labels)
+    alpha_effective = _managed_template_payload_alpha(
+        payload, template_record.sample_data
+    )
+    tmp_root = Path(
+        context.settings.tmp_dir
+        or (Path(context.settings.data_dir) / "tmp")
+    )
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(
+        tempfile.mkdtemp(prefix="mcp-template-", dir=str(tmp_root))
+    )
+    try:
+        suffix = (
+            f".{context.settings.default_alpha_format}"
+            if alpha_effective
+            else ".mp4"
+        )
+        temp_output = (
+            work_dir / f"template-{template_record.slug}{suffix}"
+        )
+        render_managed_template(
+            template_record,
+            temp_output,
+            payload=dict(payload) if payload is not None else None,
+            options=RenderOptions(
+                duration_sec=float(duration_sec),
+                fps=30,
+                alpha=alpha_effective,
+                alpha_format=context.settings.default_alpha_format,
+                encoder=context.settings.video_encoder,
+            ),
+            wallpapers_dir=_mcp_wallpapers_dir(context),
+        )
+        cleaned_source_url = str(source_url or "").strip()
+        uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
+        inferred = infer_smart_tags(
+            media_type="video",
+            title=template_record.name,
+            source_url=cleaned_source_url or None,
+            source_type="template",
+            file_path=temp_output,
+            width=1920,
+            height=1080,
+            has_alpha=alpha_effective,
+            duration_sec=float(duration_sec),
+        )
+        tags = list(
+            dict.fromkeys(
+                [
+                    *template_record.tags,
+                    uso_tag,
+                    *validated_extra,
+                    *inferred,
+                ]
+            )
+        )
+        record = context.pipeline._register_file(
+            temp_file=temp_output,
+            stem_hint=f"template_{template_record.slug}",
+            source_url=cleaned_source_url or None,
+            source_type="template",
+            title=template_record.name,
+            tags=tags,
+            labels=cleaned_labels,
+        )
+        if auto_approve and record.status != "approved":
+            record = context.repo.set_status(record.id, "approved")
+        return _asset_to_dict(record)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def get_library_stats() -> dict[str, object]:
@@ -785,6 +1387,9 @@ def ingest_urls(
     site_config: dict[str, object] | None = None,
     slice_long_videos: bool = False,
     clips_per_video: int = 5,
+    recipe: str | None = None,
+    url_recipes: dict[str, str] | None = None,
+    labels: list[str] | None = None,
 ) -> dict[str, object]:
     """Ingere URLs (X, YouTube/Facebook, sites) para o inbox via pipeline."""
     context = _resolve_context()
@@ -793,6 +1398,47 @@ def ingest_urls(
         if site_config is not None
         else None
     )
+    cleaned_labels = _clean_labels(labels)
+    if url_recipes:
+        ingest_one = getattr(context.pipeline, "ingest_url", None)
+        if callable(ingest_one):
+            report = BatchIngestReport()
+            for raw_url in list(urls):
+                url = str(raw_url)
+                effective_recipe = url_recipes.get(url) or recipe
+                try:
+                    records = cast(
+                        list[Any],
+                        ingest_one(
+                            url,
+                            extra_tags=list(extra_tags or []),
+                            alpha=bool(alpha),
+                            site_config=resolved_site_config,
+                            slice_long_videos=bool(slice_long_videos),
+                            clips_per_video=int(clips_per_video),
+                            labels=cleaned_labels,
+                            recipe=effective_recipe,
+                        ),
+                    )
+                    report.created.extend(records)
+                except Exception as exc:
+                    report.errors.append(
+                        (url, type(exc).__name__, str(exc))
+                    )
+            return _report_to_dict(report)
+        batch_fn = cast(Any, context.pipeline.ingest_urls_batch)
+        report = batch_fn(
+            list(urls),
+            extra_tags=list(extra_tags or []),
+            alpha=bool(alpha),
+            site_config=resolved_site_config,
+            slice_long_videos=bool(slice_long_videos),
+            clips_per_video=int(clips_per_video),
+            labels=cleaned_labels,
+            recipe=recipe,
+            url_recipes=url_recipes,
+        )
+        return _report_to_dict(report)
     report = context.pipeline.ingest_urls_batch(
         list(urls),
         extra_tags=list(extra_tags or []),
@@ -800,6 +1446,8 @@ def ingest_urls(
         site_config=resolved_site_config,
         slice_long_videos=bool(slice_long_videos),
         clips_per_video=int(clips_per_video),
+        labels=cleaned_labels,
+        recipe=recipe,
     )
     return _report_to_dict(report)
 
@@ -1138,6 +1786,8 @@ for _tool_fn in (
     search_broll_batch,
     match_script_brolls,
     search_sfx,
+    search_images,
+    search_all_resources,
     mark_sfx_used,
     ingest_sfx,
     export_timeline_fcpxml,
@@ -1147,6 +1797,13 @@ for _tool_fn in (
     search_music,
     mark_music_used,
     ingest_music,
+    ingest_image,
+    generate_broll_from_image,
+    list_labels,
+    assign_labels,
+    list_recipes,
+    list_html_templates,
+    render_html_template_broll,
     get_library_stats,
     health_check,
     mark_broll_used,
@@ -1173,22 +1830,28 @@ run_server = run_mcp_server
 
 __all__ = [
     "apply_wallpaper_to_broll",
+    "assign_labels",
     "call_guarded",
     "cancel_job",
     "configure_mcp",
     "export_debug_logs",
     "export_timeline_fcpxml",
     "extract_news_brief_metadata",
+    "generate_broll_from_image",
     "generate_card_broll",
     "get_library_stats",
     "group_urls",
     "health_check",
+    "ingest_image",
     "ingest_music",
     "ingest_sfx",
     "ingest_urls",
     "job_manager",
     "list_card_types_and_effects",
     "list_entities",
+    "list_html_templates",
+    "list_labels",
+    "list_recipes",
     "mark_broll_used",
     "mark_music_used",
     "mark_sfx_used",
@@ -1196,11 +1859,14 @@ __all__ = [
     "match_script_brolls",
     "mcp",
     "preview_card_broll",
+    "render_html_template_broll",
     "repo",
     "run_mcp_server",
+    "search_all_resources",
     "search_broll",
     "search_broll_batch",
     "search_engine",
+    "search_images",
     "search_music",
     "search_sfx",
     "settings",

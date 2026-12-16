@@ -24,6 +24,7 @@ from broll_factory.media.audio import (
 from broll_factory.media.ffmpeg import compute_sha256
 from broll_factory.media.sfx_synth import SFX_PRESETS, synthesize_sfx
 from broll_factory.pipeline.ingest import BatchIngestReport
+from broll_factory.pipeline.tagging import infer_smart_tags
 from broll_factory.search.embedder import Embedder, SemanticSearchEngine
 
 _TAG_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -129,6 +130,16 @@ class SfxIngestPipeline:
             )
             thumb_path = thumb_root / f"{stem}.png"
             generate_waveform_png(final_path, thumb_path)
+            inferred = infer_smart_tags(
+                media_type="sfx",
+                title=resolved_title,
+                description=description,
+                source_url=source_url,
+                source_type="sfx",
+                file_path=final_path,
+                duration_sec=float(info.duration_sec),
+            )
+            tags = _merged_sfx_tags([*mandatory, *inferred], list(extra_tags))
             payload = AssetCreate(
                 file_path=final_path,
                 sha256=sha256,
