@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import json
 from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 try:
     from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]
@@ -22,8 +24,20 @@ from broll_factory.db import (
     DuplicateAssetError,
 )
 from broll_factory.doctor import run_doctor
+from broll_factory.io_utils import write_bytes_atomic
+from broll_factory.logging_utils import (
+    ExportFormat,
+    LogLevel,
+    configure_log_store,
+    get_log_store,
+)
 from broll_factory.pipeline.export import export_match_plan_fcpxml
-from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
+from broll_factory.pipeline.ingest import (
+    BatchIngestReport,
+    IngestPipeline,
+    group_urls_for_ingest,
+)
+from broll_factory.pipeline.jobs import JobManager
 from broll_factory.pipeline.matcher import (
     attach_music_tracks,
     attach_sfx_suggestions,
@@ -49,6 +63,7 @@ pipeline: IngestPipeline | None = None
 embedder: Embedder | None = None
 sfx_pipeline: SfxIngestPipeline | None = None
 music_pipeline: MusicIngestPipeline | None = None
+job_manager: JobManager | None = None
 
 
 class _Context:
@@ -60,6 +75,7 @@ class _Context:
         resolved_pipeline: IngestPipeline,
         resolved_sfx_pipeline: SfxIngestPipeline | None = None,
         resolved_music_pipeline: MusicIngestPipeline | None = None,
+        resolved_job_manager: JobManager | None = None,
     ) -> None:
         self.settings = resolved_settings
         self.repo = resolved_repo
@@ -67,6 +83,7 @@ class _Context:
         self.pipeline = resolved_pipeline
         self.sfx_pipeline = resolved_sfx_pipeline
         self.music_pipeline = resolved_music_pipeline
+        self.job_manager = resolved_job_manager
 
 
 def configure_mcp(
@@ -77,8 +94,10 @@ def configure_mcp(
     embedder: Embedder | None = None,
     sfx_pipeline: SfxIngestPipeline | None = None,
     music_pipeline: MusicIngestPipeline | None = None,
+    job_manager: JobManager | None = None,
 ) -> _Context:
     """Configura as dependências globais usadas pelas tools (injeção de teste)."""
+    previous_job_manager = globals().get("job_manager")
     globals()["settings"] = settings
     globals()["repo"] = repo
     globals()["search_engine"] = search_engine
@@ -86,11 +105,16 @@ def configure_mcp(
     globals()["embedder"] = embedder
     globals()["sfx_pipeline"] = sfx_pipeline
     globals()["music_pipeline"] = music_pipeline
+    globals()["job_manager"] = job_manager
+    if previous_job_manager is not None and previous_job_manager is not job_manager:
+        with contextlib.suppress(Exception):
+            previous_job_manager.shutdown(wait=False)
     return _resolve_context()
 
 
 def _resolve_context() -> _Context:
-    global settings, repo, search_engine, pipeline, embedder, sfx_pipeline, music_pipeline
+    global settings, repo, search_engine, pipeline, embedder
+    global sfx_pipeline, music_pipeline, job_manager
     resolved_settings = settings if settings is not None else Settings()
     resolved_settings.ensure_dirs()
     resolved_repo = repo if repo is not None else AssetRepository(resolved_settings)
@@ -121,6 +145,11 @@ def _resolve_context() -> _Context:
         if music_pipeline is not None
         else MusicIngestPipeline(resolved_settings, resolved_repo, resolved_embedder)
     )
+    resolved_job_manager = (
+        job_manager
+        if job_manager is not None
+        else JobManager(resolved_pipeline, resolved_sfx_pipeline)
+    )
     settings = resolved_settings
     repo = resolved_repo
     search_engine = resolved_engine
@@ -128,6 +157,7 @@ def _resolve_context() -> _Context:
     embedder = resolved_embedder
     sfx_pipeline = resolved_sfx_pipeline
     music_pipeline = resolved_music_pipeline
+    job_manager = resolved_job_manager
     return _Context(
         resolved_settings,
         resolved_repo,
@@ -135,6 +165,7 @@ def _resolve_context() -> _Context:
         resolved_pipeline,
         resolved_sfx_pipeline,
         resolved_music_pipeline,
+        resolved_job_manager,
     )
 
 
@@ -752,6 +783,79 @@ def ingest_urls(
     return _report_to_dict(report)
 
 
+def group_urls(
+    urls: list[str],
+    site_config: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Agrupa URLs por tipo e prevê criação/reúso/dedupe (sem baixar nada)."""
+    context = _resolve_context()
+    resolved_site_config = (
+        SiteRenderConfig.model_validate(site_config)
+        if isinstance(site_config, dict)
+        else None
+    )
+    plan = group_urls_for_ingest(
+        list(urls), repo=context.repo, site_config=resolved_site_config
+    )
+    return plan.model_dump(mode="json")
+
+
+def cancel_job(job_id: str) -> dict[str, object] | None:
+    """Cancela um job (queued imediato; running cooperativo). None se inexistente."""
+    context = _resolve_context()
+    manager = context.job_manager
+    if manager is None:
+        raise RuntimeError("job_manager não configurado no contexto MCP")
+    record = manager.cancel_job(str(job_id))
+    return record.model_dump(mode="json") if record is not None else None
+
+
+def export_debug_logs(
+    output_path: str,
+    fmt: Literal["zip", "jsonl", "txt"] = "zip",
+    job_id: str | None = None,
+    level: str | None = None,
+) -> dict[str, object]:
+    """Exporta logs de debug (segredos redigidos) para ``output_path`` atomicamente."""
+    normalized_fmt = str(fmt).strip().lower()
+    if normalized_fmt not in ("zip", "jsonl", "txt"):
+        raise ValueError(f"formato não suportado: {fmt!r} (use zip, jsonl ou txt)")
+    normalized_level: LogLevel | None = None
+    if level is not None and str(level).strip():
+        candidate = str(level).strip().upper()
+        if candidate not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+            raise ValueError(f"level inválido: {level!r}")
+        normalized_level = cast(LogLevel, candidate)
+    context = _resolve_context()
+    store = get_log_store() or configure_log_store(context.settings)
+    entry_count = len(
+        store.query(level=normalized_level, job_id=job_id, limit=1_000_000)
+    )
+    extra_files: dict[str, bytes] = {}
+    if normalized_fmt == "zip":
+        extra_files["stats.json"] = json.dumps(
+            context.repo.get_stats().model_dump(mode="json"), ensure_ascii=False
+        ).encode("utf-8")
+        extra_files["doctor.json"] = json.dumps(
+            run_doctor(context.settings).model_dump(mode="json"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    payload, _media_type, _filename = store.export_bytes(
+        cast(ExportFormat, normalized_fmt),
+        job_id=job_id,
+        level=normalized_level,
+        extra_files=extra_files,
+    )
+    destination = Path(output_path)
+    write_bytes_atomic(destination, payload)
+    return {
+        "output_path": str(destination),
+        "format": normalized_fmt,
+        "size_bytes": int(len(payload)),
+        "entry_count": int(entry_count),
+    }
+
+
 def list_entities() -> list[str]:
     """Lista as entidades (tags ``ent:``) presentes no banco, ordenadas."""
     context = _resolve_context()
@@ -788,6 +892,9 @@ for _tool_fn in (
     mark_broll_used,
     ingest_urls,
     list_entities,
+    group_urls,
+    cancel_job,
+    export_debug_logs,
 ):
     mcp.tool()(tool_guard(_tool_fn))
 del _tool_fn
@@ -804,13 +911,17 @@ run_server = run_mcp_server
 
 __all__ = [
     "call_guarded",
+    "cancel_job",
     "configure_mcp",
+    "export_debug_logs",
     "export_timeline_fcpxml",
     "get_library_stats",
+    "group_urls",
     "health_check",
     "ingest_music",
     "ingest_sfx",
     "ingest_urls",
+    "job_manager",
     "list_entities",
     "mark_broll_used",
     "mark_music_used",

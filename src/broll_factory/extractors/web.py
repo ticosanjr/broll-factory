@@ -7,6 +7,8 @@ import contextlib
 import io
 import json
 import re
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -16,13 +18,16 @@ import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
+from broll_factory.cancellation import OperationCancelledError, check_cancelled
 from broll_factory.config import Settings
 from broll_factory.extractors.web_utils import (
+    canonicalize_url,
     detect_block_reason,
     infer_locale_from_url,
     parse_text_fragment,
 )
 from broll_factory.http_utils import build_http_client, request_with_retry
+from broll_factory.logging_utils import log_event
 
 _MAX_HEIGHT_PX = 8000
 _VIEWPORT_WIDTH = 1920
@@ -359,9 +364,21 @@ def _detect_block_on_page(page: Any, status_code: int | None) -> str | None:
     return detect_block_reason(status_code, title, str(body_text or ""))
 
 
+def _safe_canonical(url: str) -> str:
+    try:
+        return canonicalize_url(url)
+    except ValueError:
+        return str(url)
+
+
 def _navigate_and_verify(
-    page: Any, url: str, timeout_ms: int, challenge_wait_sec: float
+    page: Any,
+    url: str,
+    timeout_ms: int,
+    challenge_wait_sec: float,
+    cancel_event: threading.Event | None = None,
 ) -> int | None:
+    check_cancelled(cancel_event, "web_navigate")
     response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
     status_code = int(response.status) if response is not None else None
     with contextlib.suppress(Exception):
@@ -369,6 +386,7 @@ def _navigate_and_verify(
     reason = _detect_block_on_page(page, status_code)
     waited = 0.0
     while reason is not None and waited < float(challenge_wait_sec):
+        check_cancelled(cancel_event, "web_challenge_wait")
         page.wait_for_timeout(1000)
         waited += 1.0
         reason = _detect_block_on_page(page, status_code)
@@ -606,6 +624,7 @@ def capture_website(
     highlight_text: str | None = None,
     locale: str | None = None,
     session: WebSessionConfig | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> WebCaptureResult:
     """Captura um site (tela cheia ou janela do destaque), ocultando banners."""
     target_url = _validate_http_url(url)
@@ -621,6 +640,18 @@ def capture_website(
     destination_dir = Path(output_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
     screenshot_path = destination_dir / f"{_slug_for_url(base_url)}.png"
+    check_cancelled(cancel_event, "web_capture_start")
+    started_at = time.monotonic()
+    log_event(
+        "INFO",
+        "web",
+        "web_capture_start",
+        f"captura de {base_url}",
+        url=base_url,
+        canonical_url=_safe_canonical(base_url),
+        stage="web_capture",
+        details={"extract_images": bool(extract_images)},
+    )
 
     try:
         from playwright.sync_api import Error as PlaywrightError
@@ -643,6 +674,7 @@ def capture_website(
                     base_url,
                     timeout_ms,
                     resolved_session.challenge_wait_sec,
+                    cancel_event,
                 )
                 page.add_style_tag(content=_HIDE_CSS)
                 _warmup_lazy_images(page)
@@ -653,6 +685,22 @@ def capture_website(
                     highlight_info = _apply_passage_highlight(
                         page, effective_highlight
                     )
+                    found_word = (
+                        "encontrado" if highlight_info.get("found") else "não encontrado"
+                    )
+                    log_event(
+                        "DEBUG",
+                        "web",
+                        "web_passage_highlight",
+                        f"destaque {found_word}",
+                        url=base_url,
+                        canonical_url=_safe_canonical(base_url),
+                        stage="web_highlight",
+                        details={
+                            "highlight_found": bool(highlight_info.get("found")),
+                            "highlight_text": str(effective_highlight),
+                        },
+                    )
                 page_height = _page_height(page)
                 clip_y = 0
                 if page_height > _MAX_HEIGHT_PX and highlight_info.get("found"):
@@ -660,6 +708,31 @@ def capture_website(
                         float(highlight_info.get("top") or 0) - _VIEWPORT_HEIGHT * 0.25
                     )
                 _take_screenshot(page, screenshot_path, page_height, clip_y)
+    except OperationCancelledError:
+        log_event(
+            "WARNING",
+            "web",
+            "web_capture_cancelled",
+            f"captura cancelada: {base_url}",
+            url=base_url,
+            canonical_url=_safe_canonical(base_url),
+            stage="web_capture",
+            duration_ms=(time.monotonic() - started_at) * 1000.0,
+        )
+        raise
+    except WebBlockedError as exc:
+        log_event(
+            "WARNING",
+            "web",
+            "web_capture_blocked",
+            f"página bloqueada ({exc.reason}): {base_url}",
+            url=base_url,
+            canonical_url=_safe_canonical(base_url),
+            stage="web_capture",
+            duration_ms=(time.monotonic() - started_at) * 1000.0,
+            details={"reason": exc.reason},
+        )
+        raise
     except WebCaptureError:
         raise
     except PlaywrightError as exc:
@@ -674,6 +747,17 @@ def capture_website(
             max_images=max_images,
         )
     start_pct, end_pct = _recommended_window(highlight_info)
+    log_event(
+        "INFO",
+        "web",
+        "web_capture_ok",
+        f"captura concluída: {base_url}",
+        url=base_url,
+        canonical_url=_safe_canonical(base_url),
+        stage="web_capture",
+        duration_ms=(time.monotonic() - started_at) * 1000.0,
+        details={"highlight_found": bool(highlight_info.get("found"))},
+    )
     return WebCaptureResult(
         url=target_url,
         title=title,
@@ -695,6 +779,7 @@ def capture_website_passages(
     timeout_ms: int = 25000,
     locale: str | None = None,
     session: WebSessionConfig | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[WebCaptureResult]:
     """Abre ``base_url`` uma vez e gera 1 screenshot por passagem, na ordem."""
     target_url = _validate_http_url(url)
@@ -707,6 +792,18 @@ def capture_website_passages(
     destination_dir = Path(output_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
     slug = _slug_for_url(base_url)
+    check_cancelled(cancel_event, "web_capture_start")
+    started_at = time.monotonic()
+    log_event(
+        "INFO",
+        "web",
+        "web_capture_start",
+        f"captura de {len(passages)} passagem(ns): {base_url}",
+        url=base_url,
+        canonical_url=_safe_canonical(base_url),
+        stage="web_capture",
+        details={"passages": int(len(passages))},
+    )
 
     try:
         from playwright.sync_api import Error as PlaywrightError
@@ -727,12 +824,14 @@ def capture_website_passages(
                     base_url,
                     timeout_ms,
                     resolved_session.challenge_wait_sec,
+                    cancel_event,
                 )
                 page.add_style_tag(content=_HIDE_CSS)
                 _warmup_lazy_images(page)
                 title = str(page.title() or "")
                 page_height = _page_height(page)
                 for index, passage in enumerate(passages, start=1):
+                    check_cancelled(cancel_event, "web_passage")
                     effective_highlight = (
                         passage if passage is not None else fragment_text
                     )
@@ -740,6 +839,27 @@ def capture_website_passages(
                     if effective_highlight:
                         highlight_info = _apply_passage_highlight(
                             page, effective_highlight
+                        )
+                        found_word = (
+                            "encontrado"
+                            if highlight_info.get("found")
+                            else "não encontrado"
+                        )
+                        log_event(
+                            "DEBUG",
+                            "web",
+                            "web_passage_highlight",
+                            f"passagem {index}: destaque {found_word}",
+                            url=base_url,
+                            canonical_url=_safe_canonical(base_url),
+                            stage="web_highlight",
+                            details={
+                                "passage_index": int(index),
+                                "highlight_found": bool(
+                                    highlight_info.get("found")
+                                ),
+                                "highlight_text": str(effective_highlight),
+                            },
                         )
                     clip_y = 0
                     if page_height > _MAX_HEIGHT_PX and highlight_info.get("found"):
@@ -765,10 +885,47 @@ def capture_website_passages(
                             ),
                         )
                     )
+    except OperationCancelledError:
+        log_event(
+            "WARNING",
+            "web",
+            "web_capture_cancelled",
+            f"captura cancelada: {base_url}",
+            url=base_url,
+            canonical_url=_safe_canonical(base_url),
+            stage="web_capture",
+            duration_ms=(time.monotonic() - started_at) * 1000.0,
+            details={"passages_completed": int(len(results))},
+        )
+        raise
+    except WebBlockedError as exc:
+        log_event(
+            "WARNING",
+            "web",
+            "web_capture_blocked",
+            f"página bloqueada ({exc.reason}): {base_url}",
+            url=base_url,
+            canonical_url=_safe_canonical(base_url),
+            stage="web_capture",
+            duration_ms=(time.monotonic() - started_at) * 1000.0,
+            details={"reason": exc.reason},
+        )
+        raise
     except WebCaptureError:
         raise
     except PlaywrightError as exc:
         raise WebCaptureError(f"falha ao capturar {target_url}: {exc}") from exc
+    log_event(
+        "INFO",
+        "web",
+        "web_capture_ok",
+        f"captura de {len(results)} passagem(ns) concluída: {base_url}",
+        url=base_url,
+        canonical_url=_safe_canonical(base_url),
+        stage="web_capture",
+        duration_ms=(time.monotonic() - started_at) * 1000.0,
+        details={"passages": int(len(results))},
+    )
     return results
 
 

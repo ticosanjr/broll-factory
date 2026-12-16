@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import re
 import shutil
 import tempfile
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -14,6 +16,7 @@ from urllib.parse import urlparse
 import numpy as np
 from pydantic import BaseModel, Field
 
+from broll_factory.cancellation import OperationCancelledError, check_cancelled
 from broll_factory.config import Settings
 from broll_factory.db import (
     AssetCreate,
@@ -37,9 +40,15 @@ from broll_factory.extractors.web import (
     capture_website,
     capture_website_passages,
 )
-from broll_factory.extractors.web_utils import decode_data_uri_to_file, parse_text_fragment
+from broll_factory.extractors.web_utils import (
+    canonicalize_url,
+    decode_data_uri_to_file,
+    normalize_anchor_key,
+    parse_text_fragment,
+)
 from broll_factory.http_utils import build_http_client, clean_source_url, download_with_limit
 from broll_factory.io_utils import move_atomic
+from broll_factory.logging_utils import log_event
 from broll_factory.media.ffmpeg import (
     FitMode,
     KenBurnsMotion,
@@ -51,8 +60,10 @@ from broll_factory.media.ffmpeg import (
 )
 from broll_factory.media.quality import compute_dhash, hamming_distance
 from broll_factory.render.renderer import (
+    ELEGANT_SITE_PRESETS,
     RenderOptions,
     Site3DPayload,
+    SiteCameraPreset,
     SiteRenderConfig,
     TweetCardPayload,
     render_site_3d,
@@ -110,6 +121,184 @@ def classify_url(url: str) -> UrlKind:
     return "website"
 
 
+UrlPlanAction = Literal["create", "reuse_db", "dedup_batch", "invalid"]
+
+_GROUP_ORDER: tuple[tuple[str, str], ...] = (
+    ("video", "Vídeos (YouTube / Facebook)"),
+    ("website", "Sites & Artigos"),
+    ("tweet", "Tweets (X)"),
+    ("image", "Imagens Diretas"),
+    ("data_video", "Vídeos Embutidos"),
+    ("data_image", "Imagens Embutidas"),
+    ("invalid", "Links Inválidos"),
+)
+
+
+class UrlGroupItem(BaseModel):
+    """Decisão planejada para uma URL dentro de um lote."""
+
+    index: int
+    raw_url: str
+    kind: str
+    canonical_url: str = ""
+    highlight_text: str | None = None
+    anchor_key: str = ""
+    host: str = ""
+    action: UrlPlanAction
+    existing_asset_id: int | None = None
+    reason: str = ""
+
+
+class UrlGroupBucket(BaseModel):
+    """Grupo de URLs do mesmo tipo com contagens do plano."""
+
+    kind: str
+    label: str
+    total: int = 0
+    to_create: int = 0
+    to_reuse: int = 0
+    dedup_in_batch: int = 0
+    items: list[UrlGroupItem] = Field(default_factory=list)
+
+
+class UrlGroupingPlan(BaseModel):
+    """Plano completo de agrupamento/deduplicação de um lote de URLs."""
+
+    total_urls: int
+    to_create: int = 0
+    to_reuse_db: int = 0
+    dedup_in_batch: int = 0
+    invalid_count: int = 0
+    unique_web_pages: int = 0
+    is_static_anchored_mode: bool = False
+    groups: list[UrlGroupBucket] = Field(default_factory=list)
+
+
+def is_static_site_mode(site_config: SiteRenderConfig) -> bool:
+    """True quando o site é gerado estático (sem animação ou preset estático/plano)."""
+    return not site_config.animated or site_config.camera_preset in ("static", "flat")
+
+
+def _safe_canonical(raw_url: str) -> str:
+    try:
+        return canonicalize_url(raw_url)
+    except ValueError:
+        return str(raw_url).strip()
+
+
+def _resolve_auto_rotate_preset(canonical_url: str) -> SiteCameraPreset:
+    digest = hashlib.sha256(str(canonical_url).encode("utf-8")).digest()
+    index = int.from_bytes(digest[:4], "big") % len(ELEGANT_SITE_PRESETS)
+    return ELEGANT_SITE_PRESETS[index]
+
+
+def _plan_dedup_key(
+    kind: str, canonical_url: str, anchor_key: str, *, static_anchored: bool
+) -> tuple[str, str, str]:
+    return (kind, canonical_url, anchor_key if static_anchored else "")
+
+
+def group_urls_for_ingest(
+    urls: Sequence[str],
+    repo: AssetRepository | None = None,
+    site_config: SiteRenderConfig | None = None,
+) -> UrlGroupingPlan:
+    """Agrupa URLs por tipo e prevê criação/reúso/dedupe conforme a regra v0.9."""
+    config = site_config if site_config is not None else SiteRenderConfig()
+    static_mode = is_static_site_mode(config)
+    buckets: dict[str, UrlGroupBucket] = {
+        kind: UrlGroupBucket(kind=kind, label=label) for kind, label in _GROUP_ORDER
+    }
+    seen_keys: dict[tuple[str, str, str], int | None] = {}
+    web_pages: set[str] = set()
+    url_list = [str(url) for url in urls]
+    for index, raw_url in enumerate(url_list):
+        try:
+            kind: str = classify_url(raw_url)
+        except ValueError:
+            item = UrlGroupItem(
+                index=index,
+                raw_url=raw_url,
+                kind="invalid",
+                host=urlparse(raw_url).hostname or "",
+                action="invalid",
+                reason="URL/data URI inválida",
+            )
+            bucket = buckets["invalid"]
+            bucket.total += 1
+            bucket.items.append(item)
+            continue
+        canonical_url = _safe_canonical(raw_url)
+        highlight_text: str | None = None
+        anchor_key = ""
+        if kind == "website":
+            _base_url, highlight_text = parse_text_fragment(raw_url)
+            if config.enable_highlight:
+                anchor_key = normalize_anchor_key(highlight_text)
+            if canonical_url:
+                web_pages.add(canonical_url)
+        static_anchored = bool(kind == "website" and static_mode and anchor_key)
+        existing_id: int | None = None
+        if repo is not None and canonical_url:
+            existing = None
+            if static_anchored:
+                existing = repo.find_by_canonical_url(
+                    canonical_url, anchor_key=anchor_key
+                )
+            elif kind in ("website", "video", "tweet"):
+                existing = repo.find_by_canonical_url(
+                    canonical_url, anchor_key=None
+                )
+            if existing is not None:
+                existing_id = int(existing.id)
+        dedup_key = _plan_dedup_key(
+            kind, canonical_url, anchor_key, static_anchored=static_anchored
+        )
+        if existing_id is not None:
+            action: UrlPlanAction = "reuse_db"
+            reason = "página já gerada (canônica no banco)"
+        elif dedup_key in seen_keys:
+            action = "dedup_batch"
+            existing_id = seen_keys[dedup_key]
+            reason = "duplicada no lote (mesma página/âncora)"
+        else:
+            action = "create"
+            reason = "nova ingestão"
+            seen_keys[dedup_key] = None
+        item = UrlGroupItem(
+            index=index,
+            raw_url=raw_url,
+            kind=kind,
+            canonical_url=canonical_url,
+            highlight_text=highlight_text,
+            anchor_key=anchor_key,
+            host=urlparse(raw_url).hostname or "",
+            action=action,
+            existing_asset_id=existing_id,
+            reason=reason,
+        )
+        bucket = buckets[kind]
+        bucket.total += 1
+        if action == "create":
+            bucket.to_create += 1
+        elif action == "reuse_db":
+            bucket.to_reuse += 1
+        elif action == "dedup_batch":
+            bucket.dedup_in_batch += 1
+        bucket.items.append(item)
+    groups = [buckets[kind] for kind, _label in _GROUP_ORDER]
+    return UrlGroupingPlan(
+        total_urls=len(url_list),
+        to_create=sum(bucket.to_create for bucket in groups),
+        to_reuse_db=sum(bucket.to_reuse for bucket in groups),
+        dedup_in_batch=sum(bucket.dedup_in_batch for bucket in groups),
+        invalid_count=buckets["invalid"].total,
+        unique_web_pages=len(web_pages),
+        is_static_anchored_mode=static_mode,
+        groups=groups,
+    )
+
+
 def _slugify(value: str, fallback: str = "asset") -> str:
     slug = re.sub(r"[^A-Za-z0-9]+", "-", str(value)).strip("-").lower()
     return slug[:80] or fallback
@@ -147,7 +336,39 @@ class IngestPipeline:
         self.settings = settings
         self.repo = repo
         self.embedder = embedder
+        self._local = threading.local()
         self.settings.ensure_dirs()
+
+    # -- reúso (deduplicação por URL canônica) --------------------------------
+
+    def _reset_reused_ids(self) -> None:
+        self._local.reused_ids = []
+
+    def _mark_reused(self, record: AssetRecord) -> None:
+        current: list[int] = list(getattr(self._local, "reused_ids", []) or [])
+        if int(record.id) not in current:
+            current.append(int(record.id))
+        self._local.reused_ids = current
+
+    def last_reused_ids(self) -> list[int]:
+        """IDs reutilizados (sem nova captura/render) na última ingestão desta thread."""
+        return [int(item) for item in (getattr(self._local, "reused_ids", []) or [])]
+
+    def _reuse_record(
+        self, record: AssetRecord, canonical_url: str
+    ) -> list[AssetRecord]:
+        self._mark_reused(record)
+        log_event(
+            "INFO",
+            "ingest",
+            "ingest_reused",
+            f"reúso do asset {int(record.id)} ({canonical_url})",
+            url=record.source_url,
+            canonical_url=canonical_url,
+            stage="dedupe",
+            details={"asset_id": int(record.id)},
+        )
+        return [record]
 
     # -- registro ----------------------------------------------------------
 
@@ -198,6 +419,8 @@ class IngestPipeline:
         max_dhash_distance: int | None = None,
         creator: str = "",
         license: str = "local_curated",
+        canonical_url: str = "",
+        anchor_key: str = "",
     ) -> AssetRecord:
         source_temp = Path(temp_file)
         if not source_temp.exists():
@@ -255,6 +478,8 @@ class IngestPipeline:
             sha256=sha256,
             thumb_path=thumb_path,
             source_url=clean_source_url(source_url) or None,
+            canonical_url=str(canonical_url or ""),
+            anchor_key=str(anchor_key or ""),
             creator=creator,
             license=license,
             source_type=source_type,
@@ -303,8 +528,10 @@ class IngestPipeline:
         *,
         site_config: SiteRenderConfig,
         web_session: WebSessionConfig,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, WebCaptureResult | Exception]:
         """Captura cada ``base_url`` uma vez (1 carregamento para N passagens)."""
+        check_cancelled(cancel_event, "precapture_start")
         groups: dict[str, list[str]] = {}
         for raw_url in urls:
             original = str(raw_url)
@@ -318,6 +545,7 @@ class IngestPipeline:
             groups.setdefault(base_url, []).append(original)
         results: dict[str, WebCaptureResult | Exception] = {}
         for group_index, (base_url, originals) in enumerate(groups.items(), start=1):
+            check_cancelled(cancel_event, "precapture_group")
             passages = [parse_text_fragment(url)[1] for url in originals]
             capture_dir = Path(work_dir) / f"precapture-{group_index:02d}"
             try:
@@ -326,7 +554,10 @@ class IngestPipeline:
                     passages,
                     capture_dir,
                     session=web_session,
+                    cancel_event=cancel_event,
                 )
+            except OperationCancelledError:
+                raise
             except Exception as exc:
                 for original in originals:
                     results[original] = exc
@@ -347,7 +578,13 @@ class IngestPipeline:
         max_duplicate_sim: float | None = 0.95,
         max_dhash_distance: int | None = 6,
         fit_mode: FitMode = "auto",
+        cancel_event: threading.Event | None = None,
     ) -> list[AssetRecord]:
+        canonical_url = _safe_canonical(url)
+        existing = self.repo.find_by_canonical_url(canonical_url, anchor_key=None)
+        if existing is not None:
+            return self._reuse_record(existing, canonical_url)
+        check_cancelled(cancel_event, "tweet_fetch")
         provider = resolve_tweet_provider(self.settings)
         tweet: TweetData = provider.fetch(url)
         records: list[AssetRecord] = []
@@ -382,6 +619,7 @@ class IngestPipeline:
                     max_dhash_distance=max_dhash_distance,
                     creator=f"@{tweet.author_handle}" if tweet.author_handle else "",
                     license="social_embed",
+                    canonical_url=canonical_url,
                 )
             )
             if not alpha:
@@ -431,6 +669,7 @@ class IngestPipeline:
             max_dhash_distance=max_dhash_distance,
             creator=f"@{tweet.author_handle}" if tweet.author_handle else "",
             license="social_embed",
+            canonical_url=canonical_url,
         )
         records.append(record)
         return records
@@ -446,6 +685,7 @@ class IngestPipeline:
         max_dhash_distance: int | None = 6,
         site_config: SiteRenderConfig | None = None,
         web_session: WebSessionConfig | None = None,
+        cancel_event: threading.Event | None = None,
         *,
         _precaptured: WebCaptureResult | Exception | None = None,
     ) -> list[AssetRecord]:
@@ -455,6 +695,27 @@ class IngestPipeline:
         effective_highlight = (
             fragment_text if resolved_site_config.enable_highlight else None
         )
+        canonical_url = _safe_canonical(url)
+        static_mode = is_static_site_mode(resolved_site_config)
+        anchor_key = (
+            normalize_anchor_key(fragment_text)
+            if static_mode and resolved_site_config.enable_highlight
+            else ""
+        )
+        static_anchored = bool(anchor_key)
+        if static_anchored:
+            existing_exact = self.repo.find_by_canonical_url(
+                canonical_url, anchor_key=anchor_key
+            )
+            if existing_exact is not None:
+                return self._reuse_record(existing_exact, canonical_url)
+        else:
+            existing_page = self.repo.find_by_canonical_url(
+                canonical_url, anchor_key=None
+            )
+            if existing_page is not None:
+                return self._reuse_record(existing_page, canonical_url)
+        check_cancelled(cancel_event, "web_capture")
         if isinstance(_precaptured, Exception):
             raise _precaptured
         capture_dir = work_dir / "capture"
@@ -468,6 +729,7 @@ class IngestPipeline:
                 extract_images=True,
                 highlight_text=effective_highlight,
                 session=resolved_session,
+                cancel_event=cancel_event,
             )
         else:
             result = capture_website(
@@ -475,7 +737,19 @@ class IngestPipeline:
                 capture_dir,
                 highlight_text=effective_highlight,
                 session=resolved_session,
+                cancel_event=cancel_event,
             )
+        check_cancelled(cancel_event, "site_render")
+        save_anchor_key = ""
+        if static_anchored:
+            if result.highlight_found:
+                save_anchor_key = anchor_key
+            else:
+                existing_any = self.repo.find_by_canonical_url(
+                    canonical_url, anchor_key=None
+                )
+                if existing_any is not None:
+                    return self._reuse_record(existing_any, canonical_url)
         screenshot_path = Path(result.screenshot_path)
         title = str(getattr(result, "title", "") or "")
         if resolved_site_config.scroll_start_pct is not None:
@@ -497,6 +771,11 @@ class IngestPipeline:
         alpha_fmt = self.settings.default_alpha_format
         suffix = alpha_fmt if alpha else "mp4"
         temp_output = work_dir / f"site3d.{suffix}"
+        effective_preset: SiteCameraPreset = (
+            _resolve_auto_rotate_preset(canonical_url)
+            if resolved_site_config.camera_preset == "auto_rotate"
+            else resolved_site_config.camera_preset
+        )
         site_payload = Site3DPayload(
             screenshot_path=screenshot_path,
             title=title,
@@ -505,23 +784,24 @@ class IngestPipeline:
             scroll_end_pct=scroll_end,
             tilt_x_deg=float(resolved_site_config.tilt_x_deg),
             tilt_y_deg=float(resolved_site_config.tilt_y_deg),
-            camera_preset=resolved_site_config.camera_preset,
+            camera_preset=effective_preset,
             alpha=bool(alpha),
             scroll_mode=resolved_site_config.scroll_mode,
+            window_fit=resolved_site_config.window_fit,
             animated=bool(resolved_site_config.animated),
             enable_3d=bool(resolved_site_config.enable_3d),
             enable_scroll=bool(resolved_site_config.enable_scroll),
         )
-        render_site_3d(
-            site_payload,
-            temp_output,
-            RenderOptions(
-                duration_sec=float(resolved_site_config.duration_sec),
-                alpha=bool(alpha),
-                alpha_format=alpha_fmt,
-                encoder=self.settings.video_encoder,
-            ),
+        render_options = RenderOptions(
+            duration_sec=float(resolved_site_config.duration_sec),
+            alpha=bool(alpha),
+            alpha_format=alpha_fmt,
+            encoder=self.settings.video_encoder,
         )
+        if cancel_event is None:
+            render_site_3d(site_payload, temp_output, render_options)
+        else:
+            render_site_3d(site_payload, temp_output, render_options, cancel_event)
         effective_max_sim = None if effective_highlight else max_duplicate_sim
         effective_max_dhash = None if effective_highlight else max_dhash_distance
         uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
@@ -536,6 +816,8 @@ class IngestPipeline:
                 tags=site_tags,
                 max_duplicate_sim=effective_max_sim,
                 max_dhash_distance=effective_max_dhash,
+                canonical_url=canonical_url,
+                anchor_key=save_anchor_key,
             )
         ]
         if include_ken_burns:
@@ -583,7 +865,14 @@ class IngestPipeline:
         slice_long_videos: bool = False,
         long_video_threshold_sec: float = 20.0,
         clips_per_video: int = 5,
+        cancel_event: threading.Event | None = None,
     ) -> list[AssetRecord]:
+        canonical_url = _safe_canonical(url)
+        if start_sec is None and end_sec is None and not slice_long_videos:
+            existing = self.repo.find_by_canonical_url(canonical_url, anchor_key=None)
+            if existing is not None:
+                return self._reuse_record(existing, canonical_url)
+        check_cancelled(cancel_event, "video_download")
         download_dir = work_dir / "download"
         downloaded = download_video_section(
             url,
@@ -623,9 +912,11 @@ class IngestPipeline:
                         tags=tags,
                         max_duplicate_sim=max_duplicate_sim,
                         max_dhash_distance=max_dhash_distance,
+                        canonical_url=canonical_url,
                     )
                 )
             return sliced_records
+        check_cancelled(cancel_event, "video_normalize")
         normalized_temp = work_dir / "video_normalized.mp4"
         normalize_video(
             Path(downloaded),
@@ -644,6 +935,7 @@ class IngestPipeline:
             tags=tags,
             max_duplicate_sim=max_duplicate_sim,
             max_dhash_distance=max_dhash_distance,
+            canonical_url=canonical_url,
         )
         return [record]
 
@@ -654,7 +946,9 @@ class IngestPipeline:
         extra_tags: Sequence[str],
         max_duplicate_sim: float | None = 0.95,
         max_dhash_distance: int | None = 6,
+        cancel_event: threading.Event | None = None,
     ) -> list[AssetRecord]:
+        check_cancelled(cancel_event, "image_download")
         image_path = work_dir / "downloaded_image"
         with build_http_client(timeout=30.0) as client:
             download_with_limit(
@@ -678,6 +972,7 @@ class IngestPipeline:
             tags=tags,
             max_duplicate_sim=max_duplicate_sim,
             max_dhash_distance=max_dhash_distance,
+            canonical_url=_safe_canonical(url),
         )
         return [record]
 
@@ -689,7 +984,10 @@ class IngestPipeline:
         max_duplicate_sim: float | None = 0.95,
         max_dhash_distance: int | None = 6,
         fit_mode: FitMode = "auto",
+        cancel_event: threading.Event | None = None,
     ) -> list[AssetRecord]:
+        check_cancelled(cancel_event, "data_uri_decode")
+        canonical_url = _safe_canonical(url)
         decoded_path, decoded_kind = decode_data_uri_to_file(
             url, work_dir / "datauri", "asset"
         )
@@ -711,6 +1009,7 @@ class IngestPipeline:
                 tags=tags,
                 max_duplicate_sim=max_duplicate_sim,
                 max_dhash_distance=max_dhash_distance,
+                canonical_url=canonical_url,
             )
             return [record]
         temp_ken = work_dir / "data_image_normalized.mp4"
@@ -731,6 +1030,7 @@ class IngestPipeline:
             tags=tags,
             max_duplicate_sim=max_duplicate_sim,
             max_dhash_distance=max_dhash_distance,
+            canonical_url=canonical_url,
         )
         return [record]
 
@@ -753,13 +1053,16 @@ class IngestPipeline:
         slice_long_videos: bool = False,
         long_video_threshold_sec: float = 20.0,
         clips_per_video: int = 5,
+        cancel_event: threading.Event | None = None,
         *,
         _precaptured: WebCaptureResult | Exception | None = None,
     ) -> list[AssetRecord]:
+        self._reset_reused_ids()
         _validate_max_duplicate_sim(max_duplicate_sim)
         _validate_max_dhash_distance(max_dhash_distance)
         if int(clips_per_video) < 1:
             raise ValueError("clips_per_video deve ser >= 1")
+        check_cancelled(cancel_event, "ingest_url")
         kind = classify_url(url)
         # Valida tags extras antes de qualquer trabalho custoso (fail-fast).
         _merged_tags([], list(extra_tags))
@@ -775,6 +1078,7 @@ class IngestPipeline:
                     max_duplicate_sim=max_duplicate_sim,
                     max_dhash_distance=max_dhash_distance,
                     fit_mode=fit_mode,
+                    cancel_event=cancel_event,
                 )
             if kind == "website":
                 return self._ingest_website(
@@ -787,6 +1091,7 @@ class IngestPipeline:
                     max_dhash_distance=max_dhash_distance,
                     site_config=site_config,
                     web_session=web_session,
+                    cancel_event=cancel_event,
                     _precaptured=_precaptured,
                 )
             if kind == "image":
@@ -796,6 +1101,7 @@ class IngestPipeline:
                     list(extra_tags),
                     max_duplicate_sim=max_duplicate_sim,
                     max_dhash_distance=max_dhash_distance,
+                    cancel_event=cancel_event,
                 )
             if kind in ("data_video", "data_image"):
                 return self._ingest_data_uri(
@@ -805,6 +1111,7 @@ class IngestPipeline:
                     max_duplicate_sim=max_duplicate_sim,
                     max_dhash_distance=max_dhash_distance,
                     fit_mode=fit_mode,
+                    cancel_event=cancel_event,
                 )
             return self._ingest_video(
                 url,
@@ -819,6 +1126,7 @@ class IngestPipeline:
                 slice_long_videos=bool(slice_long_videos),
                 long_video_threshold_sec=float(long_video_threshold_sec),
                 clips_per_video=int(clips_per_video),
+                cancel_event=cancel_event,
             )
         finally:
             self._cleanup_dir(work_dir)
@@ -833,9 +1141,11 @@ class IngestPipeline:
         max_duplicate_sim: float | None = 0.95,
         max_dhash_distance: int | None = 6,
         fit_mode: FitMode = "auto",
+        cancel_event: threading.Event | None = None,
     ) -> list[AssetRecord]:
         _validate_max_duplicate_sim(max_duplicate_sim)
         _validate_max_dhash_distance(max_dhash_distance)
+        check_cancelled(cancel_event, "entity_video")
         entity_tag = normalize_tag(f"ent:{entity_slug}")
         mandatory = [entity_tag, "tipo:footage", "uso:fullscreen"]
         tags = _merged_tags(mandatory, list(extra_tags))
@@ -859,6 +1169,7 @@ class IngestPipeline:
                     )
                 )
                 source_url = str(url_or_path)
+            check_cancelled(cancel_event, "entity_slice")
             clips_dir = work_dir / "clips"
             clips = slice_video_into_brolls(
                 source_path,
@@ -904,9 +1215,11 @@ class IngestPipeline:
         slice_long_videos: bool = False,
         long_video_threshold_sec: float = 20.0,
         clips_per_video: int = 5,
+        cancel_event: threading.Event | None = None,
     ) -> BatchIngestReport:
         report = BatchIngestReport()
         url_list = [str(url) for url in urls]
+        check_cancelled(cancel_event, "batch_precapture")
         resolved_site_config = self._resolved_site_config(site_config)
         resolved_session = self._resolved_web_session(web_session)
         precapture_dir = self._work_dir()
@@ -916,6 +1229,7 @@ class IngestPipeline:
                 precapture_dir,
                 site_config=resolved_site_config,
                 web_session=resolved_session,
+                cancel_event=cancel_event,
             )
             for url in url_list:
                 try:
@@ -941,9 +1255,12 @@ class IngestPipeline:
                         slice_long_videos=bool(slice_long_videos),
                         long_video_threshold_sec=float(long_video_threshold_sec),
                         clips_per_video=int(clips_per_video),
+                        cancel_event=cancel_event,
                         _precaptured=precaptured_for_url,
                     )
                     report.created.extend(records)
+                except OperationCancelledError:
+                    raise
                 except Exception as exc:
                     report.errors.append(
                         (str(url), type(exc).__name__, str(exc))
@@ -956,6 +1273,12 @@ class IngestPipeline:
 __all__ = [
     "BatchIngestReport",
     "IngestPipeline",
+    "UrlGroupBucket",
+    "UrlGroupItem",
+    "UrlGroupingPlan",
     "UrlKind",
+    "UrlPlanAction",
     "classify_url",
+    "group_urls_for_ingest",
+    "is_static_site_mode",
 ]

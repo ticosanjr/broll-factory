@@ -180,10 +180,40 @@
     if (badge) { badge.textContent = String(activeJobs.size); }
   }
 
+  function formatJobSeconds(value) {
+    if (value === null || value === undefined || value === "") { return ""; }
+    return Math.round(Number(value)) + "s";
+  }
+
+  function truncateMiddle(text, maxLen) {
+    var value = String(text || "");
+    var limit = maxLen || 64;
+    if (value.length <= limit) { return value; }
+    var head = Math.ceil((limit - 1) / 2);
+    var tail = Math.floor((limit - 1) / 2);
+    return value.slice(0, head) + "…" + value.slice(value.length - tail);
+  }
+
   function dockCardText(job) {
     var pct = Number(job.progress_pct || 0);
-    return job.status + " · " + (job.completed || 0) + "/" + (job.total || 0) + " (" + pct + "%)";
+    var parts = [
+      String(job.status || ""),
+      (job.completed || 0) + "/" + (job.total || 0) + " (" + pct + "%)",
+    ];
+    if (job.current_stage) { parts.push(String(job.current_stage)); }
+    var elapsed = formatJobSeconds(job.elapsed_sec);
+    if (elapsed) { parts.push(elapsed); }
+    var eta = formatJobSeconds(job.eta_sec);
+    if (eta) { parts.push("ETA " + eta); }
+    parts.push(
+      "C " + (job.created_ids || []).length +
+      " · R " + (job.reused_ids || []).length +
+      " · E " + (job.errors || []).length
+    );
+    return parts.join(" · ");
   }
+
+  var JOB_TERMINAL_STATUSES = ["completed", "failed", "cancelled"];
 
   var JobsDock = {
     track: function (jobId, label, inlineUi, onDone) {
@@ -192,6 +222,7 @@
       var titleEl = el("div", null, String(label || "Job") + " · " + String(jobId).slice(0, 8));
       titleEl.style.fontWeight = "700";
       var statusEl = el("div", "muted", "queued");
+      var itemEl = el("div", "muted progress-meta", "");
       var barWrap = el("div", "progress-wrap");
       var bar = el("div", "progress-bar");
       barWrap.appendChild(bar);
@@ -199,9 +230,26 @@
       closeBtn.type = "button";
       closeBtn.setAttribute("aria-label", "Fechar card do job");
       closeBtn.addEventListener("click", function () { card.remove(); });
+      var cancelBtn = el("button", "danger secondary job-cancel-btn", "Parar");
+      cancelBtn.type = "button";
+      cancelBtn.setAttribute("data-tooltip", "Cancela o job em andamento (cooperativo)");
+      cancelBtn.addEventListener("click", async function () {
+        cancelBtn.disabled = true;
+        cancelBtn.textContent = "Cancelando...";
+        try {
+          await apiFetch("/api/jobs/" + encodeURIComponent(jobId) + "/cancel", { method: "POST" });
+          cancelBtn.textContent = "Cancelado";
+        } catch (e) {
+          cancelBtn.disabled = false;
+          cancelBtn.textContent = "Parar";
+          toast(e.message, "error");
+        }
+      });
       card.appendChild(titleEl);
       card.appendChild(statusEl);
+      card.appendChild(itemEl);
       card.appendChild(barWrap);
+      card.appendChild(cancelBtn);
       card.appendChild(closeBtn);
       if (dock) { dock.appendChild(card); }
 
@@ -214,15 +262,36 @@
         if (inlineUi.wrap) { inlineUi.wrap.style.display = "block"; }
         if (inlineUi.bar) { inlineUi.bar.style.width = Number(job.progress_pct || 0) + "%"; }
         if (inlineUi.label) {
+          var itemText = job.current_item ? " · " + truncateMiddle(job.current_item, 64) : "";
           inlineUi.label.textContent =
-            "Job " + String(job.job_id || jobId).slice(0, 8) + " · " + job.status + " · " +
-            (job.completed || 0) + "/" + (job.total || 0) + " (" + Number(job.progress_pct || 0) + "%)";
+            "Job " + String(job.job_id || jobId).slice(0, 8) + " · " + dockCardText(job) + itemText;
+          inlineUi.label.title = String(job.current_item || "");
+        }
+        if (inlineUi.meta) {
+          var bits = [];
+          if (job.current_stage) { bits.push(String(job.current_stage)); }
+          var elapsed = formatJobSeconds(job.elapsed_sec);
+          if (elapsed) { bits.push("tempo " + elapsed); }
+          var eta = formatJobSeconds(job.eta_sec);
+          if (eta) { bits.push("ETA " + eta); }
+          bits.push(
+            "Criados " + (job.created_ids || []).length +
+            " · Reutilizados " + (job.reused_ids || []).length +
+            " · Erros " + (job.errors || []).length
+          );
+          inlineUi.meta.textContent = bits.join(" · ");
         }
       }
 
       function updateCard(job) {
         statusEl.textContent = dockCardText(job);
+        statusEl.title = String(job.current_item || "");
+        itemEl.textContent = job.current_item ? truncateMiddle(job.current_item, 56) : "";
+        itemEl.title = String(job.current_item || "");
         bar.style.width = Number(job.progress_pct || 0) + "%";
+        if (JOB_TERMINAL_STATUSES.indexOf(String(job.status || "")) !== -1) {
+          cancelBtn.style.display = "none";
+        }
         updateInline(job);
       }
 
@@ -233,11 +302,14 @@
           var response = await apiFetch("/api/jobs/" + jobId);
           var current = await response.json();
           updateCard(current);
-          if (current.status === "completed" || current.status === "failed") {
+          if (JOB_TERMINAL_STATUSES.indexOf(String(current.status || "")) !== -1) {
             clearInterval(timer);
             activeJobs.delete(jobId);
             updateJobsBadge();
             card.classList.add(current.status);
+            if (current.status === "cancelled") {
+              statusEl.textContent = "cancelled · " + (current.completed || 0) + "/" + (current.total || 0);
+            }
             if (current.status === "failed") {
               var errors = current.errors || [];
               var first = errors.length ? String(errors[0]) : "erro desconhecido";

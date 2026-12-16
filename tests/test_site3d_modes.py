@@ -131,9 +131,10 @@ def test_site3d_static_flat_frames_identical(
 
 def test_site_render_config_defaults_and_validation() -> None:
     config = SiteRenderConfig()
-    assert config.duration_sec == 10.0
-    assert config.camera_preset == "full_turn"
-    assert config.scroll_mode == "down_up"
+    assert config.duration_sec == 8.0
+    assert config.camera_preset == "gentle_orbit"
+    assert config.scroll_mode == "down"
+    assert config.window_fit == "adaptive"
 
     with pytest.raises(ValidationError):
         SiteRenderConfig(duration_sec=0)

@@ -14,14 +14,23 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from broll_factory.cancellation import OperationCancelledError, check_cancelled
 from broll_factory.db import normalize_tag
 from broll_factory.extractors.web import WebCaptureResult, WebSessionConfig
+from broll_factory.logging_utils import log_event
 from broll_factory.media.ffmpeg import FitMode
-from broll_factory.pipeline.ingest import IngestPipeline, classify_url
+from broll_factory.pipeline.ingest import (
+    IngestPipeline,
+    UrlGroupItem,
+    classify_url,
+    group_urls_for_ingest,
+)
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.renderer import SiteRenderConfig
 
-JobStatus = Literal["queued", "running", "completed", "failed"]
+JobStatus = Literal[
+    "queued", "running", "cancelling", "cancelled", "completed", "failed"
+]
 JobKind = Literal["ingest_urls", "slice_entity", "ingest_sfx_folder"]
 
 
@@ -38,6 +47,43 @@ class JobRecord(BaseModel):
     errors: list[tuple[str, str, str]] = Field(default_factory=list)
     created_at: datetime
     finished_at: datetime | None = None
+    current_item: str = ""
+    current_stage: str = ""
+    reused_ids: list[int] = Field(default_factory=list)
+    skipped_count: int = 0
+    started_at: datetime | None = None
+    elapsed_sec: float = 0.0
+    eta_sec: float | None = None
+    cancel_requested: bool = False
+    group_counts: dict[str, int] = Field(default_factory=dict)
+
+
+def _take_pipeline_reused_ids(pipeline: object) -> list[int]:
+    """Lê os IDs reutilizados da última ingestão (defensivo p/ fakes de teste)."""
+    accessor = getattr(pipeline, "last_reused_ids", None)
+    try:
+        if callable(accessor):
+            values: object = accessor()
+        elif isinstance(accessor, (list, tuple)):
+            values = list(accessor)
+        else:
+            return []
+    except Exception:
+        return []
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [int(value) for value in values]
+
+
+def _item_dedup_key(item: UrlGroupItem, static_mode: bool) -> tuple[str, str, str]:
+    static_anchored = bool(
+        static_mode and item.kind == "website" and item.anchor_key
+    )
+    return (
+        item.kind,
+        item.canonical_url,
+        item.anchor_key if static_anchored else "",
+    )
 
 
 class JobManager:
@@ -62,6 +108,7 @@ class JobManager:
         )
         self._lock = threading.Lock()
         self._jobs: dict[str, JobRecord] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
 
     # -- internos -----------------------------------------------------------
 
@@ -77,8 +124,13 @@ class JobManager:
         )
         with self._lock:
             self._jobs[record.job_id] = record
+            self._cancel_events[record.job_id] = threading.Event()
             self._prune_history_locked()
         return record
+
+    def _cancel_event_for(self, job_id: str) -> threading.Event:
+        with self._lock:
+            return self._cancel_events.setdefault(job_id, threading.Event())
 
     def _prune_history_locked(self) -> None:
         """Remove jobs finalizados mais antigos além de ``max_history`` (lock preso)."""
@@ -87,31 +139,67 @@ class JobManager:
                 (
                     job_id
                     for job_id, job in self._jobs.items()
-                    if job.status in ("completed", "failed")
+                    if job.status in ("completed", "failed", "cancelled")
                 ),
                 None,
             )
             if oldest_finished is None:
                 return
             del self._jobs[oldest_finished]
+            self._cancel_events.pop(oldest_finished, None)
+
+    def _snapshot_locked(self, current: JobRecord) -> JobRecord:
+        """Cópia com ``elapsed_sec``/``eta_sec`` derivados (lock já preso)."""
+        snap = current.model_copy(deep=True)
+        if snap.started_at is not None:
+            end = snap.finished_at or datetime.now(UTC)
+            snap.elapsed_sec = max(0.0, (end - snap.started_at).total_seconds())
+            if snap.completed > 0 and snap.status in ("running", "cancelling"):
+                remaining = max(0, snap.total - snap.completed)
+                snap.eta_sec = round(
+                    snap.elapsed_sec / snap.completed * remaining, 1
+                )
+            else:
+                snap.eta_sec = None
+        return snap
 
     def _snapshot(self, record: JobRecord) -> JobRecord:
         with self._lock:
             current = self._jobs.get(record.job_id, record)
-            return current.model_copy(deep=True)
+            return self._snapshot_locked(current)
 
     def _set_running(self, job_id: str) -> None:
         with self._lock:
             current = self._jobs.get(job_id)
             if current is not None and current.status == "queued":
                 current.status = "running"
+                if current.started_at is None:
+                    current.started_at = datetime.now(UTC)
+
+    def _set_current(self, job_id: str, current_item: str, current_stage: str) -> None:
+        with self._lock:
+            current = self._jobs.get(job_id)
+            if current is None:
+                return
+            current.current_item = str(current_item)
+            current.current_stage = str(current_stage)
+
+    def _set_group_counts(self, job_id: str, group_counts: dict[str, int]) -> None:
+        with self._lock:
+            current = self._jobs.get(job_id)
+            if current is not None:
+                current.group_counts = dict(group_counts)
 
     def _advance(
         self,
         job_id: str,
         *,
         created_ids: Sequence[int] = (),
+        reused_ids: Sequence[int] = (),
         error: tuple[str, str, str] | None = None,
+        current_item: str = "",
+        current_stage: str = "",
+        skipped_count: int = 0,
     ) -> None:
         with self._lock:
             current = self._jobs.get(job_id)
@@ -119,6 +207,12 @@ class JobManager:
                 return
             current.completed += 1
             current.created_ids.extend(int(item) for item in created_ids)
+            current.reused_ids.extend(int(item) for item in reused_ids)
+            current.skipped_count += int(skipped_count)
+            if current_item:
+                current.current_item = str(current_item)
+            if current_stage:
+                current.current_stage = str(current_stage)
             if error is not None:
                 current.errors.append(error)
             current.progress_pct = (
@@ -138,7 +232,31 @@ class JobManager:
                 current.progress_pct = round(
                     (current.completed / current.total) * 100.0, 1
                 )
+            self._cancel_events.pop(job_id, None)
             self._prune_history_locked()
+        log_by_status: dict[str, tuple[str, str]] = {
+            "completed": ("INFO", "job_completed"),
+            "failed": ("ERROR", "job_failed"),
+            "cancelled": ("WARNING", "job_cancelled"),
+        }
+        log_spec = log_by_status.get(str(status))
+        if log_spec is not None:
+            log_event(
+                log_spec[0],
+                "jobs",
+                log_spec[1],
+                f"job {job_id} {status}",
+                job_id=job_id,
+                stage=str(status),
+            )
+
+    def _finish_cancelled(self, job_id: str) -> None:
+        with self._lock:
+            current = self._jobs.get(job_id)
+            if current is not None:
+                current.current_stage = "cancelado"
+                current.cancel_requested = True
+        self._finish(job_id, "cancelled")
 
     # -- submissões -----------------------------------------------------------
 
@@ -184,7 +302,25 @@ class JobManager:
         slice_long_videos: bool = False,
         clips_per_video: int = 5,
     ) -> None:
+        cancel_event = self._cancel_event_for(job_id)
+        try:
+            check_cancelled(cancel_event, "job_start")
+        except OperationCancelledError:
+            self._finish(job_id, "cancelled")
+            return
         self._set_running(job_id)
+        running_snapshot = self.get_job(job_id)
+        if running_snapshot is not None and running_snapshot.status == "cancelled":
+            return
+        log_event(
+            "INFO",
+            "jobs",
+            "job_started",
+            f"job de ingestão iniciado ({len(urls)} urls)",
+            job_id=job_id,
+            stage="processando",
+            details={"kind": "ingest_urls", "total": int(len(urls))},
+        )
         resolved_site_config: SiteRenderConfig = (
             site_config
             if site_config is not None
@@ -204,9 +340,42 @@ class JobManager:
             if pipeline_settings is not None
             else WebSessionConfig()
         )
+        plan = None
+        items_by_index: dict[int, UrlGroupItem] = {}
+        try:
+            plan = group_urls_for_ingest(
+                urls,
+                repo=getattr(self.pipeline, "repo", None),
+                site_config=resolved_site_config,
+            )
+            items_by_index = {
+                item.index: item
+                for bucket in plan.groups
+                for item in bucket.items
+            }
+            self._set_group_counts(
+                job_id,
+                {
+                    bucket.kind: int(bucket.total)
+                    for bucket in plan.groups
+                    if bucket.total > 0
+                },
+            )
+        except Exception:
+            plan = None
+            items_by_index = {}
+        if plan is not None:
+            precapture_urls = [
+                urls[item.index]
+                for item in items_by_index.values()
+                if item.action == "create" and item.kind == "website"
+            ]
+        else:
+            precapture_urls = list(urls)
         precapture_dir: Path | None = None
         precaptured: dict[str, WebCaptureResult | Exception] = {}
         try:
+            check_cancelled(cancel_event, "job_precapture")
             tmp_root = Path(
                 getattr(self.pipeline.settings, "tmp_dir", None)
                 or (self.pipeline.settings.data_dir / "tmp")
@@ -218,16 +387,51 @@ class JobManager:
             pre_capture_fn = getattr(self.pipeline, "pre_capture_websites", None)
             if callable(pre_capture_fn):
                 precaptured = pre_capture_fn(
-                    urls,
+                    precapture_urls,
                     precapture_dir,
                     site_config=resolved_site_config,
                     web_session=resolved_session,
+                    cancel_event=cancel_event,
                 )
+        except OperationCancelledError:
+            self._finish_cancelled(job_id)
+            return
         except Exception:
             precaptured = {}
+        plan_static_mode = bool(plan.is_static_anchored_mode) if plan is not None else False
+        owner_asset_by_key: dict[tuple[str, str, str], int] = {}
+        cancelled = False
         try:
-            for url in urls:
+            for index, url in enumerate(urls):
+                item = items_by_index.get(index)
                 try:
+                    check_cancelled(cancel_event, "job_item")
+                    if (
+                        item is not None
+                        and item.action == "reuse_db"
+                        and item.existing_asset_id is not None
+                    ):
+                        self._advance(
+                            job_id,
+                            reused_ids=[int(item.existing_asset_id)],
+                            current_item=url,
+                            current_stage="reutilizado",
+                        )
+                        continue
+                    if item is not None and item.action == "dedup_batch":
+                        owner_key = _item_dedup_key(item, plan_static_mode)
+                        owner_id = owner_asset_by_key.get(
+                            owner_key, item.existing_asset_id
+                        )
+                        self._advance(
+                            job_id,
+                            reused_ids=[int(owner_id)] if owner_id else [],
+                            current_item=url,
+                            current_stage="reutilizado",
+                            skipped_count=1,
+                        )
+                        continue
+                    self._set_current(job_id, url, "processando")
                     precaptured_for_url: WebCaptureResult | Exception | None = None
                     try:
                         if classify_url(url) == "website":
@@ -244,22 +448,57 @@ class JobManager:
                         web_session=resolved_session,
                         slice_long_videos=bool(slice_long_videos),
                         clips_per_video=int(clips_per_video),
+                        cancel_event=cancel_event,
                         _precaptured=precaptured_for_url,
                     )
+                    reused_ids = _take_pipeline_reused_ids(self.pipeline)
+                    reused_set = set(reused_ids)
+                    created_ids = [
+                        int(record.id)
+                        for record in records
+                        if int(record.id) not in reused_set
+                    ]
+                    if item is not None:
+                        owner_candidate = (
+                            created_ids[0]
+                            if created_ids
+                            else (
+                                reused_ids[0]
+                                if reused_ids
+                                else item.existing_asset_id
+                            )
+                        )
+                        if owner_candidate:
+                            owner_asset_by_key[
+                                _item_dedup_key(item, plan_static_mode)
+                            ] = int(owner_candidate)
                     self._advance(
                         job_id,
-                        created_ids=[int(record.id) for record in records],
+                        created_ids=created_ids,
+                        reused_ids=reused_ids,
+                        current_item=url,
+                        current_stage="processando",
                     )
+                except OperationCancelledError:
+                    raise
                 except Exception as exc:
                     self._advance(
-                        job_id, error=(url, type(exc).__name__, str(exc))
+                        job_id,
+                        error=(url, type(exc).__name__, str(exc)),
+                        current_item=url,
+                        current_stage="erro",
                     )
+        except OperationCancelledError:
+            cancelled = True
         except Exception:
             self._finish(job_id, "failed")
             return
         finally:
             if precapture_dir is not None:
                 shutil.rmtree(precapture_dir, ignore_errors=True)
+        if cancelled:
+            self._finish_cancelled(job_id)
+            return
         self._finish(job_id, "completed")
 
     def submit_slice_entity(
@@ -292,7 +531,26 @@ class JobManager:
         auto_approve: bool,
         fit_mode: FitMode = "auto",
     ) -> None:
+        cancel_event = self._cancel_event_for(job_id)
+        try:
+            check_cancelled(cancel_event, "job_start")
+        except OperationCancelledError:
+            self._finish(job_id, "cancelled")
+            return
         self._set_running(job_id)
+        running_snapshot = self.get_job(job_id)
+        if running_snapshot is not None and running_snapshot.status == "cancelled":
+            return
+        log_event(
+            "INFO",
+            "jobs",
+            "job_started",
+            "job de fatiamento iniciado",
+            job_id=job_id,
+            stage="processando",
+            details={"kind": "slice_entity", "total": 1},
+        )
+        self._set_current(job_id, str(url_or_path), "processando")
         try:
             records = self.pipeline.ingest_entity_video(
                 url_or_path,
@@ -300,14 +558,23 @@ class JobManager:
                 max_clips=max_clips,
                 auto_approve=auto_approve,
                 fit_mode=fit_mode,
+                cancel_event=cancel_event,
             )
             self._advance(
-                job_id, created_ids=[int(record.id) for record in records]
+                job_id,
+                created_ids=[int(record.id) for record in records],
+                current_item=str(url_or_path),
+                current_stage="processando",
             )
+        except OperationCancelledError:
+            self._finish_cancelled(job_id)
+            return
         except Exception as exc:
             self._advance(
                 job_id,
                 error=(url_or_path, type(exc).__name__, str(exc)),
+                current_item=str(url_or_path),
+                current_stage="erro",
             )
             self._finish(job_id, "failed")
             return
@@ -361,7 +628,16 @@ class JobManager:
         recursive: bool,
         total_files: int,
     ) -> None:
+        cancel_event = self._cancel_event_for(job_id)
+        try:
+            check_cancelled(cancel_event, "job_start")
+        except OperationCancelledError:
+            self._finish(job_id, "cancelled")
+            return
         self._set_running(job_id)
+        running_snapshot = self.get_job(job_id)
+        if running_snapshot is not None and running_snapshot.status == "cancelled":
+            return
         assert self.sfx_pipeline is not None
         try:
             from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
@@ -394,12 +670,17 @@ class JobManager:
         _ = total_files  # contagem do submit; o loop avança por arquivo real
         for file_path in files:
             try:
+                check_cancelled(cancel_event, "job_item")
+                self._set_current(job_id, str(file_path), "processando")
                 record = self.sfx_pipeline.ingest_file(
                     file_path,
                     extra_tags=extra_tags,
                     auto_approve=auto_approve,
                 )
                 self._advance(job_id, created_ids=[int(record.id)])
+            except OperationCancelledError:
+                self._finish_cancelled(job_id)
+                return
             except Exception as exc:
                 self._advance(
                     job_id,
@@ -412,7 +693,9 @@ class JobManager:
     def get_job(self, job_id: str) -> JobRecord | None:
         with self._lock:
             current = self._jobs.get(str(job_id))
-            return current.model_copy(deep=True) if current is not None else None
+            if current is None:
+                return None
+            return self._snapshot_locked(current)
 
     def list_jobs(self, limit: int = 20) -> list[JobRecord]:
         if int(limit) < 0:
@@ -420,7 +703,38 @@ class JobManager:
         with self._lock:
             jobs = list(self._jobs.values())
         jobs.reverse()
-        return [job.model_copy(deep=True) for job in jobs[: int(limit)]]
+        return [self._snapshot(job) for job in jobs[: int(limit)]]
+
+    def cancel_job(self, job_id: str) -> JobRecord | None:
+        """Cancela um job (queued→cancelled imediato; running→cancelling cooperativo)."""
+        resolved_id = str(job_id)
+        with self._lock:
+            current = self._jobs.get(resolved_id)
+            if current is None:
+                return None
+            if current.status in ("completed", "failed", "cancelled"):
+                return self._snapshot_locked(current)
+            event = self._cancel_events.setdefault(resolved_id, threading.Event())
+            event.set()
+            current.cancel_requested = True
+            immediate = current.status == "queued"
+            if immediate:
+                current.status = "cancelled"
+                current.finished_at = datetime.now(UTC)
+                current.current_stage = "cancelado"
+            elif current.status == "running":
+                current.status = "cancelling"
+                current.current_stage = "cancelando"
+            snapshot = self._snapshot_locked(current)
+        log_event(
+            "WARNING",
+            "jobs",
+            "job_cancelled" if immediate else "job_cancel_requested",
+            f"cancelamento solicitado para o job {resolved_id}",
+            job_id=resolved_id,
+            stage="cancelado" if immediate else "cancelando",
+        )
+        return snapshot
 
     def shutdown(self, wait: bool = False) -> None:
         self._executor.shutdown(wait=bool(wait))

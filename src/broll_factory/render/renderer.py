@@ -6,6 +6,8 @@ import base64
 import contextlib
 import json
 import mimetypes
+import threading
+import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -13,8 +15,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from broll_factory.cancellation import OperationCancelledError, check_cancelled
 from broll_factory.extractors.tweet import download_image_as_data_uri
 from broll_factory.io_utils import write_bytes_atomic
+from broll_factory.logging_utils import log_event
 from broll_factory.media.ffmpeg import (
     AlphaFormat,
     MediaInfo,
@@ -25,6 +29,12 @@ from broll_factory.media.ffmpeg import (
 TweetTheme = Literal["dark", "light"]
 TweetCameraPreset = Literal["center", "pan_left", "pan_right", "zoom_in", "zoom_out"]
 SiteCameraPreset = Literal[
+    "gentle_orbit",
+    "cinematic_push",
+    "drift_left",
+    "drift_right",
+    "showcase_reveal",
+    "auto_rotate",
     "static",
     "flat",
     "tilt_left",
@@ -35,20 +45,30 @@ SiteCameraPreset = Literal[
     "spin_360",
 ]
 SiteScrollMode = Literal["none", "down", "up", "down_up", "up_down"]
+SiteWindowFit = Literal["adaptive", "wide", "compact", "fullscreen"]
+
+ELEGANT_SITE_PRESETS: tuple[SiteCameraPreset, ...] = (
+    "gentle_orbit",
+    "cinematic_push",
+    "drift_left",
+    "drift_right",
+    "showcase_reveal",
+)
 
 
 class SiteRenderConfig(BaseModel):
     """Configuração reutilizável de renderização de sites (API/CLI/MCP/ingest)."""
 
-    duration_sec: float = Field(default=10.0, gt=0.0, le=60.0)
-    camera_preset: SiteCameraPreset = "full_turn"
-    scroll_mode: SiteScrollMode = "down_up"
+    duration_sec: float = Field(default=8.0, gt=0.0, le=60.0)
+    camera_preset: SiteCameraPreset = "gentle_orbit"
+    scroll_mode: SiteScrollMode = "down"
+    window_fit: SiteWindowFit = "adaptive"
     animated: bool = True
     enable_3d: bool = True
     enable_scroll: bool = True
     enable_highlight: bool = True
-    tilt_x_deg: float = Field(default=6.0, ge=-45.0, le=45.0)
-    tilt_y_deg: float = Field(default=-12.0, ge=-45.0, le=45.0)
+    tilt_x_deg: float = Field(default=3.5, ge=-45.0, le=45.0)
+    tilt_y_deg: float = Field(default=-6.0, ge=-45.0, le=45.0)
     scroll_start_pct: float | None = Field(default=None, ge=0.0, le=1.0)
     scroll_end_pct: float | None = Field(default=None, ge=0.0, le=1.0)
 
@@ -98,6 +118,7 @@ class Site3DPayload(BaseModel):
     camera_preset: SiteCameraPreset = "tilt_left"
     alpha: bool = False
     scroll_mode: SiteScrollMode = "down"
+    window_fit: SiteWindowFit = "adaptive"
     animated: bool = True
     enable_3d: bool = True
     enable_scroll: bool = True
@@ -242,6 +263,7 @@ def render_html_template(
     payload: dict[str, object],
     output_path: Path,
     options: RenderOptions,
+    cancel_event: threading.Event | None = None,
 ) -> MediaInfo:
     """Renderiza um template HTML para vídeo, frame a frame, via Chromium."""
     template = Path(template_path)
@@ -249,6 +271,16 @@ def render_html_template(
     if not template.exists():
         raise FileNotFoundError(f"template não encontrado: {template}")
     total_frames = _validate_options(options)
+    check_cancelled(cancel_event, "render_start")
+    started_at = time.monotonic()
+    log_event(
+        "INFO",
+        "renderer",
+        "render_start",
+        f"template={template.name} frames={total_frames}",
+        stage="render",
+        details={"template": template.name, "total_frames": int(total_frames)},
+    )
     effective_alpha = bool(options.alpha)
 
     try:
@@ -285,6 +317,7 @@ def render_html_template(
 
                     def frame_pngs() -> Iterator[bytes]:
                         for index in range(total_frames):
+                            check_cancelled(cancel_event, "render_frame")
                             try:
                                 page.evaluate(
                                     "([i, n]) => window.__renderFrame(i, n)",
@@ -299,7 +332,7 @@ def render_html_template(
                                 ) from exc
                             yield bytes(png)
 
-                    return encode_png_stream(
+                    result = encode_png_stream(
                         frame_pngs(),
                         destination,
                         fps=options.fps,
@@ -307,8 +340,33 @@ def render_html_template(
                         alpha_format=options.alpha_format,
                         encoder=options.encoder,
                     )
+                    log_event(
+                        "INFO",
+                        "renderer",
+                        "render_ok",
+                        f"template={template.name} frames={total_frames}",
+                        stage="render",
+                        duration_ms=(time.monotonic() - started_at) * 1000.0,
+                        details={
+                            "template": template.name,
+                            "total_frames": int(total_frames),
+                            "output": str(destination),
+                        },
+                    )
+                    return result
             finally:
                 browser.close()
+    except OperationCancelledError:
+        log_event(
+            "WARNING",
+            "renderer",
+            "render_cancelled",
+            f"template={template.name} cancelado pelo usuário",
+            stage="render_frame",
+            duration_ms=(time.monotonic() - started_at) * 1000.0,
+            details={"template": template.name},
+        )
+        raise
     except RenderTemplateError:
         raise
     return _fail_unreachable()
@@ -332,7 +390,9 @@ def render_tweet_card(
     options: RenderOptions | None = None,
 ) -> MediaInfo:
     """Renderiza um card de Tweet (MP4 ou WebM/MOV com alpha)."""
-    resolved, effective_alpha = _effective_options(payload.alpha, options)
+    resolved, effective_alpha = _effective_options(
+        payload.alpha, options
+    )
     data: dict[str, object] = payload.model_dump(mode="json")
     data["avatar_data_uri"] = _ensure_data_uri(payload.avatar_data_uri)
     data["media_data_uri"] = _ensure_data_uri(payload.media_data_uri)
@@ -345,6 +405,7 @@ def render_site_3d(
     payload: Site3DPayload,
     output_path: Path,
     options: RenderOptions | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> MediaInfo:
     """Renderiza uma página web em perspectiva 3D com scroll suave."""
     screenshot = Path(payload.screenshot_path)
@@ -356,6 +417,23 @@ def render_site_3d(
         raise ValueError("scroll_end_pct deve estar entre 0 e 1")
     if payload.scroll_end_pct < payload.scroll_start_pct:
         raise ValueError("scroll_end_pct deve ser >= scroll_start_pct")
+    check_cancelled(cancel_event, "render_start")
+    effective_preset: SiteCameraPreset = (
+        "gentle_orbit" if payload.camera_preset == "auto_rotate" else payload.camera_preset
+    )
+    log_event(
+        "INFO",
+        "renderer",
+        "site_render_start",
+        f"preset={effective_preset} window_fit={payload.window_fit}",
+        stage="render",
+        details={
+            "camera_preset": effective_preset,
+            "camera_preset_requested": payload.camera_preset,
+            "window_fit": payload.window_fit,
+            "scroll_mode": payload.scroll_mode,
+        },
+    )
     resolved, effective_alpha = _effective_options(payload.alpha, options)
     data: dict[str, object] = {
         "screenshot_data_uri": _data_uri_for_file(screenshot),
@@ -365,15 +443,18 @@ def render_site_3d(
         "scroll_end_pct": float(payload.scroll_end_pct),
         "tilt_x_deg": float(payload.tilt_x_deg),
         "tilt_y_deg": float(payload.tilt_y_deg),
-        "camera_preset": payload.camera_preset,
+        "camera_preset": effective_preset,
         "alpha": effective_alpha,
         "scroll_mode": payload.scroll_mode,
+        "window_fit": payload.window_fit,
         "animated": bool(payload.animated),
         "enable_3d": bool(payload.enable_3d),
         "enable_scroll": bool(payload.enable_scroll),
     }
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
-    return render_html_template(_SITE_TEMPLATE, data, Path(output_path), encode_options)
+    return render_html_template(
+        _SITE_TEMPLATE, data, Path(output_path), encode_options, cancel_event
+    )
 
 
 def render_headline_card(
@@ -382,7 +463,9 @@ def render_headline_card(
     options: RenderOptions | None = None,
 ) -> MediaInfo:
     """Renderiza um card de manchete (MP4 ou WebM/MOV com alpha)."""
-    resolved, effective_alpha = _effective_options(payload.alpha, options)
+    resolved, effective_alpha = _effective_options(
+        payload.alpha, options
+    )
     data: dict[str, object] = payload.model_dump(mode="json")
     data["image_data_uri"] = _ensure_data_uri(payload.image_data_uri)
     data["alpha"] = effective_alpha
@@ -398,7 +481,9 @@ def render_quote_card(
     options: RenderOptions | None = None,
 ) -> MediaInfo:
     """Renderiza um card de citação (MP4 ou WebM/MOV com alpha)."""
-    resolved, effective_alpha = _effective_options(payload.alpha, options)
+    resolved, effective_alpha = _effective_options(
+        payload.alpha, options
+    )
     data: dict[str, object] = payload.model_dump(mode="json")
     data["alpha"] = effective_alpha
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
@@ -640,6 +725,7 @@ def render_batch_parallel(
 
 
 __all__ = [
+    "ELEGANT_SITE_PRESETS",
     "HeadlineCardPayload",
     "QuoteCardPayload",
     "RenderJob",
@@ -650,6 +736,7 @@ __all__ = [
     "SiteCameraPreset",
     "SiteRenderConfig",
     "SiteScrollMode",
+    "SiteWindowFit",
     "TweetCameraPreset",
     "TweetCardPayload",
     "TweetTheme",

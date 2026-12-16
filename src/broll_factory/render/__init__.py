@@ -1,6 +1,7 @@
 """Renderização determinística HTML → vídeo (Playwright)."""
 
 from broll_factory.render.renderer import (
+    ELEGANT_SITE_PRESETS,
     HeadlineCardPayload,
     QuoteCardPayload,
     RenderJob,
@@ -11,6 +12,7 @@ from broll_factory.render.renderer import (
     SiteCameraPreset,
     SiteRenderConfig,
     SiteScrollMode,
+    SiteWindowFit,
     TweetCameraPreset,
     TweetCardPayload,
     render_batch_parallel,
@@ -23,6 +25,7 @@ from broll_factory.render.renderer import (
 )
 
 __all__ = [
+    "ELEGANT_SITE_PRESETS",
     "HeadlineCardPayload",
     "QuoteCardPayload",
     "RenderJob",
@@ -33,6 +36,7 @@ __all__ = [
     "SiteCameraPreset",
     "SiteRenderConfig",
     "SiteScrollMode",
+    "SiteWindowFit",
     "TweetCameraPreset",
     "TweetCardPayload",
     "render_batch_parallel",

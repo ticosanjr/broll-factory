@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import json
 import mimetypes
 import shutil
 import tempfile
@@ -40,6 +41,13 @@ from broll_factory.extractors.video import (
     VideoExtractionError,
     search_youtube_urls,
 )
+from broll_factory.logging_utils import (
+    ExportFormat,
+    LogEntry,
+    LogLevel,
+    configure_log_store,
+    redact_secrets,
+)
 from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
 from broll_factory.media.ffmpeg import (
     FitMode,
@@ -48,7 +56,12 @@ from broll_factory.media.ffmpeg import (
     normalize_video,
 )
 from broll_factory.pipeline.export import export_match_plan_fcpxml
-from broll_factory.pipeline.ingest import BatchIngestReport, IngestPipeline
+from broll_factory.pipeline.ingest import (
+    BatchIngestReport,
+    IngestPipeline,
+    UrlGroupingPlan,
+    group_urls_for_ingest,
+)
 from broll_factory.pipeline.jobs import JobManager, JobRecord
 from broll_factory.pipeline.maintenance import (
     GcReport,
@@ -306,6 +319,11 @@ class IngestRequest(BaseModel):
     clips_per_video: int = Field(default=5, ge=1, le=40)
 
 
+class PreviewUrlsRequest(BaseModel):
+    urls: list[str] = Field(default_factory=list)
+    site_config: SiteRenderConfig | None = None
+
+
 def _not_found(asset_id: int) -> HTTPException:
     return HTTPException(status_code=404, detail=f"asset não encontrado: {asset_id}")
 
@@ -417,6 +435,7 @@ def create_app(
         if job_manager is not None
         else JobManager(resolved_pipeline, resolved_sfx_pipeline)
     )
+    resolved_log_store = configure_log_store(resolved_settings)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -424,6 +443,7 @@ def create_app(
             yield
         finally:
             resolved_job_manager.shutdown(wait=False)
+            resolved_log_store.close()
 
     app = FastAPI(title="broll-factory", version=__version__, lifespan=lifespan)
     app.state.settings = resolved_settings
@@ -433,6 +453,7 @@ def create_app(
     app.state.embedder = resolved_embedder
     app.state.sfx_pipeline = resolved_sfx_pipeline
     app.state.job_manager = resolved_job_manager
+    app.state.log_store = resolved_log_store
     if music_pipeline is not None:
         resolved_music_pipeline = music_pipeline
     else:
@@ -963,6 +984,16 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/ingest/preview-urls", response_model=UrlGroupingPlan)
+    async def preview_ingest_urls(body: PreviewUrlsRequest) -> UrlGroupingPlan:
+        if not body.urls:
+            raise HTTPException(status_code=400, detail="urls não pode ser vazia")
+        return group_urls_for_ingest(
+            list(body.urls),
+            repo=resolved_repo,
+            site_config=body.site_config,
+        )
+
     @app.get("/api/web/session-status")
     async def web_session_status() -> dict[str, object]:
         storage_path = resolved_settings.web_storage_state_path
@@ -1014,6 +1045,99 @@ def create_app(
         if record is None:
             raise HTTPException(status_code=404, detail=f"job não encontrado: {job_id}")
         return record
+
+    @app.post("/api/jobs/{job_id}/cancel", response_model=JobRecord)
+    async def cancel_job(job_id: str) -> JobRecord:
+        record = resolved_job_manager.cancel_job(job_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"job não encontrado: {job_id}")
+        return record
+
+    @app.get("/api/logs", response_model=list[LogEntry])
+    async def list_logs(
+        level: str | None = Query(default=None),
+        job_id: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=2000),
+    ) -> list[LogEntry]:
+        normalized_level: LogLevel | None = None
+        if level is not None and str(level).strip():
+            candidate = str(level).strip().upper()
+            if candidate not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+                raise HTTPException(status_code=400, detail=f"level inválido: {level}")
+            normalized_level = cast(LogLevel, candidate)
+        return resolved_log_store.query(
+            level=normalized_level,
+            job_id=job_id,
+            q=q,
+            limit=int(limit),
+        )
+
+    @app.get("/api/logs/export")
+    async def export_logs(
+        format: str = Query(default="zip"),
+        job_id: str | None = Query(default=None),
+        level: str | None = Query(default=None),
+        include_doctor: bool = Query(default=True),
+    ) -> Response:
+        normalized_format = str(format).strip().lower()
+        if normalized_format not in ("jsonl", "txt", "zip"):
+            raise HTTPException(
+                status_code=400, detail=f"formato não suportado: {format}"
+            )
+        normalized_level: LogLevel | None = None
+        if level is not None and str(level).strip():
+            candidate_level = str(level).strip().upper()
+            if candidate_level not in ("DEBUG", "INFO", "WARNING", "ERROR"):
+                raise HTTPException(status_code=400, detail=f"level inválido: {level}")
+            normalized_level = cast(LogLevel, candidate_level)
+        extra_files: dict[str, bytes] = {}
+        if normalized_format == "zip":
+            stats_dump = redact_secrets(
+                resolved_repo.get_stats().model_dump(mode="json")
+            )
+            extra_files["stats.json"] = json.dumps(
+                stats_dump, ensure_ascii=False
+            ).encode("utf-8")
+            jobs_dump = redact_secrets(
+                {
+                    "jobs": [
+                        job.model_dump(mode="json")
+                        for job in resolved_job_manager.list_jobs(limit=50)
+                    ]
+                }
+            )
+            extra_files["jobs.json"] = json.dumps(
+                jobs_dump, ensure_ascii=False
+            ).encode("utf-8")
+            if include_doctor:
+                doctor_report = await asyncio.to_thread(
+                    run_doctor, resolved_settings
+                )
+                doctor_dump = redact_secrets(
+                    doctor_report.model_dump(mode="json")
+                )
+                extra_files["doctor.json"] = json.dumps(
+                    doctor_dump, ensure_ascii=False
+                ).encode("utf-8")
+        payload, media_type, filename = resolved_log_store.export_bytes(
+            cast(ExportFormat, normalized_format),
+            job_id=job_id,
+            level=normalized_level,
+            extra_files=extra_files,
+        )
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"'
+            },
+        )
+
+    @app.delete("/api/logs")
+    async def clear_logs() -> dict[str, int]:
+        cleared = resolved_log_store.clear()
+        return {"cleared": int(cleared)}
 
     @app.post("/api/assets/batch-status", response_model=BatchStatusResult)
     async def batch_status(body: BatchStatusRequest) -> BatchStatusResult:

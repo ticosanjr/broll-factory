@@ -483,6 +483,27 @@
     return UI.JobsDock.track(jobId, "Job", ui, onDone);
   }
 
+  function parseIngestUrls() {
+    var box = $("ingest-urls");
+    return box ? box.value.split(/\s+/).filter(Boolean) : [];
+  }
+
+  function buildSiteConfigFromUi() {
+    var durationInput = $("ingest-site-duration");
+    return {
+      duration_sec: Number(durationInput && durationInput.value ? durationInput.value : 8),
+      camera_preset: ($("ingest-site-camera") || {}).value || "gentle_orbit",
+      scroll_mode: ($("ingest-site-scroll") || {}).value || "down",
+      window_fit: ($("ingest-site-window-fit") || {}).value || "adaptive",
+      animated: Boolean($("ingest-site-animated") && $("ingest-site-animated").checked),
+      enable_3d: Boolean($("ingest-site-3d") && $("ingest-site-3d").checked),
+      enable_scroll: true,
+      enable_highlight: Boolean(
+        $("ingest-site-highlight") && $("ingest-site-highlight").checked
+      ),
+    };
+  }
+
   /* ---------------- ingestão & criação ---------------- */
 
   var ingestBtn = $("ingest-btn");
@@ -503,19 +524,8 @@
       }
       var fitSelect = $("ingest-fit-mode");
       var kenBurnsInput = $("ingest-ken-burns");
-      var durationInput = $("ingest-site-duration");
       var clipsInput = $("ingest-clips-per-video");
-      var siteConfig = {
-        duration_sec: Number(durationInput && durationInput.value ? durationInput.value : 10),
-        camera_preset: ($("ingest-site-camera") || {}).value || "full_turn",
-        scroll_mode: ($("ingest-site-scroll") || {}).value || "down_up",
-        animated: Boolean($("ingest-site-animated") && $("ingest-site-animated").checked),
-        enable_3d: Boolean($("ingest-site-3d") && $("ingest-site-3d").checked),
-        enable_scroll: true,
-        enable_highlight: Boolean(
-          $("ingest-site-highlight") && $("ingest-site-highlight").checked
-        ),
-      };
+      var siteConfig = buildSiteConfigFromUi();
       UI.withLoading(ingestBtn, async function () {
         try {
           var response = await apiFetch("/api/jobs/ingest", {
@@ -535,12 +545,37 @@
             })
           });
           var job = await response.json();
-          pollJob(job.job_id, { wrap: $("job-progress-wrap"), bar: $("job-progress-bar"), label: $("job-progress-label") }, async function (current) {
+          var cancelBtn = $("job-cancel-btn");
+          if (cancelBtn) {
+            cancelBtn.style.display = "";
+            cancelBtn.disabled = false;
+            cancelBtn.textContent = "Parar";
+            cancelBtn.onclick = async function () {
+              cancelBtn.disabled = true;
+              cancelBtn.textContent = "Cancelando...";
+              try {
+                await apiFetch("/api/jobs/" + encodeURIComponent(job.job_id) + "/cancel", { method: "POST" });
+                cancelBtn.textContent = "Cancelado";
+                toast("Cancelamento solicitado.", "warn");
+              } catch (e) {
+                cancelBtn.disabled = false;
+                cancelBtn.textContent = "Parar";
+                toast(e.message, "error");
+              }
+            };
+          }
+          pollJob(job.job_id, { wrap: $("job-progress-wrap"), bar: $("job-progress-bar"), label: $("job-progress-label"), meta: $("job-progress-meta") }, async function (current) {
+            var cancelBtnDone = $("job-cancel-btn");
+            if (cancelBtnDone) { cancelBtnDone.style.display = "none"; }
             var errors = current.errors || [];
             var text =
               "Criados: " + (current.created_ids || []).length +
+              " · Reutilizados: " + (current.reused_ids || []).length +
               " · Erros: " + errors.length;
-            if (errors.length) {
+            if (current.status === "cancelled") {
+              text = "Cancelado · " + text;
+              toast("Ingestão cancelada.", "warn");
+            } else if (errors.length) {
               text += " · Primeiro erro: " + String(errors[0]);
               toast("Ingestão concluída com erros: " + String(errors[0]), "warn");
             } else {
@@ -552,6 +587,63 @@
           });
         } catch (e) {
           reportEl.textContent = "Erro ao enfileirar ingestão: " + e.message;
+          toast(e.message, "error");
+        }
+      });
+    });
+  }
+
+  var groupBtn = $("ingest-group-btn");
+  if (groupBtn) {
+    groupBtn.addEventListener("click", function () {
+      var box = $("ingest-groups");
+      if (!box) { return; }
+      var urls = parseIngestUrls();
+      if (!urls.length) {
+        box.replaceChildren();
+        box.appendChild(el("div", "muted", "Cole ao menos uma URL para organizar por tipo."));
+        toast("Cole ao menos uma URL para organizar.", "warn");
+        return;
+      }
+      UI.withLoading(groupBtn, async function () {
+        try {
+          var response = await apiFetch("/api/ingest/preview-urls", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ urls: urls, site_config: buildSiteConfigFromUi() }),
+          });
+          var plan = await response.json();
+          box.replaceChildren();
+          box.appendChild(el("div", "muted",
+            "Total " + (plan.total_urls || 0) +
+            " · Criar " + (plan.to_create || 0) +
+            " · Já existe (reúso) " + (plan.to_reuse_db || 0) +
+            " · Duplicado no lote " + (plan.dedup_in_batch || 0) +
+            " · Inválidos " + (plan.invalid_count || 0)
+          ));
+          (plan.groups || []).forEach(function (bucket) {
+            if (!bucket.total) { return; }
+            var card = el("div", "url-group");
+            card.appendChild(el("h5", null, String(bucket.label || bucket.kind || "")));
+            card.appendChild(el("div", "url-group-counts",
+              bucket.total + " links · Criar " + (bucket.to_create || 0) +
+              " · Já existe (reúso) " + (bucket.to_reuse || 0) +
+              " · Duplicado no lote " + (bucket.dedup_in_batch || 0)
+            ));
+            var list = el("div", "url-group-items");
+            (bucket.items || []).slice(0, 12).forEach(function (item) {
+              var row = el("div");
+              row.textContent = String(item.raw_url || "") + " — " + String(item.action || "");
+              row.title = String(item.raw_url || "");
+              list.appendChild(row);
+            });
+            if ((bucket.items || []).length > 12) {
+              list.appendChild(el("div", "muted", "…e mais " + (bucket.items.length - 12) + " itens"));
+            }
+            card.appendChild(list);
+            box.appendChild(card);
+          });
+        } catch (e) {
           toast(e.message, "error");
         }
       });
@@ -1610,6 +1702,70 @@
     }
   }
 
+  async function loadLogs() {
+    var viewer = $("logs-viewer");
+    if (!viewer) { return; }
+    var params = new URLSearchParams();
+    var levelEl = $("logs-level");
+    if (levelEl && levelEl.value) { params.set("level", levelEl.value); }
+    var jobEl = $("logs-job-id");
+    if (jobEl && jobEl.value.trim()) { params.set("job_id", jobEl.value.trim()); }
+    var qEl = $("logs-q");
+    if (qEl && qEl.value.trim()) { params.set("q", qEl.value.trim()); }
+    params.set("limit", "200");
+    try {
+      var response = await apiFetch("/api/logs?" + params.toString());
+      var entries = await response.json();
+      viewer.replaceChildren();
+      if (!entries.length) {
+        viewer.appendChild(el("div", "muted", "Nenhum log encontrado."));
+        return;
+      }
+      entries.forEach(function (entry) {
+        var level = String(entry.level || "INFO");
+        var line = el("div", "log-line lvl-" + level);
+        line.appendChild(el("span", "lvl-badge lvl-" + level, level));
+        var text =
+          String(entry.timestamp_utc || "") + " " +
+          String(entry.logger || "") + " " +
+          String(entry.event || "") + " — " + String(entry.message || "");
+        if (entry.job_id) { text += " · job " + entry.job_id; }
+        if (entry.stage) { text += " · " + entry.stage; }
+        var span = el("span", null, text);
+        span.title = entry.url ? String(entry.url) : "";
+        line.appendChild(span);
+        viewer.appendChild(line);
+      });
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  }
+
+  async function exportLogs(fmt) {
+    var params = new URLSearchParams();
+    params.set("format", fmt);
+    params.set("include_doctor", "true");
+    var levelEl = $("logs-level");
+    if (levelEl && levelEl.value) { params.set("level", levelEl.value); }
+    var jobEl = $("logs-job-id");
+    if (jobEl && jobEl.value.trim()) { params.set("job_id", jobEl.value.trim()); }
+    var response = await apiFetch("/api/logs/export?" + params.toString());
+    var blob = await response.blob();
+    var filename = fmt === "jsonl"
+      ? "broll-factory.jsonl"
+      : fmt === "txt"
+        ? "broll-factory.txt"
+        : "broll-factory-debug.zip";
+    var objectUrl = URL.createObjectURL(blob);
+    var link = el("a");
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+  }
+
   async function loadSystem() {
     var statsBox = $("stats-cards");
     var doctorBox = $("doctor-list");
@@ -1670,6 +1826,42 @@
     });
     UI.refreshBadges();
     await refreshWebSessionBadge();
+    await loadLogs();
+  }
+
+  var logsRefreshBtn = $("logs-refresh");
+  if (logsRefreshBtn) {
+    logsRefreshBtn.addEventListener("click", function () {
+      loadLogs().catch(function (e) { toast(e.message, "error"); });
+    });
+  }
+  [["logs-export-jsonl", "jsonl"], ["logs-export-txt", "txt"], ["logs-export-zip", "zip"]].forEach(function (pair) {
+    var exportBtn = $(pair[0]);
+    if (exportBtn) {
+      exportBtn.addEventListener("click", function () {
+        exportLogs(pair[1]).catch(function (e) { toast(e.message, "error"); });
+      });
+    }
+  });
+  var logsClearBtn = $("logs-clear");
+  if (logsClearBtn) {
+    logsClearBtn.addEventListener("click", async function () {
+      var confirmed = await UI.confirmDialog({
+        title: "Limpar logs",
+        message: "Apaga todos os logs estruturados registrados?",
+        confirmLabel: "Limpar",
+        danger: true,
+      });
+      if (!confirmed) { return; }
+      try {
+        var response = await apiFetch("/api/logs", { method: "DELETE" });
+        var data = await response.json();
+        toast("Logs limpos: " + (data.cleared || 0) + " entradas removidas.", "success");
+        await loadLogs();
+      } catch (e) {
+        toast(e.message, "error");
+      }
+    });
   }
 
   var systemRefresh = $("system-refresh");

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import re
+import unicodedata
 from pathlib import Path
 from typing import Literal
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse
 
 from broll_factory.io_utils import write_bytes_atomic
 
@@ -98,6 +100,147 @@ def infer_locale_from_url(url: str, default_locale: str = "auto") -> str:
     return "en-US"
 
 
+_TRACKING_QUERY_PREFIXES = ("utm_", "mc_", "oly_")
+_TRACKING_QUERY_KEYS = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "dclid",
+        "msclkid",
+        "ref",
+        "ref_src",
+        "ref_url",
+        "si",
+        "feature",
+        "s",
+        "t",
+        "igsh",
+        "yclid",
+        "_hsenc",
+        "_hsmi",
+        "spm",
+    }
+)
+_YOUTUBE_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"})
+_X_HOSTS = frozenset({"x.com", "www.x.com", "twitter.com", "www.twitter.com", "m.twitter.com"})
+_DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
+_SLASHES_RE = re.compile(r"/{2,}")
+_ANCHOR_QUOTE_MAP = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u00ab": '"',
+        "\u00bb": '"',
+    }
+)
+
+
+def _is_tracking_key(key: str, *, is_youtube: bool = False) -> bool:
+    lowered = str(key).casefold()
+    if is_youtube and lowered == "v":
+        return False
+    if lowered.startswith(_TRACKING_QUERY_PREFIXES):
+        return True
+    return lowered in _TRACKING_QUERY_KEYS
+
+
+def _youtube_video_id(
+    host: str, path: str, query_pairs: list[tuple[str, str]]
+) -> str | None:
+    if host == "youtu.be":
+        segments = [segment for segment in path.split("/") if segment]
+        return segments[0] if segments else None
+    cleaned_path = path.rstrip("/") or "/"
+    if cleaned_path == "/watch":
+        for key, value in query_pairs:
+            if key == "v" and value:
+                return value
+        return None
+    for prefix in ("/shorts/", "/embed/", "/live/", "/v/"):
+        if cleaned_path.startswith(prefix):
+            segment = cleaned_path[len(prefix) :].split("/", 1)[0]
+            return segment or None
+    return None
+
+
+def _x_status_id(path: str) -> str | None:
+    segments = [segment for segment in path.split("/") if segment]
+    for index, segment in enumerate(segments[:-1]):
+        if segment == "status" and segments[index + 1]:
+            return segments[index + 1]
+    return None
+
+
+def canonicalize_url(url: str) -> str:
+    """URL canônica determinística para deduplicação (sem tracking/fragmento)."""
+    text = str(url).strip()
+    if not text:
+        raise ValueError("url vazia")
+    if text.startswith("data:"):
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return f"data-sha256:{digest[:24]}"
+    parsed = urlparse(text)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"esquema de URL não suportado: {scheme or '<vazio>'}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("URL sem hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"porta inválida na URL: {exc}") from exc
+    raw_path = parsed.path or "/"
+    path = _SLASHES_RE.sub("/", raw_path)
+    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    if host in _YOUTUBE_HOSTS:
+        video_id = _youtube_video_id(host, path, query_pairs)
+        if video_id:
+            return f"https://www.youtube.com/watch?v={video_id}"
+    if host in _X_HOSTS:
+        tweet_id = _x_status_id(path)
+        if tweet_id:
+            return f"https://x.com/i/status/{tweet_id}"
+    if host in _YOUTUBE_HOSTS:
+        display_host = host
+    elif host.startswith("www."):
+        display_host = host[len("www.") :]
+    else:
+        display_host = host
+    if ":" in display_host and not display_host.startswith("["):
+        display_host = f"[{display_host}]"
+    port_part = ""
+    if port is not None and port != _DEFAULT_PORTS[scheme]:
+        port_part = f":{port}"
+    cleaned_path = path
+    if len(cleaned_path) > 1:
+        cleaned_path = cleaned_path.rstrip("/") or "/"
+    is_youtube = host in _YOUTUBE_HOSTS
+    kept_pairs = [
+        (key, value)
+        for key, value in query_pairs
+        if not _is_tracking_key(key, is_youtube=is_youtube)
+    ]
+    kept_pairs.sort(key=lambda pair: (pair[0], pair[1]))
+    query = urlencode(kept_pairs, doseq=True)
+    canonical = f"{scheme}://{display_host}{port_part}{cleaned_path}"
+    if query:
+        canonical = f"{canonical}?{query}"
+    return canonical
+
+
+def normalize_anchor_key(highlight_text: str | None) -> str:
+    """Chave de âncora normalizada (NFKC/casefold/sem espaços extras, máx. 240)."""
+    if highlight_text is None:
+        return ""
+    text = unicodedata.normalize("NFKC", str(highlight_text))
+    text = text.replace("\u00d7", "x").translate(_ANCHOR_QUOTE_MAP)
+    text = re.sub(r"\s+", " ", text).strip().casefold()
+    return text[:240]
+
+
 def detect_block_reason(
     status_code: int | None, title: str, body_text: str
 ) -> str | None:
@@ -159,9 +302,11 @@ def decode_data_uri_to_file(
 
 __all__ = [
     "DATA_URI_MIME_EXT",
+    "canonicalize_url",
     "decode_data_uri_to_file",
     "detect_block_reason",
     "infer_locale_from_url",
+    "normalize_anchor_key",
     "parse_text_fragment",
     "parse_text_fragment_parts",
 ]

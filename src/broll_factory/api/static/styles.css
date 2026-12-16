@@ -290,6 +290,35 @@ button:disabled { opacity: 0.55; cursor: wait; }
   background: var(--accent);
   transition: width 0.3s ease;
 }
+.progress-meta { font-size: 12px; margin: 4px 0; min-height: 16px; }
+.progress-indeterminate { animation: progress-pulse 1.1s ease-in-out infinite alternate; }
+@keyframes progress-pulse { from { opacity: 0.45; } to { opacity: 1; } }
+.url-group {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin: 8px 0;
+}
+.url-group h5 { margin: 0 0 4px; font-size: 14px; }
+.url-group .url-group-counts { font-size: 12px; color: var(--muted); }
+.url-group .url-group-items { font-size: 12px; margin-top: 6px; display: grid; gap: 2px; }
+.log-viewer {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  max-height: 320px;
+  overflow-y: auto;
+  font-size: 12px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+.log-line { display: flex; gap: 8px; align-items: baseline; padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+.log-line .lvl-badge { flex: none; font-weight: 700; }
+.lvl-ERROR { color: var(--error); }
+.lvl-WARNING { color: var(--warn); }
+.lvl-INFO { color: var(--accent); }
+.lvl-DEBUG { color: var(--muted); }
 
 /* Galeria */
 #gallery-grid {

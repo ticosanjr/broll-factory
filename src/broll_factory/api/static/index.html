@@ -9,7 +9,7 @@
 <body>
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">broll-factory <span>v0.7</span></div>
+    <div class="brand">broll-factory <span>v0.9</span></div>
     <div class="status-line">
       <span id="api-status-dot" data-tooltip="Saúde da conexão com a API local (atualizado pela UI)"></span>
       <span>Jobs ativos:</span><span class="badge-count" id="badge-jobs-count">0</span>
@@ -208,10 +208,16 @@
             </div>
             <div class="row">
               <label class="field-label" for="ingest-site-duration">Duração do site (s)
-                <input type="number" id="ingest-site-duration" value="10" min="1" max="60" step="0.5" data-tooltip="Quanto tempo dura cada B-roll gerado a partir de uma página">
+                <input type="number" id="ingest-site-duration" value="8" min="1" max="60" step="0.5" data-tooltip="Quanto tempo dura cada B-roll gerado a partir de uma página">
               </label>
               <label class="field-label" for="ingest-site-camera">Câmera do site
-                <select id="ingest-site-camera" data-tooltip="full_turn gira e volta; spin_360 dá a volta completa; flat é plano 2D; static fica parado">
+                <select id="ingest-site-camera" data-tooltip="Órbita suave é o padrão elegante; full_turn gira e volta; spin_360 dá a volta completa; flat é plano 2D; static fica parado">
+                  <option value="gentle_orbit" selected>Órbita suave 3D — padrão elegante</option>
+                  <option value="auto_rotate">Rotação automática elegante</option>
+                  <option value="cinematic_push">Empurrão cinematográfico</option>
+                  <option value="drift_left">Deriva à esquerda</option>
+                  <option value="drift_right">Deriva à direita</option>
+                  <option value="showcase_reveal">Revelação showcase</option>
                   <option value="full_turn">Giro completo 3D</option>
                   <option value="spin_360">Giro 360°</option>
                   <option value="tilt_left">Inclinação esquerda</option>
@@ -223,12 +229,20 @@
                 </select>
               </label>
               <label class="field-label" for="ingest-site-scroll">Scroll da página
-                <select id="ingest-site-scroll" data-tooltip="Desce e sobe percorre a página e volta; none mantém a página parada">
+                <select id="ingest-site-scroll" data-tooltip="Desce suavemente é o padrão; desce e sobe percorre a página e volta; none mantém a página parada">
+                  <option value="down" selected>Desce suavemente — padrão</option>
                   <option value="down_up">Desce e sobe</option>
                   <option value="up_down">Sobe e desce</option>
-                  <option value="down">Só para baixo</option>
                   <option value="up">Só para cima</option>
                   <option value="none">Sem scroll (parado)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-site-window-fit">Janela do site
+                <select id="ingest-site-window-fit" data-tooltip="Adaptativa abraça o tamanho da página sem bordas mortas; tela quase cheia ocupa quase todo o quadro">
+                  <option value="adaptive" selected>Adaptativa ao tamanho da página</option>
+                  <option value="wide">Ampla</option>
+                  <option value="fullscreen">Tela quase cheia</option>
+                  <option value="compact">Compacta</option>
                 </select>
               </label>
             </div>
@@ -242,11 +256,20 @@
               </label>
             </div>
           </div>
+          <div class="row">
+            <button type="button" id="ingest-group-btn" class="secondary" data-tooltip="Organiza os links por tipo e prevê criação, reúso e duplicados sem baixar nada">Organizar links por tipo</button>
+          </div>
+          <p class="muted">Regra de páginas: no modo animado, cada página gera 1 B-roll e os links repetidos são reutilizados; no modo estático com âncora localizada na tela, cada trecho distinto gera o seu.</p>
+          <div id="ingest-groups" aria-live="polite"></div>
           <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest" data-tooltip="Enfileira a ingestão em segundo plano e mostra o progresso">Ingerir em lote</button>
           <div id="job-progress-wrap" style="display:none">
             <div id="job-progress-bar"></div>
           </div>
           <div id="job-progress-label"></div>
+          <div id="job-progress-meta" class="progress-meta muted"></div>
+          <div class="row">
+            <button type="button" id="job-cancel-btn" class="danger secondary" style="display:none" data-tooltip="Cancela o job em andamento (cooperativo, entre itens/páginas)">Parar</button>
+          </div>
           <div id="ingest-report" class="muted"></div>
         </div>
       </div>
@@ -573,6 +596,31 @@
           <button type="button" id="system-refresh" class="secondary">Atualizar diagnóstico</button>
         </div>
         <div class="muted">O token é salvo no navegador (localStorage) e enviado como X-API-Key nas chamadas e como ?token= nas URLs de mídia.</div>
+      </div>
+      <div class="surface">
+        <h3>Logs &amp; Debug (Exportar)</h3>
+        <p class="muted">Logs estruturados JSONL com segredos redigidos. Exporte para depuração ou baixe o pacote completo (logs + stats + jobs + doctor).</p>
+        <div class="row">
+          <label class="field-label" for="logs-level">Nível
+            <select id="logs-level" data-tooltip="Filtra por nível de severidade">
+              <option value="">Todos</option>
+              <option value="DEBUG">DEBUG</option>
+              <option value="INFO">INFO</option>
+              <option value="WARNING">WARNING</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+          </label>
+          <input type="text" id="logs-job-id" placeholder="job_id (opcional)" data-tooltip="Filtra logs de um job específico">
+          <input type="text" id="logs-q" placeholder="buscar nos logs" data-tooltip="Busca textual em evento, mensagem, URLs e detalhes">
+          <button type="button" id="logs-refresh" class="secondary">Atualizar logs</button>
+        </div>
+        <div class="row">
+          <button type="button" id="logs-export-jsonl" class="secondary">Exportar JSONL</button>
+          <button type="button" id="logs-export-txt" class="secondary">Exportar TXT</button>
+          <button type="button" id="logs-export-zip">Exportar Pacote Debug (.zip)</button>
+          <button type="button" id="logs-clear" class="danger secondary">Limpar logs</button>
+        </div>
+        <div id="logs-viewer" class="log-viewer" aria-live="polite"></div>
       </div>
     </section>
   </main>

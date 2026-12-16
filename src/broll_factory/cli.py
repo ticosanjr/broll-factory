@@ -24,12 +24,22 @@ from broll_factory.extractors.web import (
     open_interactive_login_session,
 )
 from broll_factory.extractors.web_utils import (
+    canonicalize_url,
     infer_locale_from_url,
     parse_text_fragment,
 )
-from broll_factory.io_utils import read_text_utf8
+from broll_factory.io_utils import read_text_utf8, write_bytes_atomic
+from broll_factory.logging_utils import (
+    ExportFormat,
+    LogLevel,
+    configure_log_store,
+)
 from broll_factory.pipeline.export import export_match_plan_fcpxml
-from broll_factory.pipeline.ingest import IngestPipeline, classify_url
+from broll_factory.pipeline.ingest import (
+    IngestPipeline,
+    classify_url,
+    group_urls_for_ingest,
+)
 from broll_factory.pipeline.maintenance import (
     backfill_dhashes,
     backup_database,
@@ -138,8 +148,9 @@ def _site_config_from_args(args: argparse.Namespace, settings: Settings) -> Site
             if duration is not None
             else float(settings.site_default_duration_sec)
         ),
-        camera_preset=getattr(args, "site_camera", "full_turn") or "full_turn",
-        scroll_mode=getattr(args, "site_scroll", "down_up") or "down_up",
+        camera_preset=getattr(args, "site_camera", "gentle_orbit") or "gentle_orbit",
+        scroll_mode=getattr(args, "site_scroll", "down") or "down",
+        window_fit=getattr(args, "window_fit", "adaptive") or "adaptive",
         animated=not bool(getattr(args, "site_static", False)),
         enable_3d=not bool(getattr(args, "site_flat", False)),
         enable_scroll=not bool(getattr(args, "no_site_scroll", False)),
@@ -169,12 +180,30 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
         return 2
     settings = _settings_from_args(args)
     repo = _build_repo(settings)
-    pipeline = _build_pipeline(settings, repo, no_embed=bool(args.no_embed))
     try:
         site_config = _site_config_from_args(args, settings)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    if bool(getattr(args, "group_preview", False)):
+        plan = group_urls_for_ingest(urls, repo=repo, site_config=site_config)
+        if getattr(args, "json", False):
+            print(json.dumps(plan.model_dump(mode="json"), ensure_ascii=False))
+        else:
+            print(
+                f"total={plan.total_urls} criar={plan.to_create} "
+                f"reuso={plan.to_reuse_db} duplicado_lote={plan.dedup_in_batch} "
+                f"inválidos={plan.invalid_count}"
+            )
+            for bucket in plan.groups:
+                if bucket.total > 0:
+                    print(
+                        f"{bucket.label}: total={bucket.total} "
+                        f"criar={bucket.to_create} reuso={bucket.to_reuse} "
+                        f"duplicado_lote={bucket.dedup_in_batch}"
+                    )
+        return 0
+    pipeline = _build_pipeline(settings, repo, no_embed=bool(args.no_embed))
     try:
         report = pipeline.ingest_urls_batch(
             urls,
@@ -899,11 +928,16 @@ def _cmd_verify_urls(args: argparse.Namespace) -> int:
             )
             continue
         base_url, highlight_text = parse_text_fragment(url)
+        try:
+            canonical_url = canonicalize_url(url)
+        except ValueError:
+            canonical_url = ""
         entry: dict[str, object] = {
             "url": url,
             "valid": True,
             "kind": kind,
             "base_url": base_url,
+            "canonical_url": canonical_url,
             "highlight_text": highlight_text,
             "locale": infer_locale_from_url(url, settings.web_default_locale),
         }
@@ -957,11 +991,16 @@ def _cmd_verify_urls(args: argparse.Namespace) -> int:
                         live_failures += 1
 
     unique_bases = sorted(web_bases)
+    group_counts: dict[str, int] = {}
+    for entry in results:
+        group_kind = str(entry.get("kind") or "invalid")
+        group_counts[group_kind] = group_counts.get(group_kind, 0) + 1
     payload: dict[str, object] = {
         "results": results,
         "total": len(urls),
         "valid": len(urls) - len(invalid),
         "invalid": invalid,
+        "groups": group_counts,
         "unique_base_urls": unique_bases,
         "unique_base_url_count": len(unique_bases),
         "youtube_count": len(video_urls),
@@ -978,7 +1017,8 @@ def _cmd_verify_urls(args: argparse.Namespace) -> int:
             else:
                 print(
                     f"OK {entry.get('kind')} {entry.get('base_url')} "
-                    f"locale={entry.get('locale')}"
+                    f"locale={entry.get('locale')} "
+                    f"canonical={entry.get('canonical_url', '')}"
                 )
         print(
             f"total={len(urls)} valid={len(urls) - len(invalid)} "
@@ -986,6 +1026,58 @@ def _cmd_verify_urls(args: argparse.Namespace) -> int:
         )
     if invalid or live_failures:
         return 2
+    return 0
+
+
+def _cmd_export_logs(args: argparse.Namespace) -> int:
+    settings = _settings_from_args(args)
+    out_path = Path(str(getattr(args, "out", "")))
+    format_arg = getattr(args, "format", None)
+    suffix = out_path.suffix.lower()
+    if format_arg:
+        fmt = str(format_arg).strip().lower()
+    elif suffix in (".zip", ".jsonl", ".txt"):
+        fmt = suffix[1:]
+    elif suffix:
+        print(
+            f"formato não suportado para {out_path} "
+            "(use .zip/.jsonl/.txt ou --format zip|jsonl|txt)",
+            file=sys.stderr,
+        )
+        return 2
+    else:
+        fmt = "zip"
+    if fmt not in ("zip", "jsonl", "txt"):
+        print(f"formato não suportado: {fmt}", file=sys.stderr)
+        return 2
+    store = None
+    try:
+        store = configure_log_store(settings)
+        extra_files: dict[str, bytes] = {}
+        if fmt == "zip":
+            repo = _build_repo(settings)
+            extra_files["stats.json"] = json.dumps(
+                repo.get_stats().model_dump(mode="json"), ensure_ascii=False
+            ).encode("utf-8")
+            if not bool(getattr(args, "no_doctor", False)):
+                extra_files["doctor.json"] = json.dumps(
+                    run_doctor(settings).model_dump(mode="json"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+        payload, _media_type, _filename = store.export_bytes(
+            cast(ExportFormat, fmt),
+            job_id=getattr(args, "job_id", None),
+            level=cast(LogLevel | None, getattr(args, "level", None)),
+            extra_files=extra_files,
+        )
+        write_bytes_atomic(out_path, payload)
+    except (OSError, ValueError) as exc:
+        print(f"erro ao exportar logs: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if store is not None:
+            store.close()
+    print(f"logs exportados: {out_path} ({len(payload)} bytes, formato {fmt})")
     return 0
 
 
@@ -1213,6 +1305,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument(
         "--site-camera",
         choices=[
+            "gentle_orbit",
+            "cinematic_push",
+            "drift_left",
+            "drift_right",
+            "showcase_reveal",
+            "auto_rotate",
             "static",
             "flat",
             "tilt_left",
@@ -1222,17 +1320,23 @@ def build_parser() -> argparse.ArgumentParser:
             "full_turn",
             "spin_360",
         ],
-        default="full_turn",
+        default="gentle_orbit",
     )
     p_ingest.add_argument(
         "--site-scroll",
         choices=["none", "down", "up", "down_up", "up_down"],
-        default="down_up",
+        default="down",
+    )
+    p_ingest.add_argument(
+        "--window-fit",
+        choices=["adaptive", "wide", "compact", "fullscreen"],
+        default="adaptive",
     )
     p_ingest.add_argument("--site-static", action="store_true")
     p_ingest.add_argument("--site-flat", action="store_true")
     p_ingest.add_argument("--no-site-scroll", action="store_true")
     p_ingest.add_argument("--no-site-highlight", action="store_true")
+    p_ingest.add_argument("--group-preview", action="store_true")
     p_ingest.add_argument("--slice-long", action="store_true")
     p_ingest.add_argument("--clips-per-video", type=int, default=5)
     p_ingest.add_argument("--no-embed", action="store_true")
@@ -1434,6 +1538,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify_urls.add_argument("--live", action="store_true")
     p_verify_urls.add_argument("--json", action="store_true")
     p_verify_urls.set_defaults(handler=_cmd_verify_urls)
+
+    p_export_logs = subparsers.add_parser(
+        "export-logs",
+        parents=[common],
+        help="exportar logs estruturados (jsonl/txt/zip) com segredos redigidos",
+    )
+    p_export_logs.add_argument("--out", required=True)
+    p_export_logs.add_argument(
+        "--format", choices=["zip", "jsonl", "txt"], default=None
+    )
+    p_export_logs.add_argument("--job-id", default=None)
+    p_export_logs.add_argument(
+        "--level", choices=["DEBUG", "INFO", "WARNING", "ERROR"], default=None
+    )
+    p_export_logs.add_argument("--no-doctor", action="store_true")
+    p_export_logs.set_defaults(handler=_cmd_export_logs)
 
     p_seed_music = subparsers.add_parser(
         "seed-music", parents=[common], help="gerar pack inicial de 4 beds de música"
