@@ -136,7 +136,7 @@ def _register_mov(
 
 def _proxy_path(settings: Settings, record_id: int, sha256: str) -> Path:
     thumb_dir = Path(settings.thumb_dir or (settings.data_dir / "thumbs"))
-    return thumb_dir / f"preview_{record_id}_{sha256[:12]}.mp4"
+    return thumb_dir / f"preview_v2_{record_id}_{sha256[:12]}.mp4"
 
 
 def test_build_web_preview_mp4_validation_and_atomic(tmp_path: Path) -> None:

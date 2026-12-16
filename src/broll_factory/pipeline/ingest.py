@@ -71,7 +71,9 @@ from broll_factory.render.renderer import (
     TweetCardPayload,
     render_site_3d,
     render_tweet_card,
+    resolve_site_wallpaper_payload,
 )
+from broll_factory.render.styles_config import resolve_aspect_dimensions
 from broll_factory.search.embedder import Embedder, SemanticSearchEngine
 
 UrlKind = Literal["tweet", "video", "image", "website", "data_video", "data_image"]
@@ -587,6 +589,7 @@ class IngestPipeline:
                     passages,
                     capture_dir,
                     session=web_session,
+                    viewport_mode=site_config.viewport_mode,
                     cancel_event=cancel_event,
                 )
             except OperationCancelledError:
@@ -676,6 +679,7 @@ class IngestPipeline:
                 cookies_file=self.settings.ytdlp_cookies_file,
                 cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
                 js_runtime=self.settings.ytdlp_js_runtime,
+                remote_components=self.settings.ytdlp_remote_components,
             )
             normalized_temp = work_dir / "tweet_video_normalized.mp4"
             normalize_video(
@@ -797,6 +801,20 @@ class IngestPipeline:
     ) -> list[AssetRecord]:
         resolved_site_config = self._resolved_site_config(site_config)
         resolved_session = self._resolved_web_session(web_session)
+        resolved_wallpaper = resolve_site_wallpaper_payload(
+            resolved_site_config.wallpaper, self.settings.wallpapers_dir
+        )
+        resolved_wallpaper_model = resolved_site_config.wallpaper
+        if resolved_wallpaper_model is not None and resolved_wallpaper is not None:
+            resolved_uri = resolved_wallpaper.get("image_data_uri")
+            if (
+                isinstance(resolved_uri, str)
+                and resolved_uri
+                and resolved_wallpaper_model.image_data_uri != resolved_uri
+            ):
+                resolved_wallpaper_model = resolved_wallpaper_model.model_copy(
+                    update={"image_data_uri": resolved_uri}
+                )
         base_url, fragment_text = parse_text_fragment(url)
         effective_highlight = (
             fragment_text if resolved_site_config.enable_highlight else None
@@ -863,6 +881,7 @@ class IngestPipeline:
                 extract_images=True,
                 highlight_text=effective_highlight,
                 session=resolved_session,
+                viewport_mode=resolved_site_config.viewport_mode,
                 cancel_event=cancel_event,
             )
         else:
@@ -871,6 +890,7 @@ class IngestPipeline:
                 capture_dir,
                 highlight_text=effective_highlight,
                 session=resolved_session,
+                viewport_mode=resolved_site_config.viewport_mode,
                 cancel_event=cancel_event,
             )
         check_cancelled(cancel_event, "site_render")
@@ -939,8 +959,22 @@ class IngestPipeline:
             animated=bool(resolved_site_config.animated),
             enable_3d=bool(resolved_site_config.enable_3d),
             enable_scroll=bool(resolved_site_config.enable_scroll),
+            scroll_easing=resolved_site_config.scroll_easing,
+            camera_easing=resolved_site_config.camera_easing,
+            zoom_easing=resolved_site_config.zoom_easing,
+            zoom_start=float(resolved_site_config.zoom_start),
+            zoom_end=float(resolved_site_config.zoom_end),
+            viewport_mode=resolved_site_config.viewport_mode,
+            aspect_preset=resolved_site_config.aspect_preset,
+            show_chrome=bool(resolved_site_config.show_chrome),
+            wallpaper=resolved_wallpaper_model,
+        )
+        render_w, render_h = resolve_aspect_dimensions(
+            resolved_site_config.aspect_preset
         )
         render_options = RenderOptions(
+            width=render_w,
+            height=render_h,
             duration_sec=float(resolved_site_config.duration_sec),
             alpha=bool(alpha),
             alpha_format=alpha_fmt,
@@ -1050,6 +1084,7 @@ class IngestPipeline:
                 cookies_file=self.settings.ytdlp_cookies_file,
                 cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
                 js_runtime=self.settings.ytdlp_js_runtime,
+                remote_components=self.settings.ytdlp_remote_components,
             )
             uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
             tags = _merged_tags(["tipo:footage", uso_tag], extra_tags)
@@ -1394,6 +1429,7 @@ class IngestPipeline:
                         cookies_file=self.settings.ytdlp_cookies_file,
                         cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
                         js_runtime=self.settings.ytdlp_js_runtime,
+                        remote_components=self.settings.ytdlp_remote_components,
                     )
                 )
                 source_url = str(url_or_path)

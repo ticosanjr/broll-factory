@@ -138,7 +138,7 @@ def test_elegant_defaults_and_literals() -> None:
     assert config.duration_sec == 8.0
     assert config.camera_preset == "gentle_orbit"
     assert config.scroll_mode == "down"
-    assert config.window_fit == "adaptive"
+    assert config.window_fit == "fill"
     assert config.tilt_x_deg == 3.5
     assert config.tilt_y_deg == -6.0
     assert ELEGANT_SITE_PRESETS == (
@@ -165,13 +165,14 @@ def test_elegant_defaults_and_literals() -> None:
         "spin_360",
     }
     assert set(get_args(SiteWindowFit)) == {
+        "fill",
         "adaptive",
         "wide",
         "compact",
         "fullscreen",
     }
     payload = Site3DPayload(screenshot_path=Path("shot.png"))
-    assert payload.window_fit == "adaptive"
+    assert payload.window_fit == "fill"
 
 
 def test_template_declares_presets_and_window_fits() -> None:

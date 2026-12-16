@@ -85,6 +85,10 @@
 
     var stage = document.getElementById("stage");
     stage.replaceChildren();
+    var alphaOn = state.alpha === true || (styleObj && styleObj.alpha === true);
+    if (styleObj && styleObj.wallpaper && !alphaOn) {
+      Common.applyWallpaper(stage, styleObj.wallpaper);
+    }
     cardEl = el("div", null);
     cardEl.id = "card";
 

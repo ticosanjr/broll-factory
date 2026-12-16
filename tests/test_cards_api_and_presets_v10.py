@@ -109,7 +109,7 @@ def test_cards_catalog_endpoint(tmp_path: Path) -> None:
     assert response.status_code == 200
     body = response.json()
     kinds = [card["kind"] for card in body["cards"]]
-    assert len(kinds) == 9
+    assert len(kinds) == 13
     assert "stat" in kinds and "social_comment" in kinds
     assert "tech_dark" in body["style_presets"]
     assert "cinematic_warm" in body["look_effects"]

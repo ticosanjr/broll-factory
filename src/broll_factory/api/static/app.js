@@ -61,6 +61,7 @@
     document.querySelectorAll(".tab-panel").forEach(function (panel) {
       panel.classList.toggle("active", panel.id === "tab-" + name);
     });
+    if (name === "inbox") { loadQueue().catch(function (e) { toast(e.message); }); }
     if (name === "gallery") { loadGallery(0).catch(function (e) { toast(e.message); }); }
     if (name === "system" && !state.systemLoaded) {
       state.systemLoaded = true;
@@ -311,6 +312,11 @@
       card.addEventListener("mouseleave", function () { video.pause(); });
       card.addEventListener("focusin", function () { setActive(index); playCardMedia(card); });
       card.appendChild(video);
+      var videoStatus = el("div", "muted video-preview-status", "carregando preview…");
+      video.addEventListener("loadedmetadata", function () { videoStatus.hidden = true; });
+      video.addEventListener("loadeddata", function () { videoStatus.hidden = true; });
+      video.addEventListener("error", function () { videoStatus.hidden = true; });
+      card.appendChild(videoStatus);
     }
     card.addEventListener("mouseenter", function () {
       setActive(index);
@@ -415,6 +421,97 @@
     var asset = activeAsset();
     if (asset) { tagsInput.value = (asset.tags || []).join(", "); }
     UI.refreshBadges();
+  }
+
+  async function loadQueuePreservingSelection() {
+    var selectedIds = {};
+    queueEl.querySelectorAll(".batch-select:checked").forEach(function (input) {
+      selectedIds[String(input.value)] = true;
+    });
+    var previousActive = activeAsset();
+    var activeId = previousActive ? String(previousActive.id) : null;
+    var response = await apiFetch(
+      "/api/assets?status=inbox&media_type=" + state.mediaType + "&limit=100"
+    );
+    var fetched = await response.json();
+    var existingCards = Array.prototype.slice.call(
+      queueEl.querySelectorAll(".card")
+    );
+    if (!existingCards.length) {
+      state.assets = fetched;
+      var foundIndex = 0;
+      if (activeId) {
+        for (var idx = 0; idx < fetched.length; idx += 1) {
+          if (String(fetched[idx].id) === activeId) { foundIndex = idx; break; }
+        }
+      }
+      state.activeIndex = foundIndex;
+      renderQueue();
+    } else {
+      var existingById = {};
+      existingCards.forEach(function (node) {
+        existingById[String(node.dataset.assetId)] = node;
+      });
+      var fetchedIds = {};
+      fetched.forEach(function (item) { fetchedIds[String(item.id)] = true; });
+      existingCards.forEach(function (node) {
+        if (!fetchedIds[String(node.dataset.assetId)]) { node.remove(); }
+      });
+      var newAssets = fetched.filter(function (item) {
+        return !existingById[String(item.id)];
+      });
+      for (var newIndex = newAssets.length - 1; newIndex >= 0; newIndex -= 1) {
+        var newAsset = newAssets[newIndex];
+        queueEl.insertBefore(cardFor(newAsset, 0), queueEl.firstChild);
+      }
+      state.assets = fetched;
+      var nextActiveIndex = 0;
+      if (activeId) {
+        for (var scan = 0; scan < fetched.length; scan += 1) {
+          if (String(fetched[scan].id) === activeId) {
+            nextActiveIndex = scan;
+            break;
+          }
+        }
+      }
+      state.activeIndex = nextActiveIndex;
+      var currentActive = fetched[nextActiveIndex];
+      var currentCards = Array.prototype.slice.call(
+        queueEl.querySelectorAll(".card")
+      );
+      if (!currentCards.length) {
+        renderQueue();
+      } else {
+        currentCards.forEach(function (node, cardIndex) {
+          node.classList.toggle("active", cardIndex === state.activeIndex);
+        });
+        renderInspector(activeAsset());
+        if (
+          activeId &&
+          (!currentActive || String(currentActive.id) !== activeId)
+        ) {
+          tagsInput.value = currentActive
+            ? (currentActive.tags || []).join(", ")
+            : "";
+        } else if (!activeId) {
+          var firstAsset = activeAsset();
+          if (firstAsset) { tagsInput.value = (firstAsset.tags || []).join(", "); }
+        }
+      }
+    }
+    queueEl.querySelectorAll(".batch-select").forEach(function (input) {
+      input.checked = Boolean(selectedIds[String(input.value)]);
+    });
+    var selectAllBox = $("select-all-assets");
+    if (selectAllBox) {
+      var boxes = queueEl.querySelectorAll(".batch-select");
+      selectAllBox.checked = boxes.length > 0 && Array.prototype.every.call(
+        boxes,
+        function (box) { return box.checked; }
+      );
+    }
+    refreshInboxSelectedCount();
+    await UI.refreshBadges();
   }
 
   document.querySelectorAll(".mode-btn").forEach(function (button) {
@@ -544,8 +641,14 @@
 
   /* ---------------- jobs (polling compartilhado) ---------------- */
 
-  function pollJob(jobId, ui, onDone) {
-    return UI.JobsDock.track(jobId, "Job", ui, onDone);
+  function pollJob(jobId, ui, onDone, onProgress) {
+    return UI.JobsDock.track(jobId, "Job", ui, onDone, onProgress);
+  }
+
+  function handleJobProgress() {
+    return loadQueuePreservingSelection()
+      .then(function () { return UI.refreshBadges(); })
+      .catch(function () {});
   }
 
   function parseIngestUrls() {
@@ -555,11 +658,24 @@
 
   function buildSiteConfigFromUi() {
     var durationInput = $("ingest-site-duration");
+    var zoomStartInput = $("ingest-zoom-start");
+    var zoomEndInput = $("ingest-zoom-end");
+    var chromeInput = $("ingest-show-chrome");
+    var wallpaper = UI.wallpaperConfigFromControls
+      ? UI.wallpaperConfigFromControls("ingest")
+      : {
+          mode: ($("ingest-wallpaper-mode") || {}).value || "preset",
+          preset: ($("ingest-wallpaper-preset") || {}).value || "studio_dark",
+          color_a: ($("ingest-wallpaper-color-a") || {}).value || "#0b1220",
+          color_b: ($("ingest-wallpaper-color-b") || {}).value || "#1e293b",
+          angle_deg: 135.0,
+          image_name: ($("ingest-wallpaper-image") || {}).value || null
+        };
     return {
       duration_sec: Number(durationInput && durationInput.value ? durationInput.value : 8),
       camera_preset: ($("ingest-site-camera") || {}).value || "gentle_orbit",
       scroll_mode: ($("ingest-site-scroll") || {}).value || "down",
-      window_fit: ($("ingest-site-window-fit") || {}).value || "adaptive",
+      window_fit: ($("ingest-site-window-fit") || {}).value || "fill",
       dedup_mode: ($("ingest-site-dedup-mode") || {}).value || "per_anchor",
       animated: Boolean($("ingest-site-animated") && $("ingest-site-animated").checked),
       enable_3d: Boolean($("ingest-site-3d") && $("ingest-site-3d").checked),
@@ -567,7 +683,74 @@
       enable_highlight: Boolean(
         $("ingest-site-highlight") && $("ingest-site-highlight").checked
       ),
+      scroll_easing: ($("ingest-scroll-easing") || {}).value || "slow_fast_slow",
+      camera_easing: ($("ingest-camera-easing") || {}).value || "ease_in_out_cubic",
+      zoom_easing: ($("ingest-zoom-easing") || {}).value || "ease_in_out_sine",
+      zoom_start: Number(zoomStartInput && zoomStartInput.value ? zoomStartInput.value : 1.0),
+      zoom_end: Number(zoomEndInput && zoomEndInput.value ? zoomEndInput.value : 1.06),
+      viewport_mode: ($("ingest-viewport-mode") || {}).value || "desktop",
+      aspect_preset: ($("ingest-site-aspect") || {}).value || "landscape_16_9",
+      show_chrome: chromeInput ? Boolean(chromeInput.checked) : true,
+      wallpaper: wallpaper,
     };
+  }
+
+  function uploadIngestWallpaper() {
+    var fileInput = $("ingest-wallpaper-file");
+    var uploadBtn = $("ingest-wallpaper-upload-btn");
+    var file = fileInput && fileInput.files && fileInput.files[0];
+    if (!file) {
+      toast("Selecione uma imagem de wallpaper.", "warn");
+      return;
+    }
+    var run = async function () {
+      try {
+        var form = new FormData();
+        form.append("file", file, file.name || "wallpaper.png");
+        var response = await apiFetch("/api/wallpapers", {
+          method: "POST",
+          body: form
+        });
+        var saved = await response.json();
+        if (fileInput) { fileInput.value = ""; }
+        if (UI.loadWallpapers) { await UI.loadWallpapers(true); }
+        var modeSelect = $("ingest-wallpaper-mode");
+        if (modeSelect) { modeSelect.value = "image"; }
+        var imageSelect = $("ingest-wallpaper-image");
+        if (imageSelect) { imageSelect.value = saved.name; }
+        toast("Wallpaper salvo: " + saved.name, "success");
+      } catch (e) {
+        toast(e.message, "error");
+      }
+    };
+    if (uploadBtn) { UI.withLoading(uploadBtn, run); } else { run(); }
+  }
+
+  var ingestWallpaperUploadBtn = $("ingest-wallpaper-upload-btn");
+  if (ingestWallpaperUploadBtn) {
+    ingestWallpaperUploadBtn.addEventListener("click", uploadIngestWallpaper);
+  }
+  var ingestWallpaperRemoveBtn = $("ingest-wallpaper-remove-btn");
+  if (ingestWallpaperRemoveBtn) {
+    ingestWallpaperRemoveBtn.addEventListener("click", function () {
+      var imageSelect = $("ingest-wallpaper-image");
+      var name = imageSelect ? imageSelect.value : "";
+      if (!name) {
+        toast("Selecione uma imagem de wallpaper para remover.", "warn");
+        return;
+      }
+      UI.withLoading(ingestWallpaperRemoveBtn, async function () {
+        try {
+          await apiFetch("/api/wallpapers/" + encodeURIComponent(name), {
+            method: "DELETE"
+          });
+          if (UI.loadWallpapers) { await UI.loadWallpapers(true); }
+          toast("Wallpaper removido: " + name, "success");
+        } catch (e) {
+          toast(e.message, "error");
+        }
+      });
+    });
   }
 
   /* ---------------- ingestão & criação ---------------- */
@@ -672,7 +855,7 @@
             renderIngestReport(reportEl, text, errors);
             await loadQueue();
             await UI.refreshBadges();
-          });
+          }, handleJobProgress);
         } catch (e) {
           reportEl.textContent = "Erro ao enfileirar ingestão: " + e.message;
           toast(e.message, "error");
@@ -1619,7 +1802,7 @@
             toast("Fatiamento concluído: " + (current.created_ids || []).length + " clipes.", "success");
             await loadQueue();
             await UI.refreshBadges();
-          });
+          }, handleJobProgress);
         } catch (e) { toast(e.message, "error"); }
       });
     });
@@ -2156,4 +2339,7 @@
 
   loadQueue().catch(function (e) { toast(e.message); });
   refreshWebSessionBadge();
+  if (UI.loadWallpapers) {
+    UI.loadWallpapers().catch(function () {});
+  }
 })();

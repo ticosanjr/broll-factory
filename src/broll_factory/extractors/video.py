@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -46,11 +48,17 @@ def build_ytdlp_auth_args(
     cookies_file: Path | None = None,
     cookies_from_browser: str | None = None,
     js_runtime: str | None = None,
+    remote_components: str | None = None,
 ) -> list[str]:
-    """Monta as flags de cookies/JS-runtime do yt-dlp (DRY download/discover)."""
+    """Monta as flags de cookies/JS-runtime/remote-components do yt-dlp."""
     cookies_file_obj = Path(cookies_file) if cookies_file else None
     browser = cookies_from_browser.strip() if cookies_from_browser else ""
     runtime = js_runtime.strip() if js_runtime else ""
+    if not runtime:
+        if shutil.which("deno") is not None:
+            runtime = "deno"
+        elif shutil.which("node") is not None:
+            runtime = "node"
     if cookies_file_obj is not None and browser:
         raise ValueError(
             "cookies_file e cookies_from_browser são mutuamente exclusivos"
@@ -62,7 +70,50 @@ def build_ytdlp_auth_args(
         args += ["--cookies-from-browser", browser]
     if runtime:
         args += ["--js-runtimes", runtime]
+    remote = remote_components.strip() if remote_components else ""
+    if remote:
+        args += ["--remote-components", remote]
     return args
+
+
+_DOWNLOAD_IGNORED_SUFFIXES = (".part", ".ytdl", ".tmp")
+
+
+def _pick_largest_media_file(directory: Path) -> Path | None:
+    if not directory.exists() or not directory.is_dir():
+        return None
+    candidates: list[Path] = []
+    for entry in directory.rglob("*"):
+        if not entry.is_file():
+            continue
+        lowered = entry.name.lower()
+        if any(lowered.endswith(suffix) for suffix in _DOWNLOAD_IGNORED_SUFFIXES):
+            continue
+        candidates.append(entry)
+    if not candidates:
+        return None
+
+    def _size(path: Path) -> int:
+        try:
+            return int(path.stat().st_size)
+        except OSError:
+            return -1
+
+    return max(candidates, key=lambda path: (_size(path), str(path)))
+
+
+def _resolve_downloaded_file(
+    stdout_text: str, destination_dir: Path, error_message: str
+) -> Path:
+    lines = [line.strip() for line in stdout_text.splitlines() if line.strip()]
+    if lines:
+        candidate = Path(lines[-1])
+        if candidate.is_file():
+            return candidate
+    fallback = _pick_largest_media_file(destination_dir)
+    if fallback is not None:
+        return fallback
+    raise VideoExtractionError(error_message)
 
 
 _build_ytdlp_auth_args = build_ytdlp_auth_args
@@ -77,6 +128,7 @@ def download_video_section(
     cookies_file: Path | None = None,
     cookies_from_browser: str | None = None,
     js_runtime: str | None = None,
+    remote_components: str | None = "ejs:github",
 ) -> Path:
     """Baixa (trecho de) um vídeo com ``sys.executable -m yt_dlp``."""
     target_url = str(url).strip()
@@ -106,6 +158,7 @@ def download_video_section(
         cookies_path,
         cookies_from_browser,
         js_runtime,
+        remote_components,
     )
     destination_dir = Path(output_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
@@ -122,7 +175,7 @@ def download_video_section(
         "--merge-output-format",
         "mp4",
         "-o",
-        str(destination_dir / "%(title).200B [%(id)s].%(ext)s"),
+        str(destination_dir / "%(id)s.%(ext)s"),
         "--print",
         "after_move:filepath",
     ]
@@ -142,6 +195,11 @@ def download_video_section(
             encoding="utf-8",
             errors="replace",
             check=False,
+            env={
+                **os.environ,
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONUTF8": "1",
+            },
         )
     except OSError as exc:
         raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
@@ -150,12 +208,11 @@ def download_video_section(
             f"yt-dlp falhou (exit {result.returncode}): "
             f"{_stderr_tail(result.stderr)}"
         )
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if not lines:
-        raise VideoExtractionError(
-            "yt-dlp concluiu sem retornar o caminho do arquivo baixado"
-        )
-    return Path(lines[-1])
+    return _resolve_downloaded_file(
+        result.stdout,
+        destination_dir,
+        "yt-dlp concluiu sem retornar o caminho do arquivo baixado",
+    )
 
 
 def download_audio_section(
@@ -167,6 +224,7 @@ def download_audio_section(
     cookies_from_browser: str | None = None,
     js_runtime: str | None = None,
     timeout: int = 600,
+    remote_components: str | None = "ejs:github",
 ) -> Path:
     """Baixa (trecho de) áudio com ``yt_dlp -x``; DRY das pipelines SFX/música."""
     target_url = str(url).strip()
@@ -180,7 +238,9 @@ def download_audio_section(
         raise ValueError("esperado 0 <= start_sec < end_sec")
     destination_dir = Path(output_dir)
     destination_dir.mkdir(parents=True, exist_ok=True)
-    auth_args = build_ytdlp_auth_args(cookies_file, cookies_from_browser, js_runtime)
+    auth_args = build_ytdlp_auth_args(
+        cookies_file, cookies_from_browser, js_runtime, remote_components
+    )
     cmd: list[str] = [
         sys.executable,
         "-m",
@@ -198,7 +258,7 @@ def download_audio_section(
         ]
     cmd += [
         "-o",
-        str(destination_dir / "%(title).200B [%(id)s].%(ext)s"),
+        str(destination_dir / "%(id)s.%(ext)s"),
         "--print",
         "after_move:filepath",
         target_url,
@@ -212,6 +272,11 @@ def download_audio_section(
             errors="replace",
             check=False,
             timeout=int(timeout),
+            env={
+                **os.environ,
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHONUTF8": "1",
+            },
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise VideoExtractionError(f"falha ao executar yt-dlp: {exc}") from exc
@@ -219,12 +284,11 @@ def download_audio_section(
         raise VideoExtractionError(
             f"yt-dlp falhou (exit {result.returncode}): {_stderr_tail(result.stderr)}"
         )
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if not lines:
-        raise VideoExtractionError(
-            "yt-dlp concluiu sem retornar o caminho do áudio baixado"
-        )
-    return Path(lines[-1])
+    return _resolve_downloaded_file(
+        result.stdout,
+        destination_dir,
+        "yt-dlp concluiu sem retornar o caminho do áudio baixado",
+    )
 
 
 def _discovered_from_entry(entry: dict[str, object]) -> DiscoveredVideo:

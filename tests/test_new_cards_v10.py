@@ -196,7 +196,7 @@ def test_catalog_covers_nine_kinds_and_presets() -> None:
     catalog: dict[str, Any] = cast(dict[str, Any], get_card_catalog())
     kinds = [card["kind"] for card in catalog["cards"]]
     assert kinds == list(CARD_REGISTRY)
-    assert len(kinds) == 9
+    assert len(kinds) == 13
     for card in catalog["cards"]:
         assert card["label"]
         assert card["description"]

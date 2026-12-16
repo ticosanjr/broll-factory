@@ -1,5 +1,6 @@
-/* Estúdio Visual de Cards (v0.10) — 9 tipos, estilo customizável,
-   preview com scrubber e geração via API unificada. Offline, DOM seguro. */
+/* Estúdio Visual de Cards (v0.11) — 13 tipos, estilo/curvas/wallpaper customizáveis,
+   preview com scrubber, extração de notícia por URL e geração via API unificada.
+   Offline, DOM seguro. */
 (function () {
   "use strict";
 
@@ -30,7 +31,11 @@
     ["chart", "Gráfico"],
     ["code", "Código / Terminal"],
     ["list_timeline", "Lista / Timeline"],
-    ["social_comment", "Comentário Social"]
+    ["social_comment", "Comentário Social"],
+    ["news_brief", "Notícia Resumida"],
+    ["lower_third", "Tarja Inferior"],
+    ["chapter_title", "Abertura de Capítulo"],
+    ["metric_grid", "Grade de Métricas"]
   ];
 
   /* spec: [chave, rótulo, tipo, opções?, padrão?] */
@@ -114,6 +119,36 @@
       ["reply_author", "Autor da resposta", "text"],
       ["reply_text", "Resposta", "textarea"],
       ["created_at", "Data", "text"]
+    ],
+    news_brief: [
+      ["source_name", "Veículo", "text"],
+      ["headline", "Manchete", "text"],
+      ["category", "Categoria", "text"],
+      ["published_at", "Publicado em", "text"],
+      ["summary", "Resumo", "textarea"],
+      ["key_points", "Pontos-chave (um por linha)", "textarea"],
+      ["source_domain", "Domínio/fonte", "text"],
+      ["image_data_uri", "Imagem (URL/data URI)", "text"],
+      ["highlight_phrase", "Trecho em destaque", "text"]
+    ],
+    lower_third: [
+      ["title", "Título", "text"],
+      ["subtitle", "Subtítulo", "text"],
+      ["kicker", "Kicker", "text"],
+      ["position", "Posição", "select", ["bottom_left", "bottom_center", "bottom_right", "top_left"]]
+    ],
+    chapter_title: [
+      ["chapter_number", "Número do capítulo", "text"],
+      ["title", "Título", "text"],
+      ["subtitle", "Subtítulo", "text"],
+      ["align", "Alinhamento", "select", ["center", "left"]]
+    ],
+    metric_grid: [
+      ["title", "Título", "text"],
+      ["subtitle", "Subtítulo", "text"],
+      ["columns", "Colunas (2 ou 3)", "number", null, 2],
+      ["source_label", "Fonte", "text"],
+      ["stagger_reveal", "Revelação em cascata", "checkbox", null, true]
     ]
   };
 
@@ -136,6 +171,12 @@
       ["detail", "Detalhe", "text"],
       ["marker", "Marcador", "text"],
       ["done", "Concluído", "checkbox"]
+    ],
+    metric_grid: [
+      ["label", "Rótulo", "text"],
+      ["value", "Valor", "text"],
+      ["detail", "Detalhe", "text"],
+      ["highlighted", "Destacado", "checkbox"]
     ]
   };
 
@@ -185,7 +226,9 @@
   function buildScalarFields(container, kind, values) {
     fieldEls = {};
     (FIELD_SPECS[kind] || []).forEach(function (spec) {
-      var built = makeField(spec, values ? values[spec[0]] : undefined);
+      var initial = values ? values[spec[0]] : undefined;
+      if (Array.isArray(initial)) { initial = initial.join("\n"); }
+      var built = makeField(spec, initial);
       built.input.setAttribute("data-studio-field", spec[0]);
       fieldEls[spec[0]] = built.input;
       container.appendChild(built.wrapper);
@@ -210,7 +253,9 @@
     var rowsBox = el("div", "studio-rows");
     rowsBox.id = "studio-rows-box";
     container.appendChild(rowsBox);
-    var initial = Array.isArray(items) && items.length ? items : [{}];
+    var initial = Array.isArray(items) && items.length
+      ? items
+      : (kind === "metric_grid" ? [{}, {}] : [{}]);
     initial.forEach(function (item) { rowsBox.appendChild(makeRow(kind, item)); });
     var addBtn = el("button", "secondary", "+ Adicionar linha");
     addBtn.type = "button";
@@ -244,6 +289,13 @@
         .map(function (part) { return parseInt(part, 10); })
         .filter(function (n) { return Number.isFinite(n) && n > 0; });
     }
+    if (activeKind === "news_brief" && typeof payload.key_points === "string") {
+      payload.key_points = payload.key_points
+        .split(/[\r\n;]+/)
+        .map(function (part) { return part.trim(); })
+        .filter(function (part) { return part.length > 0; })
+        .slice(0, 4);
+    }
     var rowsBox = $("studio-rows-box");
     if (rowsBox && ROW_SPECS[activeKind]) {
       payload.items = Array.prototype.map.call(rowsBox.children, function (row) {
@@ -262,9 +314,33 @@
     return payload;
   }
 
+  function collectStudioWallpaper() {
+    if (UI.wallpaperConfigFromControls) {
+      return UI.wallpaperConfigFromControls("studio");
+    }
+    function val(id) { var n = $(id); return n ? String(n.value || "") : ""; }
+    var mode = val("studio-wallpaper-mode") || "preset";
+    var wallpaper = {
+      mode: mode,
+      preset: val("studio-wallpaper-preset") || "studio_dark",
+      color_a: val("studio-wallpaper-color-a") || "#0b1220",
+      color_b: val("studio-wallpaper-color-b") || "#1e293b",
+      angle_deg: 135.0,
+      dim_opacity: 0.0,
+      scale: 1.0,
+      blur_px: 0.0
+    };
+    var imageName = val("studio-wallpaper-image");
+    if (mode === "image" && imageName) { wallpaper.image_name = imageName; }
+    return wallpaper;
+  }
+
   function collectStyle() {
     function val(id) { var n = $(id); return n ? n.value : ""; }
     function checked(id) { var n = $(id); return Boolean(n && n.checked); }
+    var intensity = Number(val("studio-motion-intensity"));
+    if (!Number.isFinite(intensity)) { intensity = 1.0; }
+    intensity = Math.max(0, Math.min(2, intensity));
     return {
       theme: val("studio-style-theme") || "dark",
       accent_color: (val("studio-accent-color") || "#1d9bf0").toLowerCase(),
@@ -279,6 +355,11 @@
       border_glow: checked("studio-border-glow"),
       badge_label: val("studio-badge-label") || "",
       watermark_text: val("studio-watermark-text") || "",
+      entry_easing: val("studio-entry-easing") || "ease_out_back",
+      motion_easing: val("studio-motion-easing") || "ease_in_out_sine",
+      exit_easing: val("studio-exit-easing") || "ease_in_cubic",
+      motion_intensity: intensity,
+      wallpaper: collectStudioWallpaper(),
       alpha: checked("studio-gen-alpha")
     };
   }
@@ -307,6 +388,20 @@
     setVal("studio-watermark-text", style.watermark_text);
     setChecked("studio-border-glow", style.border_glow);
     setChecked("studio-gen-alpha", style.alpha);
+    setVal("studio-entry-easing", style.entry_easing);
+    setVal("studio-motion-easing", style.motion_easing);
+    setVal("studio-exit-easing", style.exit_easing);
+    setVal("studio-motion-intensity", style.motion_intensity);
+    var wallpaper = style.wallpaper;
+    if (wallpaper && typeof wallpaper === "object") {
+      setVal("studio-wallpaper-mode", wallpaper.mode || "preset");
+      setVal("studio-wallpaper-preset", wallpaper.preset || "studio_dark");
+      setVal("studio-wallpaper-color-a", wallpaper.color_a || "#0b1220");
+      setVal("studio-wallpaper-color-b", wallpaper.color_b || "#1e293b");
+      if (wallpaper.image_name) {
+        setVal("studio-wallpaper-image", wallpaper.image_name);
+      }
+    }
     updatePreviewFrame();
   }
 
@@ -325,6 +420,10 @@
     document.querySelectorAll("[data-card-kind]").forEach(function (btn) {
       btn.classList.toggle("active", btn.getAttribute("data-card-kind") === kind);
     });
+    var newsBox = $("studio-news-fetch");
+    if (newsBox) {
+      newsBox.style.display = kind === "news_brief" ? "" : "none";
+    }
     buildFields(kind, null);
   }
 
@@ -428,6 +527,9 @@
         buildTypeGrid();
         var activeBtn = document.querySelector('[data-card-kind="' + activeKind + '"]');
         if (activeBtn) { activeBtn.classList.add("active"); }
+        if (UI.loadWallpapers) {
+          try { await UI.loadWallpapers(); } catch (wallpaperError) {}
+        }
       } catch (e) {
         toast("Falha ao carregar o catálogo de cards: " + e.message, "error");
       }
@@ -565,6 +667,81 @@
         }).catch(function (e) { toast(e.message, "error"); });
       });
     }
+    var extractNewsBtn = $("studio-extract-news-btn");
+    if (extractNewsBtn) {
+      extractNewsBtn.addEventListener("click", function () {
+        var urlInput = $("studio-news-url");
+        var url = urlInput ? urlInput.value.trim() : "";
+        var statusEl = $("studio-news-status");
+        if (!url) {
+          toast("Informe a URL da notícia.", "warn");
+          return;
+        }
+        UI.withLoading(extractNewsBtn, async function () {
+          try {
+            var response = await apiFetch("/api/cards/extract-news-meta", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ url: url })
+            });
+            var meta = await response.json();
+            var filled = {
+              source_name: meta.source_name || meta.domain || "",
+              headline: meta.headline || "",
+              category: meta.category || "",
+              published_at: meta.published_at || "",
+              summary: meta.summary || "",
+              key_points: Array.isArray(meta.key_points) ? meta.key_points : [],
+              source_domain: meta.domain || "",
+              image_data_uri: meta.image_url || "",
+              highlight_phrase: ""
+            };
+            buildFields("news_brief", filled);
+            if (statusEl) {
+              statusEl.textContent =
+                "Dados carregados de " + (meta.domain || meta.source_name || url) + ".";
+            }
+            toast("Metadados da notícia carregados.", "success");
+          } catch (e) {
+            if (statusEl) { statusEl.textContent = e.message; }
+            toast(e.message, "error");
+          }
+        });
+      });
+    }
+
+    var wallpaperUploadBtn = $("studio-wallpaper-upload-btn");
+    if (wallpaperUploadBtn) {
+      wallpaperUploadBtn.addEventListener("click", function () {
+        var fileInput = $("studio-wallpaper-file");
+        var file = fileInput && fileInput.files && fileInput.files[0];
+        if (!file) {
+          toast("Selecione uma imagem de wallpaper.", "warn");
+          return;
+        }
+        UI.withLoading(wallpaperUploadBtn, async function () {
+          try {
+            var form = new FormData();
+            form.append("file", file, file.name || "wallpaper.png");
+            var response = await apiFetch("/api/wallpapers", {
+              method: "POST",
+              body: form
+            });
+            var saved = await response.json();
+            if (fileInput) { fileInput.value = ""; }
+            if (UI.loadWallpapers) { await UI.loadWallpapers(true); }
+            var modeSelect = $("studio-wallpaper-mode");
+            if (modeSelect) { modeSelect.value = "image"; }
+            var imageSelect = $("studio-wallpaper-image");
+            if (imageSelect) { imageSelect.value = saved.name; }
+            toast("Wallpaper salvo: " + saved.name, "success");
+          } catch (e) {
+            toast(e.message, "error");
+          }
+        });
+      });
+    }
+
     var studioBtn = document.querySelector('[data-subtab="studio"]');
     if (studioBtn) {
       studioBtn.addEventListener("click", function () { init(); });

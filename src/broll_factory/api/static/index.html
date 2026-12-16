@@ -9,7 +9,7 @@
 <body>
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">broll-factory <span>v0.10.1</span></div>
+    <div class="brand">broll-factory <span>v0.11</span></div>
     <div class="status-line">
       <span id="api-status-dot" data-tooltip="Saúde da conexão com a API local (atualizado pela UI)"></span>
       <span>Jobs ativos:</span><span class="badge-count" id="badge-jobs-count">0</span>
@@ -240,8 +240,10 @@
                 </select>
               </label>
               <label class="field-label" for="ingest-site-window-fit">Janela do site
-                <select id="ingest-site-window-fit" data-tooltip="Adaptativa abraça o tamanho da página sem bordas mortas; tela quase cheia ocupa quase todo o quadro">
-                  <option value="adaptive" selected>Adaptativa ao tamanho da página</option>
+                <select id="ingest-site-window-fit" data-tooltip="Preenchimento total cobre o quadro; adaptativa abraça a página; tela quase cheia ocupa quase tudo">
+                  <option value="fill" selected>Preenchimento total (fill) — padrão</option>
+                  <!-- legado v0.9: value="adaptive" selected -->
+                  <option value="adaptive">Adaptativa ao tamanho da página</option>
                   <option value="wide">Ampla</option>
                   <option value="fullscreen">Tela quase cheia</option>
                   <option value="compact">Compacta</option>
@@ -254,6 +256,114 @@
                   <option value="per_page">1 B-roll por página única (ignora âncoras)</option>
                 </select>
               </label>
+            </div>
+            <div class="row compact-controls">
+              <label class="field-label" for="ingest-scroll-easing">Curva do scroll
+                <select id="ingest-scroll-easing" data-tooltip="Slow-fast-slow é o padrão cinematográfico; linear mantém velocidade constante">
+                  <option value="linear">Linear</option>
+                  <option value="slow_fast_slow" selected>Devagar-rápido-devagar — padrão</option>
+                  <option value="ease_in_out_cubic">Suave cúbico</option>
+                  <option value="ease_in_out_quint">Suave quíntico</option>
+                  <option value="ease_in_out_sine">Seno suave</option>
+                  <option value="ease_in_cubic">Entrada cúbica</option>
+                  <option value="ease_out_cubic">Saída cúbica</option>
+                  <option value="ease_out_expo">Saída exponencial</option>
+                  <option value="ease_out_back">Saída com retorno</option>
+                  <option value="spring_soft">Mola suave</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-camera-easing">Curva da câmera
+                <select id="ingest-camera-easing" data-tooltip="Easing aplicado ao movimento 3D da câmera">
+                  <option value="linear">Linear</option>
+                  <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                  <option value="ease_in_out_cubic" selected>Suave cúbico — padrão</option>
+                  <option value="ease_in_out_quint">Suave quíntico</option>
+                  <option value="ease_in_out_sine">Seno suave</option>
+                  <option value="ease_in_cubic">Entrada cúbica</option>
+                  <option value="ease_out_cubic">Saída cúbica</option>
+                  <option value="ease_out_expo">Saída exponencial</option>
+                  <option value="ease_out_back">Saída com retorno</option>
+                  <option value="spring_soft">Mola suave</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-zoom-easing">Curva do zoom
+                <select id="ingest-zoom-easing" data-tooltip="Easing aplicado ao zoom inicial → final do site">
+                  <option value="linear">Linear</option>
+                  <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                  <option value="ease_in_out_cubic">Suave cúbico</option>
+                  <option value="ease_in_out_quint">Suave quíntico</option>
+                  <option value="ease_in_out_sine" selected>Seno suave — padrão</option>
+                  <option value="ease_in_cubic">Entrada cúbica</option>
+                  <option value="ease_out_cubic">Saída cúbica</option>
+                  <option value="ease_out_expo">Saída exponencial</option>
+                  <option value="ease_out_back">Saída com retorno</option>
+                  <option value="spring_soft">Mola suave</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-zoom-start">Zoom inicial
+                <input type="number" id="ingest-zoom-start" value="1.0" min="0.8" max="1.6" step="0.01" data-tooltip="Escala inicial (0.8 a 1.6; 1.0 é tamanho normal)">
+              </label>
+              <label class="field-label" for="ingest-zoom-end">Zoom final
+                <input type="number" id="ingest-zoom-end" value="1.06" min="0.8" max="1.6" step="0.01" data-tooltip="Escala final (0.8 a 1.6; valores menores que o inicial fazem zoom-out)">
+              </label>
+            </div>
+            <div class="row compact-controls">
+              <label class="field-label" for="ingest-viewport-mode">Visão
+                <select id="ingest-viewport-mode" data-tooltip="Desktop 1920x1080, mobile 430x932 (2x) ou tablet 1024x1366 na captura">
+                  <option value="desktop" selected>Desktop</option>
+                  <option value="mobile">Mobile</option>
+                  <option value="tablet">Tablet</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-site-aspect">Formato do site
+                <select id="ingest-site-aspect" data-tooltip="Proporção de saída do B-roll de site">
+                  <option value="landscape_16_9" selected>16:9 Paisagem</option>
+                  <option value="portrait_9_16">9:16 Vertical</option>
+                  <option value="square_1_1">1:1 Quadrado</option>
+                </select>
+              </label>
+              <label class="check"><input type="checkbox" id="ingest-show-chrome" checked data-tooltip="Exibe a barra de endereço estilizada no topo da janela do site"> Mostrar barra do navegador</label>
+            </div>
+            <div class="row wallpaper-controls">
+              <label class="field-label" for="ingest-wallpaper-mode">Wallpaper
+                <select id="ingest-wallpaper-mode" data-tooltip="Fundo atrás do site/card: preset, gradiente, cor sólida, imagem ou transparente (alpha)">
+                  <option value="preset" selected>Preset</option>
+                  <option value="gradient">Gradiente</option>
+                  <option value="solid">Cor sólida</option>
+                  <option value="image">Imagem</option>
+                  <option value="transparent">Transparente (alpha)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-wallpaper-preset">Preset de wallpaper
+                <select id="ingest-wallpaper-preset" data-tooltip="10 presets de fundo prontos e offline">
+                  <option value="studio_dark" selected>Studio Dark</option>
+                  <option value="midnight_mesh">Midnight Mesh</option>
+                  <option value="ocean_deep">Ocean Deep</option>
+                  <option value="sunset_warm">Sunset Warm</option>
+                  <option value="emerald_dark">Emerald Dark</option>
+                  <option value="slate_grid">Slate Grid</option>
+                  <option value="paper_clean">Paper Clean</option>
+                  <option value="cyber_purple">Cyber Purple</option>
+                  <option value="minimal_black">Minimal Black</option>
+                  <option value="minimal_white">Minimal White</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-wallpaper-image">Imagem de wallpaper
+                <select id="ingest-wallpaper-image" data-tooltip="Imagens enviadas para a biblioteca de wallpapers">
+                  <option value="">(nenhuma imagem)</option>
+                </select>
+              </label>
+              <label class="field-label" for="ingest-wallpaper-color-a">Cor A
+                <input type="color" id="ingest-wallpaper-color-a" value="#0b1220">
+              </label>
+              <label class="field-label" for="ingest-wallpaper-color-b">Cor B
+                <input type="color" id="ingest-wallpaper-color-b" value="#1e293b">
+              </label>
+              <label class="field-label" for="ingest-wallpaper-file">Enviar imagem
+                <input type="file" id="ingest-wallpaper-file" accept="image/png,image/jpeg,image/webp">
+              </label>
+              <button type="button" id="ingest-wallpaper-upload-btn" class="secondary" data-tooltip="Salva a imagem escolhida na biblioteca de wallpapers">Enviar wallpaper</button>
+              <button type="button" id="ingest-wallpaper-remove-btn" class="danger secondary" data-tooltip="Remove a imagem de wallpaper selecionada">Remover wallpaper</button>
             </div>
             <div class="row">
               <label class="check"><input type="checkbox" id="ingest-site-animated" checked data-tooltip="Desmarque para gerar o site totalmente parado"> Animação</label>
@@ -488,8 +598,17 @@
         </div>
         <div class="surface studio-visual">
           <h3>Estúdio Visual de Cards</h3>
-          <p class="muted">9 tipos de card com estilo, efeitos e proporção — preview rápido com scrubber e geração direto para o acervo.</p>
+          <p class="muted">13 tipos de card com estilo, curvas, zoom, wallpaper e proporção — preview rápido com scrubber e geração direto para o acervo.</p>
           <div id="studio-card-types" class="card-type-grid"></div>
+          <div id="studio-news-fetch" class="surface" style="display:none">
+            <div class="row">
+              <label class="field-label" for="studio-news-url">URL da notícia
+                <input type="text" id="studio-news-url" placeholder="https://...">
+              </label>
+              <button type="button" id="studio-extract-news-btn" class="secondary" data-endpoint="/api/cards/extract-news-meta" data-tooltip="Extrai veículo, título, data, resumo e imagem OG da URL sem baixar a matéria completa">Puxar dados da URL</button>
+            </div>
+            <div id="studio-news-status" class="muted"></div>
+          </div>
           <div class="two-col">
             <div>
               <div id="studio-dynamic-fields"></div>
@@ -566,6 +685,46 @@
                     <input type="text" id="studio-watermark-text" placeholder="ex.: broll-factory" maxlength="48">
                   </label>
                 </div>
+                <div class="row compact-controls">
+                  <label class="field-label" for="studio-wallpaper-mode">Wallpaper
+                    <select id="studio-wallpaper-mode" data-tooltip="Fundo do card: preset, gradiente, cor sólida, imagem ou transparente">
+                      <option value="preset" selected>Preset</option>
+                      <option value="gradient">Gradiente</option>
+                      <option value="solid">Cor sólida</option>
+                      <option value="image">Imagem</option>
+                      <option value="transparent">Transparente (alpha)</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-preset">Preset de wallpaper
+                    <select id="studio-wallpaper-preset">
+                      <option value="studio_dark" selected>Studio Dark</option>
+                      <option value="midnight_mesh">Midnight Mesh</option>
+                      <option value="ocean_deep">Ocean Deep</option>
+                      <option value="sunset_warm">Sunset Warm</option>
+                      <option value="emerald_dark">Emerald Dark</option>
+                      <option value="slate_grid">Slate Grid</option>
+                      <option value="paper_clean">Paper Clean</option>
+                      <option value="cyber_purple">Cyber Purple</option>
+                      <option value="minimal_black">Minimal Black</option>
+                      <option value="minimal_white">Minimal White</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-image">Imagem de wallpaper
+                    <select id="studio-wallpaper-image">
+                      <option value="">(nenhuma imagem)</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-color-a">Cor A
+                    <input type="color" id="studio-wallpaper-color-a" value="#0b1220">
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-color-b">Cor B
+                    <input type="color" id="studio-wallpaper-color-b" value="#1e293b">
+                  </label>
+                  <label class="field-label" for="studio-wallpaper-file">Enviar imagem
+                    <input type="file" id="studio-wallpaper-file" accept="image/png,image/jpeg,image/webp">
+                  </label>
+                  <button type="button" id="studio-wallpaper-upload-btn" class="secondary" data-tooltip="Salva a imagem escolhida na biblioteca de wallpapers">Enviar wallpaper</button>
+                </div>
               </details>
               <details class="accordion" open>
                 <summary>Efeitos &amp; Animação</summary>
@@ -612,6 +771,53 @@
                       <option value="box">box</option>
                       <option value="glow">glow</option>
                     </select>
+                  </label>
+                </div>
+                <div class="row compact-controls">
+                  <label class="field-label" for="studio-entry-easing">Curva de entrada
+                    <select id="studio-entry-easing" data-tooltip="Curva usada na animação de entrada do card">
+                      <option value="linear">Linear</option>
+                      <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                      <option value="ease_in_out_cubic">Suave cúbico</option>
+                      <option value="ease_in_out_quint">Suave quíntico</option>
+                      <option value="ease_in_out_sine">Seno suave</option>
+                      <option value="ease_in_cubic">Entrada cúbica</option>
+                      <option value="ease_out_cubic">Saída cúbica</option>
+                      <option value="ease_out_expo">Saída exponencial</option>
+                      <option value="ease_out_back" selected>Saída com retorno — padrão</option>
+                      <option value="spring_soft">Mola suave</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-motion-easing">Curva de movimento
+                    <select id="studio-motion-easing" data-tooltip="Curva usada no movimento contínuo do card">
+                      <option value="linear">Linear</option>
+                      <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                      <option value="ease_in_out_cubic">Suave cúbico</option>
+                      <option value="ease_in_out_quint">Suave quíntico</option>
+                      <option value="ease_in_out_sine" selected>Seno suave — padrão</option>
+                      <option value="ease_in_cubic">Entrada cúbica</option>
+                      <option value="ease_out_cubic">Saída cúbica</option>
+                      <option value="ease_out_expo">Saída exponencial</option>
+                      <option value="ease_out_back">Saída com retorno</option>
+                      <option value="spring_soft">Mola suave</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-exit-easing">Curva de saída
+                    <select id="studio-exit-easing" data-tooltip="Curva usada na animação de saída do card">
+                      <option value="linear">Linear</option>
+                      <option value="slow_fast_slow">Devagar-rápido-devagar</option>
+                      <option value="ease_in_out_cubic">Suave cúbico</option>
+                      <option value="ease_in_out_quint">Suave quíntico</option>
+                      <option value="ease_in_out_sine">Seno suave</option>
+                      <option value="ease_in_cubic" selected>Entrada cúbica — padrão</option>
+                      <option value="ease_out_cubic">Saída cúbica</option>
+                      <option value="ease_out_expo">Saída exponencial</option>
+                      <option value="ease_out_back">Saída com retorno</option>
+                      <option value="spring_soft">Mola suave</option>
+                    </select>
+                  </label>
+                  <label class="field-label" for="studio-motion-intensity">Intensidade do movimento
+                    <input type="number" id="studio-motion-intensity" value="1.0" min="0" max="2" step="0.05" data-tooltip="0 = sem movimento, 1 = padrão, 2 = intenso">
                   </label>
                 </div>
               </details>
@@ -857,6 +1063,47 @@
   </div>
   <div id="drawer-media"></div>
   <div id="drawer-meta" class="muted"></div>
+  <div id="drawer-wallpaper-section" class="drawer-wallpaper-section" hidden>
+    <h4>Aplicar Wallpaper (criar versão opaca MP4)</h4>
+    <p class="muted">Gera um novo MP4 com o wallpaper escolhido atrás do vídeo alpha, mantendo o master original intacto.</p>
+    <label class="field-label" for="drawer-wallpaper-mode">Wallpaper
+      <select id="drawer-wallpaper-mode">
+        <option value="preset" selected>Preset</option>
+        <option value="gradient">Gradiente</option>
+        <option value="solid">Cor sólida</option>
+        <option value="image">Imagem</option>
+      </select>
+    </label>
+    <label class="field-label" for="drawer-wallpaper-preset">Preset de wallpaper
+      <select id="drawer-wallpaper-preset">
+        <option value="studio_dark" selected>Studio Dark</option>
+        <option value="midnight_mesh">Midnight Mesh</option>
+        <option value="ocean_deep">Ocean Deep</option>
+        <option value="sunset_warm">Sunset Warm</option>
+        <option value="emerald_dark">Emerald Dark</option>
+        <option value="slate_grid">Slate Grid</option>
+        <option value="paper_clean">Paper Clean</option>
+        <option value="cyber_purple">Cyber Purple</option>
+        <option value="minimal_black">Minimal Black</option>
+        <option value="minimal_white">Minimal White</option>
+      </select>
+    </label>
+    <label class="field-label" for="drawer-wallpaper-image">Imagem de wallpaper
+      <select id="drawer-wallpaper-image">
+        <option value="">(nenhuma imagem)</option>
+      </select>
+    </label>
+    <div class="row">
+      <label class="field-label" for="drawer-wallpaper-color-a">Cor A
+        <input type="color" id="drawer-wallpaper-color-a" value="#0b1220">
+      </label>
+      <label class="field-label" for="drawer-wallpaper-color-b">Cor B
+        <input type="color" id="drawer-wallpaper-color-b" value="#1e293b">
+      </label>
+    </div>
+    <button type="button" id="drawer-apply-wallpaper-btn" data-tooltip="Compõe o vídeo alpha sobre o wallpaper e cria um novo asset MP4">Aplicar Wallpaper</button>
+    <div id="drawer-wallpaper-status" class="muted"></div>
+  </div>
   <label class="field-label" for="drawer-title">Título
     <input type="text" id="drawer-title">
   </label>

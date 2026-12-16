@@ -27,6 +27,7 @@ from broll_factory.db import (
     normalize_tag,
 )
 from broll_factory.doctor import run_doctor
+from broll_factory.extractors.news_meta import extract_news_metadata_from_url
 from broll_factory.io_utils import write_bytes_atomic
 from broll_factory.logging_utils import (
     ExportFormat,
@@ -34,6 +35,7 @@ from broll_factory.logging_utils import (
     configure_log_store,
     get_log_store,
 )
+from broll_factory.media.ffmpeg import compose_video_over_wallpaper
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import (
     BatchIngestReport,
@@ -62,6 +64,10 @@ from broll_factory.render.styles_config import (
     CARD_STYLE_PRESETS,
     AspectPreset,
     CardStyleConfig,
+)
+from broll_factory.render.wallpapers import (
+    WallpaperConfig,
+    render_wallpaper_png,
 )
 from broll_factory.search.embedder import (
     BatchSearchQuery,
@@ -920,13 +926,22 @@ def _mcp_card_title(payload: dict[str, object], kind: str) -> str:
 
 
 def list_card_types_and_effects() -> dict[str, object]:
-    """Catálogo completo: 9 cards, presets (built-in + custom) e efeitos."""
+    """Catálogo completo: 13 cards, presets (built-in + custom) e efeitos."""
     context = _resolve_context()
     custom = {
         record.name: record.style
         for record in context.repo.list_card_presets()
     }
     return get_card_catalog(custom)
+
+
+def _mcp_wallpapers_dir(context: _Context) -> Path:
+    directory = Path(
+        context.settings.wallpapers_dir
+        or (context.settings.data_dir / "wallpapers")
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
 
 
 def preview_card_broll(
@@ -948,6 +963,7 @@ def preview_card_broll(
         sample_t=float(sample_t),
         aspect_preset=aspect_preset,
         alpha=alpha,
+        wallpapers_dir=_mcp_wallpapers_dir(context),
     )
     return {
         "output_path": str(result),
@@ -977,11 +993,32 @@ def generate_card_broll(
     if int(fps) not in (24, 25, 30, 50, 60):
         raise ValueError("fps deve ser um de (24, 25, 30, 50, 60)")
     merged = _mcp_card_payload(payload, style_preset, context.repo)
+    alpha_effective = bool(merged.get("alpha"))
+    try:
+        validated = info.payload_model.model_validate(merged)
+    except Exception:
+        validated = None
+    if validated is not None:
+        alpha_effective = alpha_effective or bool(
+            getattr(validated, "alpha", False)
+        )
+        style = getattr(validated, "style", None)
+        if isinstance(style, CardStyleConfig):
+            alpha_effective = alpha_effective or bool(style.alpha)
+            if (
+                style.wallpaper is not None
+                and style.wallpaper.mode == "transparent"
+            ):
+                alpha_effective = True
     style_raw = merged.get("style")
-    alpha_effective = bool(
-        merged.get("alpha")
-        or (isinstance(style_raw, dict) and style_raw.get("alpha"))
-    )
+    if isinstance(style_raw, dict):
+        alpha_effective = alpha_effective or bool(style_raw.get("alpha"))
+        wallpaper_raw = style_raw.get("wallpaper")
+        if (
+            isinstance(wallpaper_raw, dict)
+            and wallpaper_raw.get("mode") == "transparent"
+        ):
+            alpha_effective = True
     tmp_root = context.settings.tmp_dir or (context.settings.data_dir / "tmp")
     tmp_root.mkdir(parents=True, exist_ok=True)
     work_dir = Path(tempfile.mkdtemp(prefix="mcp-card-", dir=str(tmp_root)))
@@ -1004,6 +1041,7 @@ def generate_card_broll(
                 encoder=context.settings.video_encoder,
             ),
             aspect_preset=aspect_preset,
+            wallpapers_dir=_mcp_wallpapers_dir(context),
         )
         uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
         tags = list(dict.fromkeys([info.default_tag, uso_tag, *validated_tags]))
@@ -1022,6 +1060,77 @@ def generate_card_broll(
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def apply_wallpaper_to_broll(
+    asset_id: int,
+    wallpaper: dict[str, object],
+    extra_tags: list[str] | None = None,
+    auto_approve: bool = False,
+) -> dict[str, object]:
+    """Compõe novo MP4 opaco sobre wallpaper mantendo o master alpha."""
+    context = _resolve_context()
+    record = context.repo.get_asset(int(asset_id))
+    if record is None:
+        raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
+    if record.media_type != "video":
+        raise ValueError("apply_wallpaper_to_broll exige um asset de vídeo")
+    if not record.has_alpha:
+        raise ValueError(
+            "asset sem transparência (has_alpha=False); "
+            "use um master alpha (.mov/.webm)"
+        )
+    config = WallpaperConfig.model_validate(wallpaper)
+    if config.mode == "transparent":
+        raise ValueError("wallpaper transparente não gera versão opaca MP4")
+    validated_tags = [normalize_tag(tag) for tag in (extra_tags or [])]
+    source_path = Path(record.file_path)
+    if not source_path.exists():
+        raise FileNotFoundError(f"arquivo de mídia ausente: {source_path}")
+    tmp_root = context.settings.tmp_dir or (context.settings.data_dir / "tmp")
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(
+        tempfile.mkdtemp(prefix="mcp-wallpaper-", dir=str(tmp_root))
+    )
+    try:
+        wallpaper_png = work_dir / "wallpaper.png"
+        render_wallpaper_png(
+            config,
+            wallpaper_png,
+            width=max(1, int(record.width)),
+            height=max(1, int(record.height)),
+            wallpapers_dir=_mcp_wallpapers_dir(context),
+        )
+        composed_path = work_dir / f"wallpaper-{record.id}.mp4"
+        compose_video_over_wallpaper(
+            source_path,
+            wallpaper_png,
+            composed_path,
+            encoder=context.settings.video_encoder,
+        )
+        base_tags = [tag for tag in record.tags if tag != "uso:alpha"]
+        tags = list(
+            dict.fromkeys([*base_tags, "uso:fullscreen", *validated_tags])
+        )
+        new_record = context.pipeline._register_file(
+            temp_file=composed_path,
+            stem_hint=f"wallpaper_{record.id}",
+            source_url=None,
+            source_type=record.source_type,
+            title=record.title or "wallpaper",
+            tags=tags,
+        )
+        if auto_approve and new_record.status != "approved":
+            new_record = context.repo.set_status(new_record.id, "approved")
+        return _asset_to_dict(new_record)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def extract_news_brief_metadata(url: str) -> dict[str, object]:
+    """Extrai metadados base da notícia (OG/JSON-LD) sem baixar a matéria."""
+    metadata = extract_news_metadata_from_url(url)
+    return metadata.model_dump(mode="json")
+
+
 # Registro MCP: apenas as versões com tool_guard entram no FastMCP; as funções
 # puras acima (importadas pelos testes) seguem lançando exceções de domínio.
 for _tool_fn in (
@@ -1033,6 +1142,8 @@ for _tool_fn in (
     ingest_sfx,
     export_timeline_fcpxml,
     generate_card_broll,
+    apply_wallpaper_to_broll,
+    extract_news_brief_metadata,
     search_music,
     mark_music_used,
     ingest_music,
@@ -1061,11 +1172,13 @@ def run_mcp_server(settings: Settings | None = None) -> None:
 run_server = run_mcp_server
 
 __all__ = [
+    "apply_wallpaper_to_broll",
     "call_guarded",
     "cancel_job",
     "configure_mcp",
     "export_debug_logs",
     "export_timeline_fcpxml",
+    "extract_news_brief_metadata",
     "generate_card_broll",
     "get_library_stats",
     "group_urls",

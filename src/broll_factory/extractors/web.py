@@ -93,6 +93,42 @@ class WebBlockedError(WebCaptureError):
 
 
 WebBrowserChannel = Literal["", "chrome", "msedge", "chromium"]
+ViewportMode = Literal["desktop", "mobile", "tablet"]
+
+_MOBILE_USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+)
+_VIEWPORTS: dict[str, dict[str, object]] = {
+    "desktop": {
+        "width": _VIEWPORT_WIDTH,
+        "height": _VIEWPORT_HEIGHT,
+        "device_scale_factor": 1,
+        "is_mobile": False,
+        "has_touch": False,
+    },
+    "mobile": {
+        "width": 430,
+        "height": 932,
+        "device_scale_factor": 2,
+        "is_mobile": True,
+        "has_touch": True,
+    },
+    "tablet": {
+        "width": 1024,
+        "height": 1366,
+        "device_scale_factor": 1,
+        "is_mobile": True,
+        "has_touch": True,
+    },
+}
+
+
+def _resolve_viewport(viewport_mode: str) -> dict[str, object]:
+    spec = _VIEWPORTS.get(str(viewport_mode))
+    if spec is None:
+        raise ValueError(f"viewport_mode inválido: {viewport_mode!r}")
+    return spec
 
 
 class WebSessionConfig(BaseModel):
@@ -279,12 +315,28 @@ Object.defineProperty(navigator, 'languages', { get: () => __LANGUAGES__ });
 
 @contextlib.contextmanager
 def _open_web_page(
-    driver: Any, session: WebSessionConfig, locale: str
+    driver: Any,
+    session: WebSessionConfig,
+    locale: str,
+    viewport_mode: ViewportMode = "desktop",
 ) -> Iterator[Any]:
     """Abre uma página com a sessão configurada (CDP/perfil persistente/padrão)."""
     channel = session.browser_channel or None
     stealth_args = ["--disable-blink-features=AutomationControlled"]
     languages_json = json.dumps([locale, "en"])
+    viewport_spec = _resolve_viewport(viewport_mode)
+    viewport_obj = {
+        "width": int(str(viewport_spec["width"])),
+        "height": int(str(viewport_spec["height"])),
+    }
+    dsf = int(str(viewport_spec["device_scale_factor"]))
+    is_mobile = bool(viewport_spec["is_mobile"])
+    has_touch = bool(viewport_spec["has_touch"])
+    user_agent = (
+        _MOBILE_USER_AGENT
+        if viewport_mode == "mobile"
+        else _DESKTOP_USER_AGENT
+    )
     browser: Any = None
     context: Any = None
     page: Any = None
@@ -307,12 +359,18 @@ def _open_web_page(
                 context = contexts[0]
             else:
                 context = browser.new_context(
-                    viewport={"width": _VIEWPORT_WIDTH, "height": _VIEWPORT_HEIGHT},
-                    device_scale_factor=1,
+                    viewport=viewport_obj,
+                    device_scale_factor=dsf,
+                    is_mobile=is_mobile,
+                    has_touch=has_touch,
                     locale=locale,
+                    user_agent=user_agent,
                 )
                 owns_context = True
             page = context.new_page()
+            if viewport_mode != "desktop":
+                with contextlib.suppress(Exception):
+                    page.set_viewport_size(viewport_obj)
         elif session.user_data_dir is not None:
             user_data_dir = Path(session.user_data_dir)
             user_data_dir.mkdir(parents=True, exist_ok=True)
@@ -321,8 +379,11 @@ def _open_web_page(
                     str(user_data_dir),
                     headless=bool(session.headless),
                     channel=channel,
-                    viewport={"width": _VIEWPORT_WIDTH, "height": _VIEWPORT_HEIGHT},
-                    device_scale_factor=1,
+                    viewport=viewport_obj,
+                    device_scale_factor=dsf,
+                    is_mobile=is_mobile,
+                    has_touch=has_touch,
+                    user_agent=user_agent,
                     locale=locale,
                     args=stealth_args,
                 )
@@ -347,11 +408,13 @@ def _open_web_page(
                 ) from exc
             owns_browser = True
             context = browser.new_context(
-                viewport={"width": _VIEWPORT_WIDTH, "height": _VIEWPORT_HEIGHT},
-                device_scale_factor=1,
+                viewport=viewport_obj,
+                device_scale_factor=dsf,
+                is_mobile=is_mobile,
+                has_touch=has_touch,
                 locale=locale,
                 storage_state=storage_state,
-                user_agent=_DESKTOP_USER_AGENT,
+                user_agent=user_agent,
                 extra_http_headers={"Accept-Language": f"{locale},en;q=0.9"},
             )
             owns_context = True
@@ -659,6 +722,7 @@ def capture_website(
     highlight_text: str | None = None,
     locale: str | None = None,
     session: WebSessionConfig | None = None,
+    viewport_mode: ViewportMode = "desktop",
     cancel_event: threading.Event | None = None,
 ) -> WebCaptureResult:
     """Captura um site (tela cheia ou janela do destaque), ocultando banners."""
@@ -667,6 +731,7 @@ def capture_website(
         raise ValueError("timeout_ms deve ser > 0")
     if max_images < 0 or min_image_width < 0:
         raise ValueError("max_images e min_image_width devem ser >= 0")
+    _resolve_viewport(viewport_mode)
     base_url, fragment_text = parse_text_fragment(target_url)
     effective_highlight = highlight_text if highlight_text is not None else fragment_text
     resolved_session, resolved_locale = _resolve_session_and_locale(
@@ -702,7 +767,7 @@ def capture_website(
     highlight_info: dict[str, Any] = {}
     try:
         with sync_playwright() as driver, _open_web_page(
-            driver, resolved_session, resolved_locale
+            driver, resolved_session, resolved_locale, viewport_mode=viewport_mode
         ) as page:
                 _navigate_and_verify(
                     page,
@@ -818,6 +883,7 @@ def _capture_passages_once(
     locale: str,
     timeout_ms: int,
     cancel_event: threading.Event | None,
+    viewport_mode: ViewportMode = "desktop",
 ) -> list[WebCaptureResult]:
     """Executa um ciclo único de captura (abre o navegador e tira as passagens)."""
     try:
@@ -832,7 +898,7 @@ def _capture_passages_once(
     results: list[WebCaptureResult] = []
     try:
         with sync_playwright() as driver, _open_web_page(
-            driver, session, locale
+            driver, session, locale, viewport_mode=viewport_mode
         ) as page:
             _navigate_and_verify(
                 page,
@@ -930,12 +996,14 @@ def capture_website_passages(
     timeout_ms: int = 25000,
     locale: str | None = None,
     session: WebSessionConfig | None = None,
+    viewport_mode: ViewportMode = "desktop",
     cancel_event: threading.Event | None = None,
 ) -> list[WebCaptureResult]:
     """Abre ``base_url`` uma vez e gera 1 screenshot por passagem, na ordem."""
     target_url = _validate_http_url(url)
     if timeout_ms <= 0:
         raise ValueError("timeout_ms deve ser > 0")
+    _resolve_viewport(viewport_mode)
     base_url, fragment_text = parse_text_fragment(target_url)
     resolved_session, resolved_locale = _resolve_session_and_locale(
         target_url, locale, session
@@ -969,6 +1037,7 @@ def capture_website_passages(
                 locale=resolved_locale,
                 timeout_ms=timeout_ms,
                 cancel_event=cancel_event,
+                viewport_mode=viewport_mode,
             )
         except WebBlockedError as blocked:
             if not _should_retry_headed(resolved_session):
@@ -1000,6 +1069,7 @@ def capture_website_passages(
                     locale=resolved_locale,
                     timeout_ms=timeout_ms,
                     cancel_event=cancel_event,
+                    viewport_mode=viewport_mode,
                 )
             except OperationCancelledError:
                 raise
@@ -1020,6 +1090,7 @@ def capture_website_passages(
                             locale=resolved_locale,
                             timeout_ms=timeout_ms,
                             cancel_event=cancel_event,
+                            viewport_mode=viewport_mode,
                         )
                     except OperationCancelledError:
                         raise
@@ -1147,6 +1218,7 @@ capture_website_fullpage = capture_website
 
 
 __all__ = [
+    "ViewportMode",
     "WebBlockedError",
     "WebCaptureError",
     "WebCaptureResult",

@@ -166,7 +166,7 @@ def test_mcp_group_urls_accepts_dedup_mode(tmp_path: Path) -> None:
 
 
 def test_version_and_repomix_config_consistency() -> None:
-    assert __version__ == "0.10.1"
+    assert __version__ == "0.11.0"
     pyproject = tomllib.loads(
         (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     )

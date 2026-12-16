@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import mimetypes
 import shutil
 import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 from pydantic import ValidationError
 
@@ -36,6 +38,7 @@ from broll_factory.logging_utils import (
     LogLevel,
     configure_log_store,
 )
+from broll_factory.media.ffmpeg import compose_video_over_wallpaper
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import (
     IngestPipeline,
@@ -75,7 +78,16 @@ from broll_factory.render.renderer import (
     render_site_3d,
     render_tweet_card,
 )
-from broll_factory.render.styles_config import CARD_STYLE_PRESETS
+from broll_factory.render.styles_config import (
+    CARD_STYLE_PRESETS,
+    CardStyleConfig,
+    EasingCurve,
+)
+from broll_factory.render.wallpapers import (
+    WALLPAPER_PRESETS,
+    WallpaperConfig,
+    render_wallpaper_png,
+)
 from broll_factory.search.embedder import (
     SemanticSearchEngine,
     SiglipEmbedder,
@@ -149,8 +161,104 @@ def _read_url_file(path: Path) -> list[str]:
     ]
 
 
+def _file_to_data_uri(path: Path) -> str:
+    mime, _encoding = mimetypes.guess_type(str(path))
+    if mime is None or not mime.startswith("image/"):
+        mime = "image/png"
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _wallpaper_image_config(
+    image_value: str,
+) -> tuple[str | None, str | None]:
+    candidate = Path(image_value)
+    looks_like_path = (
+        "/" in image_value
+        or "\\" in image_value
+        or candidate.is_absolute()
+        or image_value.startswith(".")
+    )
+    if candidate.exists() and candidate.is_file() and looks_like_path:
+        return _file_to_data_uri(candidate), None
+    return None, image_value
+
+
+def _ingest_wallpaper_from_args(args: argparse.Namespace) -> WallpaperConfig | None:
+    preset = getattr(args, "wallpaper_preset", None)
+    image = getattr(args, "wallpaper_image", None)
+    color_a = str(getattr(args, "wallpaper_color_a", "#0b1220") or "#0b1220")
+    color_b = str(getattr(args, "wallpaper_color_b", "#1e293b") or "#1e293b")
+    if image:
+        image_data_uri, image_name = _wallpaper_image_config(str(image))
+        return WallpaperConfig(
+            mode="image",
+            color_a=color_a,
+            color_b=color_b,
+            image_data_uri=image_data_uri,
+            image_name=image_name,
+        )
+    if preset:
+        return WallpaperConfig(
+            mode="preset",
+            preset=cast(Any, preset),
+            color_a=color_a,
+            color_b=color_b,
+        )
+    if color_a.lower() != "#0b1220" or color_b.lower() != "#1e293b":
+        return WallpaperConfig(
+            mode="gradient", color_a=color_a, color_b=color_b
+        )
+    return None
+
+
+def _apply_wallpaper_from_args(args: argparse.Namespace) -> WallpaperConfig:
+    preset = getattr(args, "preset", None)
+    image = getattr(args, "image", None)
+    color_a = str(getattr(args, "color_a", "#0b1220") or "#0b1220")
+    color_b = str(getattr(args, "color_b", "#1e293b") or "#1e293b")
+    blur = float(getattr(args, "blur", 0.0) or 0.0)
+    dim = float(getattr(args, "dim", 0.0) or 0.0)
+    if image:
+        image_data_uri, image_name = _wallpaper_image_config(str(image))
+        return WallpaperConfig(
+            mode="image",
+            color_a=color_a,
+            color_b=color_b,
+            blur_px=blur,
+            dim_opacity=dim,
+            image_data_uri=image_data_uri,
+            image_name=image_name,
+        )
+    if preset:
+        return WallpaperConfig(
+            mode="preset",
+            preset=cast(Any, preset),
+            color_a=color_a,
+            color_b=color_b,
+            blur_px=blur,
+            dim_opacity=dim,
+        )
+    if color_a.lower() != "#0b1220" or color_b.lower() != "#1e293b":
+        return WallpaperConfig(
+            mode="gradient",
+            color_a=color_a,
+            color_b=color_b,
+            blur_px=blur,
+            dim_opacity=dim,
+        )
+    return WallpaperConfig(
+        mode="preset",
+        preset="studio_dark",
+        blur_px=blur,
+        dim_opacity=dim,
+    )
+
+
 def _site_config_from_args(args: argparse.Namespace, settings: Settings) -> SiteRenderConfig:
     duration = getattr(args, "site_duration", None)
+    zoom_start = getattr(args, "zoom_start", None)
+    zoom_end = getattr(args, "zoom_end", None)
     return SiteRenderConfig(
         duration_sec=(
             float(duration)
@@ -159,12 +267,25 @@ def _site_config_from_args(args: argparse.Namespace, settings: Settings) -> Site
         ),
         camera_preset=getattr(args, "site_camera", "gentle_orbit") or "gentle_orbit",
         scroll_mode=getattr(args, "site_scroll", "down") or "down",
-        window_fit=getattr(args, "window_fit", "adaptive") or "adaptive",
+        window_fit=getattr(args, "window_fit", "fill") or "fill",
         dedup_mode=getattr(args, "dedup_mode", "per_anchor") or "per_anchor",
         animated=not bool(getattr(args, "site_static", False)),
         enable_3d=not bool(getattr(args, "site_flat", False)),
         enable_scroll=not bool(getattr(args, "no_site_scroll", False)),
         enable_highlight=not bool(getattr(args, "no_site_highlight", False)),
+        scroll_easing=getattr(args, "scroll_easing", "slow_fast_slow")
+        or "slow_fast_slow",
+        camera_easing=getattr(args, "camera_easing", "ease_in_out_cubic")
+        or "ease_in_out_cubic",
+        zoom_easing=getattr(args, "zoom_easing", "ease_in_out_sine")
+        or "ease_in_out_sine",
+        zoom_start=1.0 if zoom_start is None else float(zoom_start),
+        zoom_end=1.06 if zoom_end is None else float(zoom_end),
+        viewport_mode=getattr(args, "viewport_mode", "desktop") or "desktop",
+        aspect_preset=getattr(args, "aspect_preset", "landscape_16_9")
+        or "landscape_16_9",
+        show_chrome=not bool(getattr(args, "no_chrome", False)),
+        wallpaper=_ingest_wallpaper_from_args(args),
     )
 
 
@@ -192,7 +313,7 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
     repo = _build_repo(settings)
     try:
         site_config = _site_config_from_args(args, settings)
-    except ValueError as exc:
+    except (ValueError, ValidationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     if bool(getattr(args, "group_preview", False)):
@@ -1356,6 +1477,7 @@ def _cmd_card(args: argparse.Namespace) -> int:
                 Path(preview_out),
                 aspect_preset=cast(Any, args.aspect_preset),
                 alpha=True if bool(args.alpha) else None,
+                wallpapers_dir=settings.wallpapers_dir,
             )
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
@@ -1378,12 +1500,33 @@ def _cmd_card(args: argparse.Namespace) -> int:
     tmp_root.mkdir(parents=True, exist_ok=True)
     work_dir = Path(tempfile.mkdtemp(prefix="card-", dir=str(tmp_root)))
     try:
+        alpha_effective = bool(args.alpha)
+        info = CARD_REGISTRY.get(cast(Any, kind))
+        if info is not None:
+            try:
+                validated = info.payload_model.model_validate(payload)
+            except Exception:
+                validated = None
+            if validated is not None:
+                alpha_effective = alpha_effective or bool(
+                    getattr(validated, "alpha", False)
+                )
+                style = getattr(validated, "style", None)
+                if isinstance(style, CardStyleConfig):
+                    alpha_effective = alpha_effective or bool(style.alpha)
+                    if (
+                        style.wallpaper is not None
+                        and style.wallpaper.mode == "transparent"
+                    ):
+                        alpha_effective = True
         style_raw = payload.get("style")
-        alpha_effective = bool(
-            args.alpha
-            or payload.get("alpha")
-            or (isinstance(style_raw, dict) and style_raw.get("alpha"))
-        )
+        if isinstance(style_raw, dict):
+            wallpaper_raw = style_raw.get("wallpaper")
+            if (
+                isinstance(wallpaper_raw, dict)
+                and wallpaper_raw.get("mode") == "transparent"
+            ):
+                alpha_effective = True
         suffix = (
             f".{settings.default_alpha_format}" if alpha_effective else ".mp4"
         )
@@ -1400,6 +1543,7 @@ def _cmd_card(args: argparse.Namespace) -> int:
                 encoder=settings.video_encoder,
             ),
             aspect_preset=cast(Any, args.aspect_preset),
+            wallpapers_dir=settings.wallpapers_dir,
         )
         uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
         tags = list(
@@ -1429,6 +1573,97 @@ def _cmd_card(args: argparse.Namespace) -> int:
         print(record.model_dump_json())
     else:
         print(str(record.file_path))
+    return 0
+
+
+def _cmd_apply_wallpaper(args: argparse.Namespace) -> int:
+    try:
+        tags = _validate_tags(list(args.tag or []))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    try:
+        wallpaper = _apply_wallpaper_from_args(args)
+    except (ValidationError, ValueError) as exc:
+        print(f"wallpaper inválido: {exc}", file=sys.stderr)
+        return 2
+    if wallpaper.mode == "transparent":
+        print(
+            "wallpaper transparente não gera versão opaca MP4",
+            file=sys.stderr,
+        )
+        return 2
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    asset_id = int(args.asset_id)
+    record = repo.get_asset(asset_id)
+    if record is None:
+        print(f"asset não encontrado: {asset_id}", file=sys.stderr)
+        return 1
+    if record.media_type != "video":
+        print(
+            "apply-wallpaper exige um asset de vídeo",
+            file=sys.stderr,
+        )
+        return 1
+    if not record.has_alpha:
+        print(
+            "asset sem transparência (has_alpha=False); "
+            "use um master alpha (.mov/.webm)",
+            file=sys.stderr,
+        )
+        return 1
+    source_path = Path(record.file_path)
+    if not source_path.exists():
+        print(f"arquivo de mídia ausente: {source_path}", file=sys.stderr)
+        return 1
+    pipeline = _build_pipeline(settings, repo, no_embed=bool(args.no_embed))
+    tmp_root = settings.tmp_dir or (settings.data_dir / "tmp")
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    wallpapers_dir = settings.wallpapers_dir or (
+        settings.data_dir / "wallpapers"
+    )
+    wallpapers_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="apply-wallpaper-", dir=str(tmp_root)))
+    try:
+        wallpaper_png = work_dir / "wallpaper.png"
+        render_wallpaper_png(
+            wallpaper,
+            wallpaper_png,
+            width=max(1, int(record.width)),
+            height=max(1, int(record.height)),
+            wallpapers_dir=wallpapers_dir,
+        )
+        composed_path = work_dir / f"wallpaper-{record.id}.mp4"
+        compose_video_over_wallpaper(
+            source_path,
+            wallpaper_png,
+            composed_path,
+            encoder=settings.video_encoder,
+        )
+        base_tags = [tag for tag in record.tags if tag != "uso:alpha"]
+        merged_tags = list(
+            dict.fromkeys([*base_tags, "uso:fullscreen", *tags])
+        )
+        new_record = pipeline._register_file(
+            temp_file=composed_path,
+            stem_hint=f"wallpaper_{record.id}",
+            source_url=None,
+            source_type=record.source_type,
+            title=record.title or "wallpaper",
+            tags=merged_tags,
+        )
+        if bool(args.approve) and new_record.status != "approved":
+            new_record = repo.set_status(new_record.id, "approved")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"erro ao aplicar wallpaper: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    if getattr(args, "json", False):
+        print(new_record.model_dump_json())
+    else:
+        print(str(new_record.file_path))
     return 0
 
 
@@ -1487,9 +1722,47 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ingest.add_argument(
         "--window-fit",
-        choices=["adaptive", "wide", "compact", "fullscreen"],
-        default="adaptive",
+        choices=["fill", "adaptive", "wide", "compact", "fullscreen"],
+        default="fill",
     )
+    easing_choices = list(get_args(EasingCurve))
+    p_ingest.add_argument(
+        "--scroll-easing",
+        choices=easing_choices,
+        default="slow_fast_slow",
+    )
+    p_ingest.add_argument(
+        "--camera-easing",
+        choices=easing_choices,
+        default="ease_in_out_cubic",
+    )
+    p_ingest.add_argument(
+        "--zoom-easing",
+        choices=easing_choices,
+        default="ease_in_out_sine",
+    )
+    p_ingest.add_argument("--zoom-start", type=float, default=1.0)
+    p_ingest.add_argument("--zoom-end", type=float, default=1.06)
+    p_ingest.add_argument(
+        "--viewport-mode",
+        choices=["desktop", "mobile", "tablet"],
+        default="desktop",
+    )
+    p_ingest.add_argument(
+        "--site-aspect",
+        dest="aspect_preset",
+        choices=["landscape_16_9", "portrait_9_16", "square_1_1"],
+        default="landscape_16_9",
+    )
+    p_ingest.add_argument("--no-chrome", action="store_true")
+    p_ingest.add_argument(
+        "--wallpaper-preset",
+        choices=list(WALLPAPER_PRESETS),
+        default=None,
+    )
+    p_ingest.add_argument("--wallpaper-image", default=None)
+    p_ingest.add_argument("--wallpaper-color-a", default="#0b1220")
+    p_ingest.add_argument("--wallpaper-color-b", default="#1e293b")
     p_ingest.add_argument(
         "--dedup-mode",
         choices=["per_anchor", "static_anchors_only", "per_page"],
@@ -1562,13 +1835,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_site.set_defaults(handler=_cmd_render_site)
 
     p_card_catalog = subparsers.add_parser(
-        "card-catalog", parents=[common], help="catálogo de cards/efeitos (v0.10)"
+        "card-catalog", parents=[common], help="catálogo de cards/efeitos (v0.11)"
     )
     p_card_catalog.add_argument("--json", action="store_true")
     p_card_catalog.set_defaults(handler=_cmd_card_catalog)
 
     p_card = subparsers.add_parser(
-        "card", parents=[common], help="gerar/preview de card unificado (v0.10)"
+        "card", parents=[common], help="gerar/preview de card unificado (13 tipos)"
     )
     p_card.add_argument(
         "kind",
@@ -1582,6 +1855,10 @@ def build_parser() -> argparse.ArgumentParser:
             "code",
             "list_timeline",
             "social_comment",
+            "news_brief",
+            "lower_third",
+            "chapter_title",
+            "metric_grid",
         ],
     )
     p_card.add_argument("--payload-json", required=True, dest="payload_json")
@@ -1601,6 +1878,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_card.add_argument("--no-embed", action="store_true")
     p_card.add_argument("--json", action="store_true")
     p_card.set_defaults(handler=_cmd_card)
+
+    p_apply_wallpaper = subparsers.add_parser(
+        "apply-wallpaper",
+        parents=[common],
+        help="compor vídeo alpha sobre wallpaper em novo MP4 opaco",
+    )
+    p_apply_wallpaper.add_argument("asset_id", type=int)
+    p_apply_wallpaper.add_argument(
+        "--preset",
+        choices=list(WALLPAPER_PRESETS),
+        default=None,
+    )
+    p_apply_wallpaper.add_argument("--image", default=None)
+    p_apply_wallpaper.add_argument("--color-a", dest="color_a", default="#0b1220")
+    p_apply_wallpaper.add_argument("--color-b", dest="color_b", default="#1e293b")
+    p_apply_wallpaper.add_argument("--blur", type=float, default=0.0)
+    p_apply_wallpaper.add_argument("--dim", type=float, default=0.0)
+    p_apply_wallpaper.add_argument("--approve", action="store_true")
+    p_apply_wallpaper.add_argument("--tag", action="append", default=[])
+    p_apply_wallpaper.add_argument("--no-embed", action="store_true")
+    p_apply_wallpaper.add_argument("--json", action="store_true")
+    p_apply_wallpaper.set_defaults(handler=_cmd_apply_wallpaper)
 
     p_search = subparsers.add_parser("search", parents=[common], help="busca semântica")
     p_search.add_argument("query")

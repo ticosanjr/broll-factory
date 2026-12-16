@@ -73,6 +73,10 @@ def test_cli_card_catalog_json(tmp_path: Path, capsys: pytest.CaptureFixture[str
         "code",
         "list_timeline",
         "social_comment",
+        "news_brief",
+        "lower_third",
+        "chapter_title",
+        "metric_grid",
     ]
     assert "cinematic_warm" in catalog["look_effects"]
 
@@ -191,7 +195,7 @@ def test_mcp_list_and_preview_cards(tmp_path: Path) -> None:
     catalog = call_guarded(list_card_types_and_effects)
     assert catalog["ok"] is True
     kinds = [card["kind"] for card in catalog["cards"]]
-    assert len(kinds) == 9
+    assert len(kinds) == 13
     assert "tech_dark" in catalog["style_presets"]
 
     preview_path = tmp_path / "mcp-stat.png"

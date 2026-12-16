@@ -1,7 +1,9 @@
-"""Registro unificado dos 9 tipos de card de B-roll (v0.10)."""
+"""Registro unificado dos 13 tipos de card de B-roll (v0.11)."""
 
 from __future__ import annotations
 
+import base64
+import mimetypes
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, Field
 
+from broll_factory.extractors.web import ViewportMode
 from broll_factory.media.ffmpeg import (
     KenBurnsMotion,
     VideoLookEffect,
@@ -29,6 +32,7 @@ from broll_factory.render.renderer import (
 from broll_factory.render.styles_config import (
     ASPECT_DIMENSIONS,
     CARD_STYLE_PRESETS,
+    EASING_CATALOG,
     AspectPreset,
     CardEntryEffect,
     CardExitEffect,
@@ -38,6 +42,7 @@ from broll_factory.render.styles_config import (
     CardTheme,
     resolve_aspect_dimensions,
 )
+from broll_factory.render.wallpapers import WALLPAPER_PRESETS
 
 CardKind = Literal[
     "tweet",
@@ -49,6 +54,10 @@ CardKind = Literal[
     "code",
     "list_timeline",
     "social_comment",
+    "news_brief",
+    "lower_third",
+    "chapter_title",
+    "metric_grid",
 ]
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -169,6 +178,68 @@ class SocialCommentCardPayload(BaseModel):
     reply_author: str = ""
     reply_text: str = ""
     created_at: str = ""
+    alpha: bool = False
+    style: CardStyleConfig | None = None
+
+
+class NewsBriefCardPayload(BaseModel):
+    """Payload do card de notícia resumida (dados base, sem corpo da matéria)."""
+
+    source_name: str
+    headline: str
+    category: str = ""
+    published_at: str = ""
+    summary: str = ""
+    key_points: list[str] = Field(default_factory=list, max_length=4)
+    source_domain: str = ""
+    image_data_uri: str | None = None
+    highlight_phrase: str | None = None
+    alpha: bool = False
+    style: CardStyleConfig | None = None
+
+
+class LowerThirdCardPayload(BaseModel):
+    """Payload de tarja inferior animada (ideal em alpha)."""
+
+    title: str
+    subtitle: str = ""
+    kicker: str = ""
+    position: Literal[
+        "bottom_left", "bottom_center", "bottom_right", "top_left"
+    ] = "bottom_left"
+    alpha: bool = True
+    style: CardStyleConfig | None = None
+
+
+class ChapterTitleCardPayload(BaseModel):
+    """Payload de tela de abertura de capítulo."""
+
+    chapter_number: str = "01"
+    title: str
+    subtitle: str = ""
+    align: Literal["left", "center"] = "center"
+    alpha: bool = False
+    style: CardStyleConfig | None = None
+
+
+class MetricGridItem(BaseModel):
+    """Um item da grade de métricas/specs."""
+
+    label: str
+    value: str
+    detail: str = ""
+    highlighted: bool = False
+
+
+class MetricGridCardPayload(BaseModel):
+    """Payload de grade 2–6 métricas/specs com revelação em cascata."""
+
+    title: str
+    items: list[MetricGridItem] = Field(min_length=2, max_length=6)
+    columns: Literal[2, 3] = 2
+    subtitle: str = ""
+    source_label: str = ""
+    stagger_reveal: bool = True
     alpha: bool = False
     style: CardStyleConfig | None = None
 
@@ -353,6 +424,87 @@ CARD_REGISTRY: dict[CardKind, CardTemplateInfo] = {
             "created_at": "há 2 dias",
         },
     ),
+    "news_brief": CardTemplateInfo(
+        kind="news_brief",
+        label="Notícia Resumida",
+        description=(
+            "Card de notícia com veículo, categoria, data, manchete, "
+            "resumo e pontos-chave."
+        ),
+        default_tag="tipo:news",
+        template_name="news_brief_card.html",
+        payload_model=NewsBriefCardPayload,
+        example={
+            "source_name": "Tech Daily",
+            "category": "Tecnologia",
+            "published_at": "15 jan 2026",
+            "headline": "Modelos locais aceleram produção de vídeo em 2026",
+            "summary": "Ferramentas offline reduzem custos e mantêm controle editorial.",
+            "key_points": [
+                "Renderização local sem APIs pagas",
+                "Fluxo reprodutível em qualquer máquina",
+            ],
+            "source_domain": "techdaily.example",
+            "highlight_phrase": "Modelos locais",
+        },
+    ),
+    "lower_third": CardTemplateInfo(
+        kind="lower_third",
+        label="Tarja Inferior",
+        description="Tarja inferior animada com nome, cargo e barra de acento em alpha.",
+        default_tag="tipo:lower-third",
+        template_name="lower_third_card.html",
+        payload_model=LowerThirdCardPayload,
+        example={
+            "kicker": "Entrevista",
+            "title": "Marina Silva",
+            "subtitle": "Diretora de Produto",
+            "position": "bottom_left",
+        },
+    ),
+    "chapter_title": CardTemplateInfo(
+        kind="chapter_title",
+        label="Abertura de Capítulo",
+        description="Tela de abertura de capítulo com número, título, subtítulo e linha animada.",
+        default_tag="tipo:chapter",
+        template_name="chapter_title_card.html",
+        payload_model=ChapterTitleCardPayload,
+        example={
+            "chapter_number": "01",
+            "title": "O começo da jornada",
+            "subtitle": "Como tudo mudou em 2026",
+            "align": "center",
+        },
+    ),
+    "metric_grid": CardTemplateInfo(
+        kind="metric_grid",
+        label="Grade de Métricas",
+        description="Grade 2–6 métricas ou specs lado a lado com revelação sequencial.",
+        default_tag="tipo:metrics",
+        template_name="metric_grid_card.html",
+        payload_model=MetricGridCardPayload,
+        example={
+            "title": "Resultados do trimestre",
+            "subtitle": "Indicadores principais",
+            "columns": 2,
+            "items": [
+                {
+                    "label": "Receita",
+                    "value": "R$ 2,4 mi",
+                    "detail": "+32% ano a ano",
+                    "highlighted": True,
+                },
+                {
+                    "label": "Clientes",
+                    "value": "12.400",
+                    "detail": "Ativos no período",
+                },
+                {"label": "Retenção", "value": "94%", "detail": "Churn em queda"},
+                {"label": "NPS", "value": "78", "detail": "Meta: 70"},
+            ],
+            "source_label": "Fonte: relatório interno",
+        },
+    ),
 }
 
 CARD_EXAMPLES: dict[CardKind, dict[str, Any]] = {
@@ -393,6 +545,57 @@ def _info_for_kind(kind: CardKind) -> CardTemplateInfo:
     return info
 
 
+def _file_to_data_uri(path: Path) -> str:
+    mime, _encoding = mimetypes.guess_type(str(path))
+    if mime is None or not mime.startswith("image/"):
+        mime = "image/png"
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _resolve_card_wallpaper(
+    validated: BaseModel,
+    wallpapers_dir: Path | None,
+) -> tuple[BaseModel, bool]:
+    """Resolve wallpaper de imagem e força alpha para wallpaper transparente."""
+    style = getattr(validated, "style", None)
+    if not isinstance(style, CardStyleConfig) or style.wallpaper is None:
+        return validated, False
+    wallpaper = style.wallpaper
+    transparent = wallpaper.mode == "transparent"
+    resolved_wallpaper = wallpaper
+    if (
+        wallpaper.mode == "image"
+        and wallpaper.image_name
+        and not wallpaper.image_data_uri
+    ):
+        if wallpapers_dir is None:
+            raise FileNotFoundError(
+                "wallpaper em modo image exige wallpapers_dir para resolver image_name"
+            )
+        image_path = Path(wallpapers_dir) / wallpaper.image_name
+        if not image_path.exists():
+            raise FileNotFoundError(
+                f"imagem de wallpaper não encontrada: {image_path}"
+            )
+        resolved_wallpaper = wallpaper.model_copy(
+            update={"image_data_uri": _file_to_data_uri(image_path)}
+        )
+    if resolved_wallpaper is wallpaper and not transparent:
+        return validated, False
+    style_update: dict[str, Any] = {"wallpaper": resolved_wallpaper}
+    if transparent:
+        style_update["alpha"] = True
+    new_style = style.model_copy(update=style_update)
+    return validated.model_copy(update={"style": new_style}), transparent
+
+
+def _card_payload_alpha(validated: BaseModel) -> bool:
+    style = getattr(validated, "style", None)
+    style_alpha = bool(isinstance(style, CardStyleConfig) and style.alpha)
+    return bool(getattr(validated, "alpha", False) or style_alpha)
+
+
 def render_card(
     kind: CardKind,
     payload: BaseModel | Mapping[str, object],
@@ -402,31 +605,42 @@ def render_card(
     style_preset: str | None = None,
     aspect_preset: AspectPreset = "landscape_16_9",
     cancel_event: threading.Event | None = None,
+    wallpapers_dir: Path | None = None,
 ) -> Any:
-    """Renderiza um card (9 tipos) para vídeo via registro unificado."""
+    """Renderiza um card (13 tipos) para vídeo via registro unificado."""
     info = _info_for_kind(kind)
     validated = _validate_payload(info, payload, style_preset)
+    validated, transparent = _resolve_card_wallpaper(validated, wallpapers_dir)
     width, height = resolve_aspect_dimensions(aspect_preset)
     if options is None:
-        resolved_options = RenderOptions(width=width, height=height)
-    elif aspect_preset != "landscape_16_9":
-        # Proporção explícita vence as dimensões default do options
-        # (fps/duração/encoder do options são preservados).
-        resolved_options = options.model_copy(
-            update={"width": width, "height": height}
+        resolved_options = RenderOptions(
+            width=width, height=height, alpha=transparent
         )
     else:
         resolved_options = options
+        if aspect_preset != "landscape_16_9":
+            # Proporção explícita vence as dimensões default do options
+            # (fps/duração/encoder do options são preservados).
+            resolved_options = resolved_options.model_copy(
+                update={"width": width, "height": height}
+            )
+        if transparent:
+            resolved_options = resolved_options.model_copy(
+                update={"alpha": True}
+            )
+    effective_alpha = bool(resolved_options.alpha or transparent)
+    encode_options = resolved_options.model_copy(update={"alpha": effective_alpha})
     legacy_renderer = _LEGACY_RENDERERS.get(kind)
     if legacy_renderer is not None:
         validated_any: Any = validated
-        return legacy_renderer(validated_any, Path(output_path), resolved_options)
+        return legacy_renderer(validated_any, Path(output_path), encode_options)
     data: dict[str, object] = validated.model_dump(mode="json")
+    data["alpha"] = bool(_card_payload_alpha(validated) or effective_alpha)
     return render_html_template(
         _TEMPLATES_DIR / info.template_name,
         data,
         Path(output_path),
-        resolved_options,
+        encode_options,
         cancel_event,
     )
 
@@ -440,19 +654,18 @@ def preview_card_png(
     style_preset: str | None = None,
     aspect_preset: AspectPreset = "landscape_16_9",
     alpha: bool | None = None,
+    wallpapers_dir: Path | None = None,
 ) -> Path:
     """Gera PNG de preview de um card em ``sample_t`` (barato)."""
     info = _info_for_kind(kind)
     validated = _validate_payload(info, payload, style_preset)
+    validated, transparent = _resolve_card_wallpaper(validated, wallpapers_dir)
     width, height = resolve_aspect_dimensions(aspect_preset)
-    style = getattr(validated, "style", None)
-    if alpha is not None:
-        effective_alpha = bool(alpha)
-    else:
-        effective_alpha = bool(
-            getattr(validated, "alpha", False)
-            or (style is not None and style.alpha)
-        )
+    effective_alpha = (
+        bool(alpha) if alpha is not None else _card_payload_alpha(validated)
+    )
+    if transparent:
+        effective_alpha = True
     data: dict[str, object] = validated.model_dump(mode="json")
     data["alpha"] = effective_alpha
     return render_preview_png(
@@ -469,7 +682,7 @@ def preview_card_png(
 def get_card_catalog(
     custom_presets: Mapping[str, CardStyleConfig] | None = None,
 ) -> dict[str, object]:
-    """Catálogo completo: 9 cards, presets, efeitos, looks e proporções."""
+    """Catálogo completo: 13 cards, presets, efeitos, curvas e wallpapers."""
     presets: dict[str, object] = {
         name: preset.model_dump(mode="json")
         for name, preset in CARD_STYLE_PRESETS.items()
@@ -500,4 +713,21 @@ def get_card_catalog(
         "aspects": {
             name: [int(w), int(h)] for name, (w, h) in ASPECT_DIMENSIONS.items()
         },
+        "easings": [
+            {
+                "id": name,
+                "label": entry["label"],
+                "description": entry["description"],
+            }
+            for name, entry in EASING_CATALOG.items()
+        ],
+        "wallpaper_presets": [
+            {
+                "id": name,
+                "label": str(preset["label"]),
+                "preview_css": str(preset["preview_css"]),
+            }
+            for name, preset in WALLPAPER_PRESETS.items()
+        ],
+        "viewport_modes": list(get_args(ViewportMode)),
     }

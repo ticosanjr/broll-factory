@@ -1,5 +1,9 @@
 """Extratores custo zero: Tweets, sites/imagens e vídeo (yt-dlp/PySceneDetect)."""
 
+from broll_factory.extractors.news_meta import (
+    NewsMetadata,
+    extract_news_metadata_from_url,
+)
 from broll_factory.extractors.tweet import (
     ManualTweetProvider,
     ProviderNotConfiguredError,
@@ -22,6 +26,7 @@ from broll_factory.extractors.video import (
     slice_video_into_brolls,
 )
 from broll_factory.extractors.web import (
+    ViewportMode,
     WebBlockedError,
     WebCaptureError,
     WebCaptureResult,
@@ -47,6 +52,7 @@ __all__ = [
     "DATA_URI_MIME_EXT",
     "DiscoveredVideo",
     "ManualTweetProvider",
+    "NewsMetadata",
     "ProviderNotConfiguredError",
     "SyndicationTweetProvider",
     "TweetData",
@@ -54,6 +60,7 @@ __all__ = [
     "TweetProvider",
     "TwitterApiIoProvider",
     "VideoExtractionError",
+    "ViewportMode",
     "WebBlockedError",
     "WebCaptureError",
     "WebCaptureResult",
@@ -69,6 +76,7 @@ __all__ = [
     "download_image_as_data_uri",
     "download_video_section",
     "extract_large_images",
+    "extract_news_metadata_from_url",
     "extract_tweet_id",
     "infer_locale_from_url",
     "normalize_anchor_key",

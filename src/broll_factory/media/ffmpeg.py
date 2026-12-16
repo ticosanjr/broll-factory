@@ -796,14 +796,6 @@ def image_to_ken_burns(
             remove_partial(temp_input)
 
 
-def _web_preview_scale_filter(max_width: int, max_height: int) -> str:
-    return (
-        f"scale='min(iw,{int(max_width)})':'min(ih,{int(max_height)})'"
-        ":force_original_aspect_ratio=decrease,"
-        "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-    )
-
-
 def _web_preview_target_dims(
     source_width: int, source_height: int, max_width: int, max_height: int
 ) -> tuple[int, int]:
@@ -836,49 +828,146 @@ def build_web_preview_mp4(
         raise FileNotFoundError(f"vídeo de entrada não encontrado: {source}")
     if int(max_width) <= 0 or int(max_height) <= 0:
         raise ValueError("max_width e max_height devem ser > 0")
+    src_info = probe_media(source)
+    src_fps = round(float(src_info.fps), 3) if float(src_info.fps) > 0 else 30.0
+    src_dur = float(src_info.duration_sec)
+    out_w, out_h = _web_preview_target_dims(
+        int(src_info.width), int(src_info.height), int(max_width), int(max_height)
+    )
     destination.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = require_binary("ffmpeg")
     tmp_path = _tmp_output_path(destination)
-    scale_filter = _web_preview_scale_filter(int(max_width), int(max_height))
-    cmd: list[str] = [ffmpeg, "-hide_banner", "-y", "-i", str(source)]
+    cmd: list[str] = [ffmpeg, "-hide_banner", "-y"]
     if has_alpha:
-        info = probe_media(source)
-        target_width, target_height = _web_preview_target_dims(
-            int(info.width), int(info.height), int(max_width), int(max_height)
-        )
-        fps = float(info.fps) if float(info.fps) > 0 else 30.0
         cmd += [
             "-f",
             "lavfi",
             "-i",
-            f"color=c=0x0f172a:s={target_width}x{target_height}:r={fps:.6f}",
+            f"color=c=0x111827:s={out_w}x{out_h}:r={src_fps}",
+            "-i",
+            str(source),
+            "-filter_complex",
+            (
+                f"[1:v]scale={out_w}:{out_h}:flags=lanczos,format=rgba[fg];"
+                "[0:v][fg]overlay=shortest=1:eof_action=endall,"
+                "format=yuv420p[v]"
+            ),
+            "-map",
+            "[v]",
         ]
-        filter_complex = (
-            f"[0:v]{scale_filter},format=rgba[fg];"
-            "[fg][1:v]overlay=(W-w)/2:(H-h)/2:shortest=1,"
-            "format=yuv420p[v]"
-        )
-        cmd += ["-filter_complex", filter_complex, "-map", "[v]"]
     else:
-        cmd += ["-vf", scale_filter]
+        cmd += [
+            "-i",
+            str(source),
+            "-vf",
+            f"scale={out_w}:{out_h}:flags=lanczos,format=yuv420p",
+        ]
     cmd += [
         "-an",
         "-c:v",
         "libx264",
+        "-profile:v",
+        "high",
+        "-level:v",
+        "4.1",
+        "-pix_fmt",
+        "yuv420p",
         "-preset",
         "ultrafast",
         "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
+        "22",
         "-movflags",
         "+faststart",
+        "-x264-params",
+        "cabac=1:8x8dct=1",
         str(tmp_path),
     ]
     try:
         run_ffmpeg(cmd, cleanup=tmp_path)
+        try:
+            out_info = probe_media(tmp_path)
+        except Exception as exc:
+            raise MediaProcessingError(
+                f"falha ao validar preview gerado: {exc}"
+            ) from exc
+        min_duration = min(0.2, src_dur * 0.5)
+        if (
+            int(out_info.width) != out_w
+            or int(out_info.height) != out_h
+            or float(out_info.duration_sec) < min_duration
+        ):
+            raise MediaProcessingError(
+                f"preview inválido: {out_info.width}x{out_info.height} "
+                f"duração {out_info.duration_sec:.3f}s "
+                f"(esperado {out_w}x{out_h}, >= {min_duration:.3f}s)"
+            )
         os.replace(tmp_path, destination)
         return destination
+    finally:
+        remove_partial(tmp_path)
+
+
+def compose_video_over_wallpaper(
+    alpha_video: Path,
+    wallpaper_image: Path,
+    output_path: Path,
+    *,
+    encoder: VideoEncoder = "auto",
+    width: int | None = None,
+    height: int | None = None,
+) -> MediaInfo:
+    """Compõe vídeo alpha (.mov/.webm) sobre wallpaper em MP4 opaco atômico."""
+    alpha_path = Path(alpha_video)
+    wallpaper_path = Path(wallpaper_image)
+    destination = Path(output_path)
+    if not alpha_path.exists():
+        raise FileNotFoundError(f"vídeo alpha não encontrado: {alpha_path}")
+    if not wallpaper_path.exists():
+        raise FileNotFoundError(f"wallpaper não encontrado: {wallpaper_path}")
+    alpha_info = probe_media(alpha_path)
+    out_w = int(width) if width is not None else int(alpha_info.width)
+    out_h = int(height) if height is not None else int(alpha_info.height)
+    if out_w <= 0 or out_h <= 0:
+        raise ValueError("width e height devem ser > 0")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = require_binary("ffmpeg")
+    resolved = resolve_h264_encoder(encoder)
+    tmp_path = _tmp_output_path(destination)
+    filter_complex = (
+        f"[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
+        f"crop={out_w}:{out_h}[bg];"
+        f"[1:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+        "format=rgba[fg];"
+        "[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,format=yuv420p[v]"
+    )
+    cmd: list[str] = [
+        ffmpeg,
+        "-hide_banner",
+        "-y",
+        "-loop",
+        "1",
+        "-i",
+        str(wallpaper_path),
+        "-i",
+        str(alpha_path),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[v]",
+        "-an",
+        *_h264_encode_args(resolved),
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+    ]
+    if float(alpha_info.duration_sec) > 0:
+        cmd += ["-t", f"{float(alpha_info.duration_sec):.6f}"]
+    cmd.append(str(tmp_path))
+    try:
+        run_ffmpeg(cmd, cleanup=tmp_path)
+        os.replace(tmp_path, destination)
+        return probe_media(destination)
     finally:
         remove_partial(tmp_path)
 

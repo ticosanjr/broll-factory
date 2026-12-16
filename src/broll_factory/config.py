@@ -41,8 +41,10 @@ class Settings(BaseSettings):
     ytdlp_cookies_file: Path | None = None
     ytdlp_cookies_from_browser: str | None = None
     ytdlp_js_runtime: str | None = None
+    ytdlp_remote_components: str = "ejs:github"
     default_alpha_format: AlphaFormatChoice = "mov"
     min_search_score: float = Field(default=0.22, ge=0.0, le=1.0)
+    wallpapers_dir: Path | None = None
     sfx_dir: Path | None = None
     sfx_target_lufs: float = Field(default=-16.0, ge=-36.0, le=-6.0)
     sfx_true_peak_db: float = Field(default=-1.5, ge=-6.0, le=0.0)
@@ -67,6 +69,7 @@ class Settings(BaseSettings):
         "web_user_data_dir",
         "web_storage_state_path",
         "log_dir",
+        "wallpapers_dir",
         mode="before",
     )
     @classmethod
@@ -110,6 +113,8 @@ class Settings(BaseSettings):
             self.sfx_dir = self.data_dir / "sfx"
         if self.music_dir is None:
             self.music_dir = self.data_dir / "music"
+        if self.wallpapers_dir is None:
+            self.wallpapers_dir = self.data_dir / "wallpapers"
         if self.twitterapi_io_key is not None and not self.twitterapi_io_key.strip():
             self.twitterapi_io_key = None
         if self.ytdlp_cookies_from_browser is not None and (
@@ -170,6 +175,7 @@ class Settings(BaseSettings):
             self.sfx_dir,
             self.music_dir,
             self.log_dir,
+            self.wallpapers_dir,
         ):
             if derived is not None:
                 dirs.append(derived)

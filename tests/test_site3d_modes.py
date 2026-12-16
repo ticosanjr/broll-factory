@@ -134,7 +134,7 @@ def test_site_render_config_defaults_and_validation() -> None:
     assert config.duration_sec == 8.0
     assert config.camera_preset == "gentle_orbit"
     assert config.scroll_mode == "down"
-    assert config.window_fit == "adaptive"
+    assert config.window_fit == "fill"
 
     with pytest.raises(ValidationError):
         SiteRenderConfig(duration_sec=0)

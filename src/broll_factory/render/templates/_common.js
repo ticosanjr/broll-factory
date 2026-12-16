@@ -21,6 +21,41 @@
     return x < 0.5 ? 2 * x * x : 1 - Math.pow(-2 * x + 2, 2) / 2;
   }
 
+  function applyEasing(name, x) {
+    x = clamp01(Number(x));
+    var curve = typeof name === "string" ? name : "linear";
+    if (curve === "slow_fast_slow") {
+      return x < 0.5 ? 8 * Math.pow(x, 4) : 1 - Math.pow(-2 * x + 2, 4) / 2;
+    }
+    if (curve === "ease_in_out_cubic") {
+      return x < 0.5 ? 4 * Math.pow(x, 3) : 1 - Math.pow(-2 * x + 2, 3) / 2;
+    }
+    if (curve === "ease_in_out_quint") {
+      return x < 0.5 ? 16 * Math.pow(x, 5) : 1 - Math.pow(-2 * x + 2, 5) / 2;
+    }
+    if (curve === "ease_in_out_sine") {
+      return -(Math.cos(Math.PI * x) - 1) / 2;
+    }
+    if (curve === "ease_in_cubic") {
+      return Math.pow(x, 3);
+    }
+    if (curve === "ease_out_cubic") {
+      return 1 - Math.pow(1 - x, 3);
+    }
+    if (curve === "ease_out_expo") {
+      return x === 1 ? 1 : 1 - Math.pow(2, -10 * x);
+    }
+    if (curve === "ease_out_back") {
+      return easeOutBack(x);
+    }
+    if (curve === "spring_soft") {
+      return (x === 0 || x === 1)
+        ? x
+        : 1 - Math.exp(-6 * x) * Math.cos(Math.PI * 2.5 * x);
+    }
+    return x;
+  }
+
   function el(tag, className, text) {
     var node = document.createElement(tag);
     if (className) { node.className = className; }
@@ -114,6 +149,75 @@
   var CARD_RADII = { sharp: "6px", rounded: "24px", pill: "999px" };
 
   var CARD_BG_STYLES = ["radial", "mesh", "grid", "dots", "solid", "transparent"];
+
+  var WALLPAPER_PRESET_CSS = {
+    studio_dark: "linear-gradient(135deg, #0b1220 0%, #1e293b 100%)",
+    midnight_mesh: "radial-gradient(circle at 25% 20%, #312e81 0%, #0f172a 60%, #05080f 100%)",
+    ocean_deep: "linear-gradient(135deg, #0c4a6e 0%, #082f49 100%)",
+    sunset_warm: "linear-gradient(135deg, #7c2d12 0%, #f59e0b 100%)",
+    emerald_dark: "linear-gradient(135deg, #064e3b 0%, #022c22 100%)",
+    slate_grid: "linear-gradient(135deg, #1e293b 0%, #0f172a 100%)",
+    paper_clean: "linear-gradient(135deg, #f8fafc 0%, #e2e8f0 100%)",
+    cyber_purple: "linear-gradient(135deg, #312e81 0%, #7e22ce 100%)",
+    minimal_black: "linear-gradient(135deg, #000000 0%, #111111 100%)",
+    minimal_white: "linear-gradient(135deg, #ffffff 0%, #f1f5f9 100%)"
+  };
+
+  function applyWallpaper(stageEl, wallpaperObj) {
+    if (!stageEl || !wallpaperObj || typeof wallpaperObj !== "object") {
+      return stageEl;
+    }
+    var mode = typeof wallpaperObj.mode === "string" ? wallpaperObj.mode : "preset";
+    if (mode === "transparent") {
+      stageEl.style.background = "transparent";
+      stageEl.style.backgroundImage = "";
+      return stageEl;
+    }
+    var dim = Number(wallpaperObj.dim_opacity);
+    if (!isFinite(dim)) { dim = 0; }
+    dim = Math.max(0, Math.min(0.85, dim));
+    var dimLayer = dim > 0
+      ? "linear-gradient(rgba(0,0,0," + dim + "), rgba(0,0,0," + dim + ")), "
+      : "";
+    if (mode === "solid") {
+      stageEl.style.background = dimLayer + validHexColor(wallpaperObj.color_a);
+      return stageEl;
+    }
+    if (mode === "gradient") {
+      var angle = Number(wallpaperObj.angle_deg);
+      if (!isFinite(angle)) { angle = 135; }
+      stageEl.style.background = dimLayer + "linear-gradient(" + angle + "deg, " +
+        validHexColor(wallpaperObj.color_a) + ", " +
+        validHexColor(wallpaperObj.color_b) + ")";
+      return stageEl;
+    }
+    if (mode === "image") {
+      var uri = typeof wallpaperObj.image_data_uri === "string"
+        ? wallpaperObj.image_data_uri
+        : "";
+      if (uri) {
+        var scale = Number(wallpaperObj.scale);
+        if (!isFinite(scale) || scale < 1) { scale = 1; }
+        stageEl.style.background = "";
+        stageEl.style.backgroundImage = dimLayer + 'url("' +
+          uri.replace(/"/g, '\\"') + '")';
+        stageEl.style.backgroundSize = scale > 1
+          ? (scale * 100).toFixed(1) + "% auto"
+          : "cover";
+        stageEl.style.backgroundPosition = "center";
+        stageEl.style.backgroundRepeat = "no-repeat";
+      } else {
+        stageEl.style.background = dimLayer + "#0b1220";
+      }
+      return stageEl;
+    }
+    var presetKey = typeof wallpaperObj.preset === "string"
+      ? wallpaperObj.preset
+      : "studio_dark";
+    var css = WALLPAPER_PRESET_CSS[presetKey] || WALLPAPER_PRESET_CSS.studio_dark;
+    stageEl.style.background = dimLayer + css;
+    return stageEl;
+  }
 
   function validHexColor(value) {
     return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value)
@@ -242,11 +346,23 @@
     var style = (styleObj && typeof styleObj === "object") ? styleObj : {};
     var t = clamp01(Number(frameIndex) / Math.max(1, Number(totalFrames) - 1));
     var accent = validHexColor(style.accent_color);
+    var entryEasing = typeof style.entry_easing === "string"
+      ? style.entry_easing
+      : "ease_out_back";
+    var motionEasing = typeof style.motion_easing === "string"
+      ? style.motion_easing
+      : "ease_in_out_sine";
+    var exitEasing = typeof style.exit_easing === "string"
+      ? style.exit_easing
+      : "ease_in_cubic";
+    var intensity = Number(style.motion_intensity);
+    if (!isFinite(intensity)) { intensity = 1; }
+    intensity = Math.max(0, Math.min(2, intensity));
 
     // Entrada (0.00 → 0.16)
     var entryName = typeof style.entry_effect === "string" ? style.entry_effect : "pop_back";
     var ep = clamp01(t / 0.16);
-    var ee = easeInOut(ep);
+    var ee = applyEasing(entryEasing, ep);
     var scale = 1;
     var tx = 0;
     var ty = 0;
@@ -256,7 +372,7 @@
     var blur = 0;
     var clipX = null;
     if (entryName === "pop_back") {
-      scale = easeOutBack(ep);
+      scale = applyEasing(entryEasing, ep);
     } else if (entryName === "slide_up") {
       ty = (1 - ee) * 56;
     } else if (entryName === "slide_left") {
@@ -268,10 +384,10 @@
     } else if (entryName === "flip_in") {
       rotateX = (1 - ee) * 70;
     } else if (entryName === "blur_reveal") {
-      blur = (1 - ee) * 14;
+      blur = Math.max(0, 1 - ee) * 14;
       scale = 0.98 + 0.02 * ee;
     } else if (entryName === "typewriter") {
-      clipX = (1 - ee) * 100;
+      clipX = Math.max(0, 1 - ee) * 100;
     } else if (entryName === "none") {
       opacity = 1;
     }
@@ -281,40 +397,40 @@
       ? style.motion_effect
       : "gentle_float";
     var mp = clamp01((t - 0.16) / 0.72);
-    var me = easeInOut(mp);
+    var me = applyEasing(motionEasing, mp);
     if (motionName === "gentle_float") {
-      ty += Math.sin(mp * Math.PI * 2) * 8;
+      ty += Math.sin(mp * Math.PI * 2) * 8 * intensity;
     } else if (motionName === "zoom_in") {
-      scale *= 1.0 + 0.05 * me;
+      scale *= 1.0 + 0.05 * me * intensity;
     } else if (motionName === "zoom_out") {
-      scale *= 1.06 - 0.06 * me;
+      scale *= 1.0 + 0.06 * (1 - me) * intensity;
     } else if (motionName === "pan_left") {
-      scale *= 1.04;
-      tx += (0.5 - me) * 96;
+      scale *= 1.0 + 0.04 * intensity;
+      tx += (0.5 - me) * 96 * intensity;
     } else if (motionName === "pan_right") {
-      scale *= 1.04;
-      tx += (me - 0.5) * 96;
+      scale *= 1.0 + 0.04 * intensity;
+      tx += (me - 0.5) * 96 * intensity;
     } else if (motionName === "tilt_3d") {
-      rotateX += 4 - 8 * me;
-      rotateY += -6 + 12 * me;
+      rotateX += (4 - 8 * me) * intensity;
+      rotateY += (-6 + 12 * me) * intensity;
     } else if (motionName === "breathe") {
-      scale *= 1.0 + 0.02 * Math.sin(mp * Math.PI * 2);
+      scale *= 1.0 + 0.02 * Math.sin(mp * Math.PI * 2) * intensity;
     } else if (motionName === "ken_burns_subtle") {
-      scale *= 1.0 + 0.03 * me;
-      ty += -10 * me;
+      scale *= 1.0 + 0.03 * me * intensity;
+      ty += -10 * me * intensity;
     }
 
     // Saída (0.88 → 1.00)
     var exitName = typeof style.exit_effect === "string" ? style.exit_effect : "none";
     var xp = clamp01((t - 0.88) / 0.12);
-    var xe = easeInOut(xp);
+    var xe = applyEasing(exitEasing, xp);
     if (exitName === "fade_out") {
       opacity *= 1 - xe;
     } else if (exitName === "slide_down") {
-      ty += xe * 56;
+      ty += xe * 56 * intensity;
       opacity *= 1 - xe * 0.5;
     } else if (exitName === "zoom_out") {
-      scale *= 1 - 0.08 * xe;
+      scale *= 1 - 0.08 * xe * intensity;
       opacity *= 1 - xe;
     }
 
@@ -368,6 +484,8 @@
     clamp01: clamp01,
     easeOutBack: easeOutBack,
     easeInOut: easeInOut,
+    applyEasing: applyEasing,
+    applyWallpaper: applyWallpaper,
     el: el,
     waitForImages: waitForImages,
     appendHighlighted: appendHighlighted,

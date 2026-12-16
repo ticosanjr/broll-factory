@@ -121,6 +121,7 @@ def test_download_audio_section_builds_command_and_returns_path(
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         captured["cmd"] = cmd
         captured["kwargs"] = kwargs
+        expected.write_bytes(b"audio")
         return subprocess.CompletedProcess(
             args=cmd, returncode=0, stdout=f"{expected}\n", stderr=""
         )

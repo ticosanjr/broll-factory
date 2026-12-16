@@ -203,6 +203,7 @@ def test_download_video_section_cookies_args(
 
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         captured["cmd"] = cmd
+        expected.write_bytes(b"video")
         return subprocess.CompletedProcess(
             args=cmd, returncode=0, stdout=f"{expected}\n", stderr=""
         )
@@ -226,10 +227,13 @@ def test_download_video_section_cookies_from_browser(
 ) -> None:
     captured: dict[str, object] = {}
 
+    expected = tmp_path / "o.mp4"
+
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         captured["cmd"] = cmd
+        expected.write_bytes(b"video")
         return subprocess.CompletedProcess(
-            args=cmd, returncode=0, stdout=f"{tmp_path / 'o.mp4'}\n", stderr=""
+            args=cmd, returncode=0, stdout=f"{expected}\n", stderr=""
         )
 
     monkeypatch.setattr(subprocess, "run", fake_run)

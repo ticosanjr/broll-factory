@@ -1,4 +1,4 @@
-/* broll-factory WebUI v0.7 — design system dark studio (offline, sem CDN). */
+/* broll-factory WebUI v0.11 — design system dark studio (offline, sem recursos externos). */
 :root {
   --bg: #0b0e14;
   --bg-soft: #101623;
@@ -230,6 +230,7 @@ button:disabled { opacity: 0.55; cursor: wait; }
 }
 .card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .card video, .card .waveform { width: 100%; border-radius: 10px; background: #000; }
+.card video { aspect-ratio: 16 / 9; min-height: 180px; object-fit: contain; background: #000; }
 .card .meta { margin-top: 10px; }
 .card .title { font-weight: 700; }
 .card .description { color: var(--muted); font-size: 13px; margin-top: 4px; }
@@ -333,6 +334,7 @@ button:disabled { opacity: 0.55; cursor: wait; }
   padding: 12px;
 }
 .gallery-card video, .gallery-card .waveform { width: 100%; border-radius: 10px; background: #000; }
+.gallery-card video { aspect-ratio: 16 / 9; min-height: 180px; object-fit: contain; background: #000; }
 .gallery-card .card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .result-line {
   display: flex; align-items: center; gap: 10px;
@@ -641,3 +643,48 @@ input[type="range"].studio-sample-slider, #studio-sample-t { width: 100%; }
   background: transparent; border: none; color: inherit; cursor: pointer;
 }
 .cmd-item:hover, .cmd-item.active { background: rgba(29, 155, 240, 0.18); }
+
+/* v0.11: curvas/zoom compactos, wallpapers e pós-composição */
+.compact-controls { gap: 8px; }
+.compact-controls label.field-label { font-size: 11px; }
+.compact-controls select,
+.compact-controls input[type="number"] { padding: 6px 8px; font-size: 12px; min-width: 110px; }
+.wallpaper-controls { align-items: flex-end; }
+.wallpaper-controls input[type="color"] { width: 42px; height: 32px; padding: 2px; border-radius: 8px; }
+.wallpaper-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+.wallpaper-thumb {
+  height: 64px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background-size: cover;
+  background-position: center;
+  position: relative;
+  overflow: hidden;
+  cursor: pointer;
+  padding: 6px;
+  display: flex;
+  align-items: flex-end;
+  color: #fff;
+  font-size: 11px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+.wallpaper-thumb.active { outline: 2px solid var(--accent); outline-offset: 1px; }
+.drawer-wallpaper-section {
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-soft);
+}
+.drawer-wallpaper-section[hidden] { display: none; }
+.drawer-wallpaper-section h4 { margin: 0 0 6px; font-size: 14px; }
+.drawer-wallpaper-section label.field-label { margin-bottom: 8px; }
+.drawer-wallpaper-section [type="color"] { width: 44px; height: 32px; padding: 2px; }
+#drawer-wallpaper-status { margin-top: 8px; min-height: 18px; font-size: 12px; }
+#studio-news-fetch { border-color: var(--accent); }
+#studio-news-status { margin-top: 6px; font-size: 12px; }

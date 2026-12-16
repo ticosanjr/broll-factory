@@ -7,8 +7,9 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 - SQLite (WAL) com taxonomia obrigatória de tags `ent:`, `tipo:`, `tema:`, `uso:`, `sfx:`, `music:`, `mood:`
 - Busca semântica local com SigLIP + penalidade anti-repetição e busca híbrida (`min_score`/`prefer_tags`), com filtros `exclude_ids`/`orientation`/duração e `search_batch` com exclusão mútua entre slots (contrato para buscadores multi-fonte como o `vf-studio`)
 - Contrato HTTP/MCP endurecido: escritas atômicas + leitura `utf-8-sig`, retry/circuit-breaker HTTP com limite de 40 MB, metadados de licença/crédito, `blur_bg` sem barras pretas, envelope SFX com `peak_offset_sec`/ganho linear e `@tool_guard` estruturado no MCP (`ok`/`error_code`/`fix_hint`)
-- Motor determinístico HTML → vídeo (Playwright): Tweet, Site 3D, Headline, Quote e os cards Stat/Comparison/Chart/Code/List/Social, com alpha, presets de câmera, preview PNG e looks/transições FFmpeg em passada única
-- Estúdio Visual de Cards na WebUI: 9 tipos com formulários dinâmicos, customizador de estilo (`CardStyleConfig` + presets próprios no SQLite), scrubber de preview, exemplos em 1 clique e paleta de comandos (`Ctrl+K`); API/CLI/MCP unificados (`/api/cards/*`, `card`/`card-catalog`, `generate_card_broll`)
+- Motor determinístico HTML → vídeo (Playwright): Tweet, Site 3D, Headline, Quote e 13 cards (Stat/Comparison/Chart/Code/List/Social/News Brief/Lower Third/Chapter Title/Metric Grid), com alpha, 10 curvas de easing, zoom, viewport mobile/tablet, preenchimento total, wallpapers (presets, gradiente, sólido, imagem e transparente), preview PNG e looks/transições FFmpeg em passada única
+- Estúdio Visual de Cards na WebUI: 13 tipos com formulários dinâmicos (incluindo extração automática de metadados de notícia por URL), customizador de estilo/curvas/intensidade/wallpaper (`CardStyleConfig` + presets próprios no SQLite), scrubber de preview, exemplos em 1 clique e paleta de comandos (`Ctrl+K`); API/CLI/MCP unificados (`/api/cards/*`, `card`/`card-catalog`, `generate_card_broll`, `extract_news_brief_metadata`)
+- Wallpapers offline + pós-composição alpha: biblioteca de 10 presets e upload seguro (`/api/wallpapers`, `/wallpapers/{name}`), aplicação em sites/cards e composição de vídeos alpha `.mov`/`.webm` sobre wallpaper em novo MP4 opaco (`apply-wallpaper` na CLI, `apply_wallpaper_to_broll` no MCP, botão **Aplicar Wallpaper** no Drawer da WebUI) mantendo o master original intacto
 - Inbox com reprodução universal de vídeos: proxy H.264 em cache para `.mov`/ProRes (master original intacto para download/FCPXML), controles inline, Lightbox (`P`) com Aprovar/Rejeitar e fallback headed anti-bloqueio (`WEB_FALLBACK_HEADED`)
 - Extratores custo zero: Tweets (syndication/manual/`twitterapi.io` plugável, com vídeo nativo), sites/imagens via Playwright, download e fatiamento `yt-dlp` + PySceneDetect com filtros de qualidade visual e deduplicação por `dHash` persistido no SQLite
 - Biblioteca de SFX local: normalização EBU R128, waveform PNG, sintetizador procedural (8 presets), busca semântica/lexical e pareamento automático no plano de roteiro
@@ -20,7 +21,7 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.10.1-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.11.0-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -67,6 +68,9 @@ broll-factory init
 broll-factory doctor
 broll-factory ingest "https://x.com/user/status/123" --tag ent:exemplo
 broll-factory ingest --urls-file links.txt --site-duration 12 --site-camera gentle_orbit --site-scroll down --dedup-mode per_anchor --slice-long
+broll-factory ingest "https://example.com" --scroll-easing slow_fast_slow --camera-easing ease_in_out_cubic --zoom-easing ease_in_out_sine --zoom-start 1.0 --zoom-end 1.06 --viewport-mode mobile --site-aspect portrait_9_16 --no-chrome --wallpaper-preset sunset_warm
+broll-factory apply-wallpaper 42 --preset ocean_deep --dim 0.2 --approve --tag tema:wallpaper --json
+broll-factory apply-wallpaper 42 --image fundo.png --blur 4 --dim 0.15
 broll-factory web-login "https://example.com/login"   # salva sessão real (cookies) p/ sites com login/Cloudflare
 broll-factory verify-urls --urls-file links.txt        # audita classificação/locale (offline); --live testa acesso real
 broll-factory export-logs --out debug.zip             # pacote de debug (logs redigidos + stats/doctor); --format jsonl|txt
@@ -97,17 +101,21 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
 
 ## API, UI e MCP
 
-- `broll-factory serve` sobe a API FastAPI + WebUI v0.7 em 6 abas: Inbox em
+- `broll-factory serve` sobe a API FastAPI + WebUI v0.11 em 6 abas: Inbox em
   2 colunas (fila + inspetor fixo de tags com chips removíveis e navegação
   `J`/`K`), Acervo/Galeria com cards limpos e Drawer lateral de edição
   completa, Ingestão & Criação com sub-abas (URLs em lote, Upload com
-  Dropzone drag-and-drop e Estúdio de Cards Tweet/Manchete/Citação com
-  Preview PNG lado a lado), Entidades & Descoberta YouTube, Roteiro &
+  Dropzone drag-and-drop e Estúdio Visual com 13 cards — incluindo Notícia
+  Resumida com botão **Puxar dados da URL**, curvas de entrada/movimento/saída,
+  intensidade, zoom mobile/tablet e wallpaper —, além de Preview PNG lado a
+  lado), Entidades & Descoberta YouTube, Roteiro &
   FCPXML com barra de cobertura, e Diagnóstico & Sistema com manutenção
   do banco (reindex/GC/backup) e configuração MCP na própria UI — tudo com
   tooltips, dock global de jobs, toasts por severidade e confirmações.
 - Endpoints em destaque: `/api/assets` (paginado/ordenado com
   `X-Total-Count`), `/api/assets/batch-status`, `/api/assets/batch-tags`,
+  `/api/assets/{id}/apply-wallpaper`, `/api/wallpapers` (`GET`/`POST`/`DELETE`),
+  `/wallpapers/{name}`, `/api/cards/extract-news-meta`, `/api/cards/*`,
   `/api/jobs/ingest`, `/api/jobs/slice-entity`, `/api/sfx/*`, `/api/music/*`,
   `/api/upload/*`, `/api/discover`, `/api/stats`, `/api/match-script`,
   `/api/export/fcpxml`, `/api/doctor`, `/api/search/batch` (busca em lote sem
@@ -116,7 +124,9 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
   `health_check`, `mark_broll_used`,
   `ingest_urls`, `list_entities`, `search_sfx`, `mark_sfx_used`,
   `ingest_sfx`, `search_music`, `mark_music_used`, `ingest_music`,
-  `get_library_stats`, `match_script_brolls` e `export_timeline_fcpxml`
+  `get_library_stats`, `match_script_brolls`, `export_timeline_fcpxml`,
+  `list_card_types_and_effects`, `preview_card_broll`, `generate_card_broll`,
+  `apply_wallpaper_to_broll` e `extract_news_brief_metadata`
   (registradas com `@tool_guard`: erros viram envelope
   `ok`/`error_code`/`message`/`fix_hint` sem derrubar o servidor). Gere a
   configuração com `broll-factory mcp-config` (aponta para
@@ -129,12 +139,20 @@ ruff check . && mypy src tests && pytest -q
 python scripts/pack_repomix.py   # gera repomix-broll-factory-v<versão>.md
 ```
 
-Release atual: `v0.10.1` (preview web automático de vídeos `.mov`/ProRes no
-Inbox via proxy H.264 em cache + controles inline + Lightbox `P` com
-Aprovar/Rejeitar, deduplicação explícita `--dedup-mode`/`SiteDedupMode`
-(`per_anchor`, `static_anchors_only`, `per_page`) com logs completos por item,
-fallback headed anti-bloqueio via `WEB_FALLBACK_HEADED` e Repomix versionado
-`repomix-broll-factory-v<versão>.md`).
+Release atual: `v0.11.0` (10 curvas de easing `EasingCurve`, zoom início/fim,
+viewport desktop/mobile/tablet, preenchimento total `window_fit="fill"`,
+wallpapers offline com 10 presets + upload/pós-composição alpha em MP4 via
+`/api/wallpapers`, `/api/assets/{id}/apply-wallpaper`, `apply-wallpaper` na CLI
+e `apply_wallpaper_to_broll` no MCP, 13 cards incluindo `news_brief` com
+extração de metadados de notícia por URL — `extract_news_brief_metadata` — e
+WebUI v0.11 com Estúdio completo, controles de curvas/zoom/mobile/wallpaper na
+Ingestão e botão **Aplicar Wallpaper** no Drawer de vídeos alpha; Repomix
+versionado `repomix-broll-factory-v<versão>.md`).
+Antes (`v0.10.1`): preview web automático de vídeos `.mov`/ProRes no Inbox via
+proxy H.264 em cache + controles inline + Lightbox `P` com Aprovar/Rejeitar,
+deduplicação explícita `--dedup-mode`/`SiteDedupMode` (`per_anchor`,
+`static_anchors_only`, `per_page`) com logs completos por item, fallback headed
+anti-bloqueio via `WEB_FALLBACK_HEADED` e Repomix versionado.
 Antes (`v0.10.0`): motor unificado de estilo/efeitos de cards:
 `CardStyleConfig` com 7 presets built-in + presets próprios no SQLite, 9
 efeitos de entrada / 4 de saída / 9 de movimento / 4 de destaque, proporções

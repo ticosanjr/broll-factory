@@ -2,10 +2,116 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+from broll_factory.render.wallpapers import WallpaperConfig
+
+EasingCurve = Literal[
+    "linear",
+    "slow_fast_slow",
+    "ease_in_out_cubic",
+    "ease_in_out_quint",
+    "ease_in_out_sine",
+    "ease_in_cubic",
+    "ease_out_cubic",
+    "ease_out_expo",
+    "ease_out_back",
+    "spring_soft",
+]
+
+EASING_CATALOG: dict[str, dict[str, str]] = {
+    "linear": {
+        "label": "Linear",
+        "description": "Velocidade constante, sem aceleração.",
+    },
+    "slow_fast_slow": {
+        "label": "Devagar-rápido-devagar",
+        "description": "Ease-in-out quártico cinematográfico para scroll e giros.",
+    },
+    "ease_in_out_cubic": {
+        "label": "Suave cúbico",
+        "description": "Entrada e saída suaves com aceleração moderada.",
+    },
+    "ease_in_out_quint": {
+        "label": "Suave quíntico",
+        "description": "Aceleração mais longa e desaceleração mais dramática.",
+    },
+    "ease_in_out_sine": {
+        "label": "Seno suave",
+        "description": "Curva senoidal orgânica e discreta.",
+    },
+    "ease_in_cubic": {
+        "label": "Entrada cúbica",
+        "description": "Começa devagar e acelera até o fim.",
+    },
+    "ease_out_cubic": {
+        "label": "Saída cúbica",
+        "description": "Começa rápido e desacelera suavemente.",
+    },
+    "ease_out_expo": {
+        "label": "Saída exponencial",
+        "description": "Desaceleração abrupta no início, muito suave no fim.",
+    },
+    "ease_out_back": {
+        "label": "Saída com retorno",
+        "description": "Ultrapassa levemente o alvo e volta (efeito pop).",
+    },
+    "spring_soft": {
+        "label": "Mola suave",
+        "description": "Oscilação amortecida com leve ressalto final.",
+    },
+}
+
+
+def apply_easing(name: str, x: float) -> float:
+    """Avalia uma curva de easing em Python (mesma fórmula do ``_common.js``)."""
+    value = float(x)
+    if not math.isfinite(value):
+        value = 0.0
+    value = min(1.0, max(0.0, value))
+    if name == "slow_fast_slow":
+        return (
+            8.0 * value**4
+            if value < 0.5
+            else 1.0 - ((-2.0 * value + 2.0) ** 4) / 2.0
+        )
+    if name == "ease_in_out_cubic":
+        return (
+            4.0 * value**3
+            if value < 0.5
+            else 1.0 - ((-2.0 * value + 2.0) ** 3) / 2.0
+        )
+    if name == "ease_in_out_quint":
+        return (
+            16.0 * value**5
+            if value < 0.5
+            else 1.0 - ((-2.0 * value + 2.0) ** 5) / 2.0
+        )
+    if name == "ease_in_out_sine":
+        return -(math.cos(math.pi * value) - 1.0) / 2.0
+    if name == "ease_in_cubic":
+        return value**3
+    if name == "ease_out_cubic":
+        return 1.0 - (1.0 - value) ** 3
+    if name == "ease_out_expo":
+        return 1.0 if value == 1.0 else 1.0 - 2.0 ** (-10.0 * value)
+    if name == "ease_out_back":
+        c1 = 1.70158
+        c3 = c1 + 1.0
+        shifted = value - 1.0
+        return 1.0 + c3 * shifted**3 + c1 * shifted**2
+    if name == "spring_soft":
+        if value == 0.0 or value == 1.0:
+            return value
+        return 1.0 - math.exp(-6.0 * value) * math.cos(
+            math.pi * 2.5 * value
+        )
+    return value
+
 
 CardTheme = Literal["dark", "light", "midnight", "slate", "paper", "neon", "glass"]
 CardBackgroundStyle = Literal["radial", "mesh", "grid", "dots", "solid", "transparent"]
@@ -65,6 +171,11 @@ class CardStyleConfig(BaseModel):
     badge_label: str = Field(default="", max_length=48)
     watermark_text: str = Field(default="", max_length=48)
     alpha: bool = False
+    entry_easing: EasingCurve = "ease_out_back"
+    motion_easing: EasingCurve = "ease_in_out_sine"
+    exit_easing: EasingCurve = "ease_in_cubic"
+    motion_intensity: float = Field(default=1.0, ge=0.0, le=2.0)
+    wallpaper: WallpaperConfig | None = None
 
     @field_validator("accent_color", mode="before")
     @classmethod

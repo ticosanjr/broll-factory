@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from broll_factory.cancellation import OperationCancelledError, check_cancelled
 from broll_factory.extractors.tweet import download_image_as_data_uri
+from broll_factory.extractors.web import ViewportMode
 from broll_factory.io_utils import write_bytes_atomic
 from broll_factory.logging_utils import log_event
 from broll_factory.media.ffmpeg import (
@@ -25,7 +26,13 @@ from broll_factory.media.ffmpeg import (
     VideoEncoder,
     encode_png_stream,
 )
-from broll_factory.render.styles_config import CardStyleConfig
+from broll_factory.render.styles_config import (
+    AspectPreset,
+    CardStyleConfig,
+    EasingCurve,
+    resolve_aspect_dimensions,
+)
+from broll_factory.render.wallpapers import WallpaperConfig
 
 TweetTheme = Literal["dark", "light"]
 TweetCameraPreset = Literal["center", "pan_left", "pan_right", "zoom_in", "zoom_out"]
@@ -46,7 +53,7 @@ SiteCameraPreset = Literal[
     "spin_360",
 ]
 SiteScrollMode = Literal["none", "down", "up", "down_up", "up_down"]
-SiteWindowFit = Literal["adaptive", "wide", "compact", "fullscreen"]
+SiteWindowFit = Literal["fill", "adaptive", "wide", "compact", "fullscreen"]
 SiteDedupMode = Literal["per_anchor", "static_anchors_only", "per_page"]
 
 ELEGANT_SITE_PRESETS: tuple[SiteCameraPreset, ...] = (
@@ -64,7 +71,7 @@ class SiteRenderConfig(BaseModel):
     duration_sec: float = Field(default=8.0, gt=0.0, le=60.0)
     camera_preset: SiteCameraPreset = "gentle_orbit"
     scroll_mode: SiteScrollMode = "down"
-    window_fit: SiteWindowFit = "adaptive"
+    window_fit: SiteWindowFit = "fill"
     dedup_mode: SiteDedupMode = "per_anchor"
     animated: bool = True
     enable_3d: bool = True
@@ -74,6 +81,15 @@ class SiteRenderConfig(BaseModel):
     tilt_y_deg: float = Field(default=-6.0, ge=-45.0, le=45.0)
     scroll_start_pct: float | None = Field(default=None, ge=0.0, le=1.0)
     scroll_end_pct: float | None = Field(default=None, ge=0.0, le=1.0)
+    scroll_easing: EasingCurve = "slow_fast_slow"
+    camera_easing: EasingCurve = "ease_in_out_cubic"
+    zoom_easing: EasingCurve = "ease_in_out_sine"
+    zoom_start: float = Field(default=1.0, ge=0.8, le=1.6)
+    zoom_end: float = Field(default=1.06, ge=0.8, le=1.6)
+    viewport_mode: ViewportMode = "desktop"
+    aspect_preset: AspectPreset = "landscape_16_9"
+    show_chrome: bool = True
+    wallpaper: WallpaperConfig | None = None
 
     @model_validator(mode="after")
     def _validate_scroll_range(self) -> SiteRenderConfig:
@@ -122,10 +138,19 @@ class Site3DPayload(BaseModel):
     camera_preset: SiteCameraPreset = "tilt_left"
     alpha: bool = False
     scroll_mode: SiteScrollMode = "down"
-    window_fit: SiteWindowFit = "adaptive"
+    window_fit: SiteWindowFit = "fill"
     animated: bool = True
     enable_3d: bool = True
     enable_scroll: bool = True
+    scroll_easing: EasingCurve = "slow_fast_slow"
+    camera_easing: EasingCurve = "ease_in_out_cubic"
+    zoom_easing: EasingCurve = "ease_in_out_sine"
+    zoom_start: float = Field(default=1.0, ge=0.8, le=1.6)
+    zoom_end: float = Field(default=1.06, ge=0.8, le=1.6)
+    viewport_mode: ViewportMode = "desktop"
+    aspect_preset: AspectPreset = "landscape_16_9"
+    show_chrome: bool = True
+    wallpaper: WallpaperConfig | None = None
 
 
 class HeadlineCardPayload(BaseModel):
@@ -193,6 +218,40 @@ def _data_uri_for_file(path: Path) -> str:
         mime = "image/png"
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     return f"data:{mime};base64,{encoded}"
+
+
+def _new_cdp_session(page: Any) -> Any | None:
+    try:
+        return page.context.new_cdp_session(page)
+    except Exception:
+        return None
+
+
+def _capture_png(page: Any, *, alpha: bool, cdp: Any | None = None) -> bytes:
+    """Captura PNG rápido via CDP, com fallback para page.screenshot."""
+    session = cdp if cdp is not None else _new_cdp_session(page)
+    if session is not None:
+        try:
+            if alpha:
+                session.send(
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    {"color": {"r": 0, "g": 0, "b": 0, "a": 0}},
+                )
+            result = session.send(
+                "Page.captureScreenshot",
+                {
+                    "format": "png",
+                    "fromSurface": True,
+                    "captureBeyondViewport": False,
+                    "optimizeForSpeed": True,
+                },
+            )
+            data = result.get("data") if isinstance(result, dict) else None
+            if isinstance(data, str) and data:
+                return base64.b64decode(data)
+        except Exception:
+            pass
+    return bytes(page.screenshot(type="png", omit_background=alpha))
 
 
 def _ensure_data_uri(value: str | None) -> str | None:
@@ -321,6 +380,8 @@ def render_html_template(
                     effective_alpha,
                 ) as page:
 
+                    cdp_session = _new_cdp_session(page)
+
                     def frame_pngs() -> Iterator[bytes]:
                         for index in range(total_frames):
                             check_cancelled(cancel_event, "render_frame")
@@ -329,14 +390,16 @@ def render_html_template(
                                     "([i, n]) => window.__renderFrame(i, n)",
                                     [index, total_frames],
                                 )
-                                png = page.screenshot(
-                                    type="png", omit_background=effective_alpha
+                                png = _capture_png(
+                                    page,
+                                    alpha=effective_alpha,
+                                    cdp=cdp_session,
                                 )
                             except PlaywrightError as exc:
                                 raise RenderTemplateError(
                                     f"falha ao renderizar frame {index}: {exc}"
                                 ) from exc
-                            yield bytes(png)
+                            yield png
 
                     result = encode_png_stream(
                         frame_pngs(),
@@ -407,11 +470,36 @@ def render_tweet_card(
     return render_html_template(_TWEET_TEMPLATE, data, Path(output_path), encode_options)
 
 
+def resolve_site_wallpaper_payload(
+    wallpaper: WallpaperConfig | None,
+    wallpapers_dir: Path | None = None,
+) -> dict[str, object] | None:
+    """Resolve ``wallpaper.image_name`` para data URI (fail-closed)."""
+    if wallpaper is None:
+        return None
+    data = wallpaper.model_dump(mode="json")
+    if wallpaper.mode != "image":
+        return data
+    if wallpaper.image_data_uri:
+        return data
+    if not wallpaper.image_name:
+        raise FileNotFoundError(
+            "wallpaper em modo image exige image_name ou image_data_uri"
+        )
+    base = Path(wallpapers_dir) if wallpapers_dir is not None else Path(".")
+    image_path = base / wallpaper.image_name
+    if not image_path.exists():
+        raise FileNotFoundError(f"imagem de wallpaper não encontrada: {image_path}")
+    data["image_data_uri"] = _data_uri_for_file(image_path)
+    return data
+
+
 def render_site_3d(
     payload: Site3DPayload,
     output_path: Path,
     options: RenderOptions | None = None,
     cancel_event: threading.Event | None = None,
+    wallpapers_dir: Path | None = None,
 ) -> MediaInfo:
     """Renderiza uma página web em perspectiva 3D com scroll suave."""
     screenshot = Path(payload.screenshot_path)
@@ -427,6 +515,19 @@ def render_site_3d(
     effective_preset: SiteCameraPreset = (
         "gentle_orbit" if payload.camera_preset == "auto_rotate" else payload.camera_preset
     )
+    transparent_wallpaper = bool(
+        payload.wallpaper is not None and payload.wallpaper.mode == "transparent"
+    )
+    wallpaper_payload = resolve_site_wallpaper_payload(
+        payload.wallpaper, wallpapers_dir
+    )
+    if options is None:
+        aspect_width, aspect_height = resolve_aspect_dimensions(payload.aspect_preset)
+        options = RenderOptions(
+            width=aspect_width,
+            height=aspect_height,
+            alpha=bool(payload.alpha or transparent_wallpaper),
+        )
     log_event(
         "INFO",
         "renderer",
@@ -438,9 +539,12 @@ def render_site_3d(
             "camera_preset_requested": payload.camera_preset,
             "window_fit": payload.window_fit,
             "scroll_mode": payload.scroll_mode,
+            "viewport_mode": payload.viewport_mode,
         },
     )
-    resolved, effective_alpha = _effective_options(payload.alpha, options)
+    resolved, effective_alpha = _effective_options(
+        bool(payload.alpha or transparent_wallpaper), options
+    )
     data: dict[str, object] = {
         "screenshot_data_uri": _data_uri_for_file(screenshot),
         "title": payload.title,
@@ -456,6 +560,15 @@ def render_site_3d(
         "animated": bool(payload.animated),
         "enable_3d": bool(payload.enable_3d),
         "enable_scroll": bool(payload.enable_scroll),
+        "scroll_easing": payload.scroll_easing,
+        "camera_easing": payload.camera_easing,
+        "zoom_easing": payload.zoom_easing,
+        "zoom_start": float(payload.zoom_start),
+        "zoom_end": float(payload.zoom_end),
+        "viewport_mode": payload.viewport_mode,
+        "aspect_preset": payload.aspect_preset,
+        "show_chrome": bool(payload.show_chrome),
+        "wallpaper": wallpaper_payload,
     }
     encode_options = resolved.model_copy(update={"alpha": effective_alpha})
     return render_html_template(
@@ -544,10 +657,7 @@ def render_preview_png(
                             "([i, n]) => window.__renderFrame(i, n)",
                             [int(float(sample_t) * 100), 101],
                         )
-                        png_bytes = page.screenshot(
-                            type="png",
-                            omit_background=bool(alpha),
-                        )
+                        png_bytes = _capture_png(page, alpha=bool(alpha))
                     except PlaywrightError as exc:
                         raise RenderTemplateError(
                             f"falha ao gerar preview de {template}: {exc}"
@@ -615,6 +725,7 @@ def _render_job_with_browser(browser: Any, job: RenderJob) -> MediaInfo:
         job.options.height,
         effective_alpha,
     ) as page:
+        cdp_session = _new_cdp_session(page)
 
         def frame_pngs() -> Iterator[bytes]:
             for index in range(total_frames):
@@ -623,12 +734,14 @@ def _render_job_with_browser(browser: Any, job: RenderJob) -> MediaInfo:
                         "([i, n]) => window.__renderFrame(i, n)",
                         [index, total_frames],
                     )
-                    png = page.screenshot(type="png", omit_background=effective_alpha)
+                    png = _capture_png(
+                        page, alpha=effective_alpha, cdp=cdp_session
+                    )
                 except PlaywrightError as exc:
                     raise RenderTemplateError(
                         f"falha ao renderizar frame {index}: {exc}"
                     ) from exc
-                yield bytes(png)
+                yield png
 
         return encode_png_stream(
             frame_pngs(),

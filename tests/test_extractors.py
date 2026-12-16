@@ -451,6 +451,7 @@ def test_download_video_section_builds_command(
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         captured["cmd"] = cmd
         captured["kwargs"] = kwargs
+        expected_file.write_bytes(b"video")
         return subprocess.CompletedProcess(
             args=cmd, returncode=0, stdout=f"{expected_file}\n", stderr=""
         )

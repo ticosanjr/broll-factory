@@ -312,7 +312,7 @@
   var JOB_TERMINAL_STATUSES = ["completed", "failed", "cancelled"];
 
   var JobsDock = {
-    track: function (jobId, label, inlineUi, onDone) {
+    track: function (jobId, label, inlineUi, onDone, onProgress) {
       var dock = $("jobs-dock");
       var card = el("div", "jobs-dock-card");
       var titleEl = el("div", null, String(label || "Job") + " · " + String(jobId).slice(0, 8));
@@ -393,11 +393,29 @@
 
       updateCard({ job_id: jobId, status: "queued", completed: 0, total: 0, progress_pct: 0 });
 
+      var lastCreatedCount = 0;
+      var lastReusedCount = 0;
       var timer = setInterval(async function () {
         try {
           var response = await apiFetch("/api/jobs/" + jobId);
           var current = await response.json();
           updateCard(current);
+          var createdCount = (current.created_ids || []).length;
+          var reusedCount = (current.reused_ids || []).length;
+          if (createdCount > lastCreatedCount || reusedCount > lastReusedCount) {
+            lastCreatedCount = createdCount;
+            lastReusedCount = reusedCount;
+            if (typeof onProgress === "function") {
+              try {
+                var progressResult = onProgress(current);
+                if (progressResult && typeof progressResult.catch === "function") {
+                  progressResult.catch(function (e) { toast(e.message, "error"); });
+                }
+              } catch (e) {
+                toast(e && e.message ? e.message : String(e), "error");
+              }
+            }
+          }
           if (JOB_TERMINAL_STATUSES.indexOf(String(current.status || "")) !== -1) {
             clearInterval(timer);
             activeJobs.delete(jobId);
@@ -455,6 +473,106 @@
     updateJobsBadge();
   }
 
+  /* ---------------- Biblioteca de wallpapers ---------------- */
+
+  var wallpaperLibrary = { presets: [], images: [] };
+  var wallpaperLibraryLoaded = false;
+  var wallpaperLibraryPromise = null;
+
+  function wallpaperUrl(name) {
+    var path = "/wallpapers/" + encodeURIComponent(String(name || ""));
+    var token = getToken();
+    if (token) { path += "?token=" + encodeURIComponent(token); }
+    return path;
+  }
+
+  function fillWallpaperSelect(select, images, selected) {
+    if (!select) { return; }
+    var current = selected !== undefined ? selected : select.value;
+    select.replaceChildren();
+    var empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "(nenhuma imagem)";
+    select.appendChild(empty);
+    (images || []).forEach(function (item) {
+      var name = typeof item === "string" ? item : String(item && item.name ? item.name : "");
+      if (!name) { return; }
+      var option = document.createElement("option");
+      option.value = name;
+      var size = null;
+      if (item && typeof item === "object" && item.size_bytes != null) {
+        size = Math.max(1, Math.round(Number(item.size_bytes) / 1024));
+      }
+      option.textContent = size != null ? name + " (" + size + " KB)" : name;
+      select.appendChild(option);
+    });
+    var exists = (images || []).some(function (item) {
+      var name = typeof item === "string" ? item : String(item && item.name ? item.name : "");
+      return name === current;
+    });
+    select.value = current && exists ? current : "";
+  }
+
+  function refreshWallpaperSelects() {
+    ["ingest-wallpaper-image", "studio-wallpaper-image", "drawer-wallpaper-image"].forEach(function (id) {
+      fillWallpaperSelect(document.getElementById(id), wallpaperLibrary.images);
+    });
+  }
+
+  function loadWallpapers(force) {
+    if (wallpaperLibraryLoaded && !force) {
+      refreshWallpaperSelects();
+      return Promise.resolve(wallpaperLibrary);
+    }
+    if (wallpaperLibraryPromise && !force) { return wallpaperLibraryPromise; }
+    wallpaperLibraryPromise = apiFetch("/api/wallpapers")
+      .then(function (response) { return response.json(); })
+      .then(function (data) {
+        wallpaperLibrary = {
+          presets: Array.isArray(data.presets) ? data.presets : [],
+          images: Array.isArray(data.images) ? data.images : []
+        };
+        wallpaperLibraryLoaded = true;
+        wallpaperLibraryPromise = null;
+        refreshWallpaperSelects();
+        return wallpaperLibrary;
+      })
+      .catch(function (error) {
+        wallpaperLibraryPromise = null;
+        throw error;
+      });
+    return wallpaperLibraryPromise;
+  }
+
+  function wallpaperColorValue(id, fallback) {
+    var node = document.getElementById(id);
+    var value = node && typeof node.value === "string" ? node.value : "";
+    return /^#[0-9a-fA-F]{6}$/.test(value) ? value.toLowerCase() : fallback;
+  }
+
+  function wallpaperConfigFromControls(prefix) {
+    function val(suffix) {
+      var node = document.getElementById(prefix + "-" + suffix);
+      return node ? String(node.value || "") : "";
+    }
+    var mode = val("wallpaper-mode") || "preset";
+    var preset = val("wallpaper-preset") || "studio_dark";
+    var imageName = val("wallpaper-image");
+    var config = {
+      mode: mode,
+      preset: preset,
+      color_a: wallpaperColorValue(prefix + "-wallpaper-color-a", "#0b1220"),
+      color_b: wallpaperColorValue(prefix + "-wallpaper-color-b", "#1e293b"),
+      angle_deg: 135.0,
+      dim_opacity: 0.0,
+      scale: 1.0,
+      blur_px: 0.0
+    };
+    if (mode === "image" && imageName) { config.image_name = imageName; }
+    if (mode === "transparent") { config.mode = "transparent"; }
+    return config;
+  }
+
   /* ---------------- Drawer de asset ---------------- */
 
   var drawerAsset = null;
@@ -462,6 +580,24 @@
   var drawerBound = false;
 
   function drawerEl(id) { return $(id); }
+
+  function renderDrawerWallpaperSection(asset) {
+    var section = drawerEl("drawer-wallpaper-section");
+    if (!section) { return; }
+    var show = Boolean(
+      asset && asset.has_alpha === true && asset.media_type === "video"
+    );
+    section.hidden = !show;
+    var status = drawerEl("drawer-wallpaper-status");
+    if (status) { status.textContent = ""; }
+    if (!show) { return; }
+    loadWallpapers(false).then(function () {
+      fillWallpaperSelect(
+        drawerEl("drawer-wallpaper-image"),
+        wallpaperLibrary.images
+      );
+    }).catch(function () {});
+  }
 
   function renderDrawerMeta(asset) {
     var meta = drawerEl("drawer-meta");
@@ -545,6 +681,7 @@
       }
     }
     renderDrawerMeta(drawerAsset);
+    renderDrawerWallpaperSection(drawerAsset);
 
     var audioFields = drawerEl("drawer-audio-fields");
     var isAudio = drawerAsset.media_type === "sfx" || drawerAsset.media_type === "music";
@@ -694,6 +831,45 @@
       });
     }
 
+    var applyWallpaperBtn = drawerEl("drawer-apply-wallpaper-btn");
+    if (applyWallpaperBtn) {
+      applyWallpaperBtn.addEventListener("click", function () {
+        if (!drawerAsset) { return; }
+        withLoading(applyWallpaperBtn, async function () {
+          var status = drawerEl("drawer-wallpaper-status");
+          var wallpaper = wallpaperConfigFromControls("drawer");
+          if (wallpaper.mode === "image" && !wallpaper.image_name) {
+            toast("Selecione uma imagem de wallpaper ou envie uma nova.", "warn");
+            return;
+          }
+          if (status) { status.textContent = "Gerando versão MP4 com wallpaper…"; }
+          try {
+            var response = await apiFetch(
+              "/api/assets/" + drawerAsset.id + "/apply-wallpaper",
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  wallpaper: wallpaper,
+                  extra_tags: [],
+                  auto_approve: false
+                })
+              }
+            );
+            var created = await response.json();
+            if (status) {
+              status.textContent = "Novo asset #" + created.id + " criado.";
+            }
+            toast("Versão com wallpaper criada (#" + created.id + ").", "success");
+            if (drawerOnChanged) { await drawerOnChanged(); }
+          } catch (e) {
+            if (status) { status.textContent = e.message; }
+            toast(e.message, "error");
+          }
+        });
+      });
+    }
+
     var addTagBtn = drawerEl("drawer-tags-add-btn");
     var addTag = async function () {
       if (!drawerAsset) { return; }
@@ -772,7 +948,11 @@
       ["chart", "Gráfico"],
       ["code", "Código / Terminal"],
       ["list_timeline", "Lista / Timeline"],
-      ["social_comment", "Comentário Social"]
+      ["social_comment", "Comentário Social"],
+      ["news_brief", "Notícia Resumida"],
+      ["lower_third", "Tarja Inferior"],
+      ["chapter_title", "Abertura de Capítulo"],
+      ["metric_grid", "Grade de Métricas"]
     ];
     cmdPaletteCommands = [
       { label: "Ir para Inbox", keywords: "inbox curadoria fila", run: function () { cmdActivateTab("inbox"); } },
@@ -877,6 +1057,10 @@
     confirmDialog: confirmDialog,
     JobsDock: JobsDock,
     refreshBadges: refreshBadges,
+    wallpaperUrl: wallpaperUrl,
+    loadWallpapers: loadWallpapers,
+    refreshWallpaperSelects: refreshWallpaperSelects,
+    wallpaperConfigFromControls: wallpaperConfigFromControls,
     openAssetDrawer: openAssetDrawer,
     closeAssetDrawer: closeAssetDrawer,
     openVideoModal: openVideoModal,

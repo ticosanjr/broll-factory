@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import parse_qs
 
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -38,6 +39,10 @@ from broll_factory.db import (
     normalize_tag,
 )
 from broll_factory.doctor import DoctorReport, run_doctor
+from broll_factory.extractors.news_meta import (
+    NewsMetadata,
+    extract_news_metadata_from_url,
+)
 from broll_factory.extractors.video import (
     DiscoveredVideo,
     VideoExtractionError,
@@ -58,6 +63,7 @@ from broll_factory.media.ffmpeg import (
     VideoLookEffect,
     VideoTransitionEffect,
     build_web_preview_mp4,
+    compose_video_over_wallpaper,
     image_to_ken_burns,
     normalize_video,
 )
@@ -109,6 +115,14 @@ from broll_factory.render.styles_config import (
     CARD_STYLE_PRESETS,
     AspectPreset,
     CardStyleConfig,
+)
+from broll_factory.render.wallpapers import (
+    WALLPAPER_PRESETS,
+    WallpaperConfig,
+    delete_wallpaper_image,
+    list_saved_wallpapers,
+    render_wallpaper_png,
+    save_wallpaper_image,
 )
 from broll_factory.search.embedder import (
     BatchSearchItemResult,
@@ -345,6 +359,16 @@ class CardPresetCreateRequest(BaseModel):
     style: CardStyleConfig
 
 
+class ApplyWallpaperRequest(BaseModel):
+    wallpaper: WallpaperConfig
+    extra_tags: list[str] = Field(default_factory=list)
+    auto_approve: bool = False
+
+
+class ExtractNewsMetaRequest(BaseModel):
+    url: str
+
+
 class AssetStatusUpdate(BaseModel):
     status: AssetStatus
 
@@ -397,7 +421,7 @@ def _preview_lock_for(asset_id: int) -> threading.Lock:
 
 def _preview_proxy_path(settings: Settings, asset: AssetRecord) -> Path:
     thumb_dir = Path(settings.thumb_dir or (settings.data_dir / "thumbs"))
-    return thumb_dir / f"preview_{asset.id}_{asset.sha256[:12]}.mp4"
+    return thumb_dir / f"preview_v2_{asset.id}_{asset.sha256[:12]}.mp4"
 
 
 def _ensure_preview_proxy(
@@ -581,6 +605,14 @@ def create_app(
         )
         tmp_dir.mkdir(parents=True, exist_ok=True)
         return tmp_dir
+
+    def _wallpapers_dir() -> Path:
+        directory = Path(
+            resolved_settings.wallpapers_dir
+            or (resolved_settings.data_dir / "wallpapers")
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
 
     def _register_manual_file(
         temp_file: Path,
@@ -915,6 +947,98 @@ def create_app(
             raise _not_found(asset_id) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/assets/{asset_id}/apply-wallpaper",
+        status_code=201,
+        response_model=AssetRecord,
+    )
+    async def apply_wallpaper_to_asset(
+        asset_id: int, body: ApplyWallpaperRequest
+    ) -> AssetRecord:
+        record = _get_asset_or_404(asset_id)
+        if record.media_type != "video":
+            raise HTTPException(
+                status_code=400,
+                detail="apply-wallpaper exige um asset de vídeo",
+            )
+        if not record.has_alpha:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "asset sem transparência (has_alpha=False); "
+                    "use um master alpha (.mov/.webm)"
+                ),
+            )
+        if body.wallpaper.mode == "transparent":
+            raise HTTPException(
+                status_code=400,
+                detail="wallpaper transparente não gera versão opaca MP4",
+            )
+        validated_tags = _validate_extra_tags(body.extra_tags)
+        source_path = Path(record.file_path)
+
+        def _apply_job() -> AssetRecord:
+            if not source_path.exists():
+                raise FileNotFoundError(
+                    f"arquivo de mídia ausente: {source_path}"
+                )
+            work_dir = Path(
+                tempfile.mkdtemp(
+                    prefix="apply-wallpaper-", dir=str(_tmp_dir())
+                )
+            )
+            try:
+                wallpaper_png = work_dir / "wallpaper.png"
+                render_wallpaper_png(
+                    body.wallpaper,
+                    wallpaper_png,
+                    width=max(1, int(record.width)),
+                    height=max(1, int(record.height)),
+                    wallpapers_dir=_wallpapers_dir(),
+                )
+                composed_path = work_dir / f"wallpaper-{record.id}.mp4"
+                compose_video_over_wallpaper(
+                    source_path,
+                    wallpaper_png,
+                    composed_path,
+                    encoder=resolved_settings.video_encoder,
+                )
+                base_tags = [
+                    tag for tag in record.tags if tag != "uso:alpha"
+                ]
+                tags = list(
+                    dict.fromkeys(
+                        [
+                            *base_tags,
+                            "uso:fullscreen",
+                            *validated_tags,
+                        ]
+                    )
+                )
+                new_record = _register_manual_file(
+                    composed_path,
+                    f"wallpaper_{record.id}",
+                    record.source_type,
+                    record.title or "wallpaper",
+                    tags,
+                )
+                if body.auto_approve and new_record.status != "approved":
+                    new_record = resolved_repo.set_status(
+                        new_record.id, "approved"
+                    )
+                return new_record
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        try:
+            return await asyncio.to_thread(_apply_job)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.post("/api/search", response_model=list[SearchHit])
     async def search_assets(body: SearchRequest) -> list[SearchHit]:
@@ -1693,6 +1817,7 @@ def create_app(
         sample_t: float,
         aspect_preset: AspectPreset,
         alpha: bool | None,
+        wallpapers_dir: Path,
     ) -> bytes:
         with tempfile.NamedTemporaryFile(
             prefix="card-preview-",
@@ -1709,6 +1834,7 @@ def create_app(
                 sample_t=float(sample_t),
                 aspect_preset=aspect_preset,
                 alpha=alpha,
+                wallpapers_dir=wallpapers_dir,
             )
             return temp_path.read_bytes()
         finally:
@@ -1722,15 +1848,45 @@ def create_app(
                 return value.strip()[:80]
         return f"card-{kind}"
 
+    def _card_alpha_effective(
+        kind: str, payload: dict[str, object]
+    ) -> bool:
+        info = CARD_REGISTRY.get(cast(CardKind, kind))
+        if info is not None:
+            try:
+                validated = info.payload_model.model_validate(payload)
+            except Exception:
+                validated = None
+            if validated is not None:
+                style = getattr(validated, "style", None)
+                alpha = bool(getattr(validated, "alpha", False))
+                if isinstance(style, CardStyleConfig):
+                    alpha = alpha or bool(style.alpha)
+                    if (
+                        style.wallpaper is not None
+                        and style.wallpaper.mode == "transparent"
+                    ):
+                        alpha = True
+                return alpha
+        style_raw = payload.get("style")
+        alpha = bool(
+            payload.get("alpha")
+            or (isinstance(style_raw, dict) and style_raw.get("alpha"))
+        )
+        if isinstance(style_raw, dict):
+            wallpaper_raw = style_raw.get("wallpaper")
+            if (
+                isinstance(wallpaper_raw, dict)
+                and wallpaper_raw.get("mode") == "transparent"
+            ):
+                alpha = True
+        return alpha
+
     def _generate_card(
         body: CardGenerateRequest, validated_tags: list[str]
     ) -> AssetRecord:
         payload = _card_payload_with_preset(body.payload, body.style_preset)
-        style_raw = payload.get("style")
-        alpha_effective = bool(
-            payload.get("alpha")
-            or (isinstance(style_raw, dict) and style_raw.get("alpha"))
-        )
+        alpha_effective = _card_alpha_effective(body.kind, payload)
         work_dir = Path(
             tempfile.mkdtemp(prefix="card-generate-", dir=str(_tmp_dir()))
         )
@@ -1753,6 +1909,7 @@ def create_app(
                     encoder=resolved_settings.video_encoder,
                 ),
                 aspect_preset=body.aspect_preset,
+                wallpapers_dir=_wallpapers_dir(),
             )
             uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
             tipo_tag = CARD_REGISTRY[cast(CardKind, body.kind)].default_tag
@@ -1793,6 +1950,7 @@ def create_app(
                 float(body.sample_t),
                 body.aspect_preset,
                 body.alpha,
+                _wallpapers_dir(),
             )
             return Response(content=content, media_type="image/png")
         except HTTPException:
@@ -1827,6 +1985,89 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/cards/extract-news-meta", response_model=NewsMetadata
+    )
+    async def extract_news_meta(
+        body: ExtractNewsMetaRequest,
+    ) -> NewsMetadata:
+        try:
+            return await asyncio.to_thread(
+                extract_news_metadata_from_url, body.url
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (
+            httpx.HTTPError,
+            OSError,
+            RuntimeError,
+        ) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/wallpapers")
+    async def list_wallpapers_endpoint() -> dict[str, object]:
+        directory = _wallpapers_dir()
+        presets = [
+            {
+                "id": name,
+                "label": str(preset["label"]),
+                "preview_css": str(preset["preview_css"]),
+                "color_a": str(preset["color_a"]),
+                "color_b": str(preset["color_b"]),
+                "angle_deg": float(str(preset["angle_deg"])),
+            }
+            for name, preset in WALLPAPER_PRESETS.items()
+        ]
+        images = [
+            {
+                "name": entry.name,
+                "size_bytes": int(entry.stat().st_size),
+                "url": f"/wallpapers/{entry.name}",
+            }
+            for entry in list_saved_wallpapers(directory)
+        ]
+        return {"presets": presets, "images": images}
+
+    @app.post("/api/wallpapers", status_code=201)
+    async def upload_wallpaper_endpoint(
+        file: Annotated[UploadFile, File()],
+    ) -> dict[str, object]:
+        try:
+            content = await file.read()
+            saved = await asyncio.to_thread(
+                save_wallpaper_image,
+                _wallpapers_dir(),
+                file.filename or "",
+                content,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        finally:
+            await file.close()
+        return {
+            "name": saved.name,
+            "size_bytes": int(saved.stat().st_size),
+            "url": f"/wallpapers/{saved.name}",
+        }
+
+    @app.delete("/api/wallpapers/{name:path}")
+    async def delete_wallpaper_endpoint(name: str) -> dict[str, object]:
+        if "/" in name or "\\" in name or ".." in name:
+            raise HTTPException(
+                status_code=400, detail=f"nome de wallpaper inválido: {name!r}"
+            )
+        try:
+            deleted = delete_wallpaper_image(_wallpapers_dir(), name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(
+                status_code=404, detail=f"wallpaper não encontrado: {name!r}"
+            )
+        return {"deleted": True, "name": name}
 
     @app.get("/api/cards/presets", response_model=list[CardPresetRecord])
     async def list_card_presets_endpoint() -> list[CardPresetRecord]:
@@ -2145,12 +2386,47 @@ def create_app(
                     _ensure_preview_proxy, resolved_settings, record, media_path
                 )
             except (OSError, RuntimeError, ValueError) as exc:
-                raise HTTPException(status_code=500, detail=str(exc)) from exc
+                raise HTTPException(
+                    status_code=500,
+                    detail=str(exc),
+                    headers={"Cache-Control": "no-store"},
+                ) from exc
             return FileResponse(str(proxy_path), media_type="video/mp4")
         return FileResponse(
             str(media_path),
             media_type=_media_type(media_path),
             filename=media_path.name,
+        )
+
+    @app.get("/wallpapers/{name:path}", include_in_schema=False)
+    async def serve_wallpaper(name: str) -> FileResponse:
+        if (
+            "/" in name
+            or "\\" in name
+            or ".." in name
+            or Path(name).name != name
+        ):
+            raise HTTPException(
+                status_code=400, detail=f"nome de wallpaper inválido: {name!r}"
+            )
+        directory = _wallpapers_dir()
+        candidate = directory / name
+        try:
+            resolved_candidate = candidate.resolve()
+            resolved_root = directory.resolve()
+            resolved_candidate.relative_to(resolved_root)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail=f"nome de wallpaper inválido: {name!r}"
+            ) from exc
+        if not resolved_candidate.exists() or not resolved_candidate.is_file():
+            raise HTTPException(
+                status_code=404, detail=f"wallpaper não encontrado: {name!r}"
+            )
+        return FileResponse(
+            str(resolved_candidate),
+            media_type=_media_type(resolved_candidate),
+            filename=resolved_candidate.name,
         )
 
     @app.get("/thumbs/{asset_id}", include_in_schema=False)
@@ -2169,6 +2445,7 @@ def create_app(
 
 
 __all__ = [
+    "ApplyWallpaperRequest",
     "AssetMetadataUpdate",
     "AssetStatusUpdate",
     "BatchStatusRequest",
@@ -2176,6 +2453,7 @@ __all__ = [
     "BatchTagsRequest",
     "BatchTagsResult",
     "ExportFcpxmlRequest",
+    "ExtractNewsMetaRequest",
     "IngestRequest",
     "JobSliceRequest",
     "JobsIngestRequest",
