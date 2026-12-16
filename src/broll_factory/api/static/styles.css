@@ -451,6 +451,57 @@ pre.code-box {
   max-width: calc(100vw - 32px);
 }
 
+#video-preview-modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 6, 12, 0.82);
+  z-index: 96;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+#video-preview-modal[hidden] { display: none; }
+.video-preview-box {
+  width: min(1040px, 96vw);
+  max-width: 96vw;
+  max-height: 94vh;
+  overflow-y: auto;
+}
+#video-preview-player {
+  width: 100%;
+  max-height: 66vh;
+  border-radius: 12px;
+  background: #000;
+  display: block;
+  margin: 10px 0;
+}
+#video-preview-modal .chips { margin: 8px 0; }
+.video-error-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--error);
+  border-radius: 10px;
+  color: var(--text);
+  font-size: 13px;
+  margin-top: 8px;
+}
+.badge.alpha-master-badge { border-color: var(--warn); }
+.ingest-details {
+  margin-top: 8px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.ingest-detail-line {
+  border-left: 3px solid var(--error);
+  padding-left: 8px;
+  word-break: break-word;
+}
+
 #toast-stack {
   position: fixed;
   left: 16px;

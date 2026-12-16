@@ -198,6 +198,8 @@ def test_ingest_group_preview_json_and_human(
             "ingest",
             *urls,
             "--group-preview",
+            "--dedup-mode",
+            "static_anchors_only",
             "--json",
             "--data-dir",
             str(tmp_path / "data"),
@@ -216,6 +218,8 @@ def test_ingest_group_preview_json_and_human(
             "ingest",
             *urls,
             "--group-preview",
+            "--dedup-mode",
+            "static_anchors_only",
             "--data-dir",
             str(tmp_path / "data"),
         ]
@@ -369,7 +373,8 @@ def test_mcp_group_urls_and_export_debug_logs(tmp_path: Path) -> None:
                 "https://example.com/pagina#:~:text=Um",
                 "https://example.com/pagina#:~:text=Dois",
                 "https://www.youtube.com/watch?v=abc123",
-            ]
+            ],
+            site_config={"dedup_mode": "static_anchors_only"},
         )
         plan_groups = cast(list[dict[str, Any]], plan["groups"])
         by_kind = {group["kind"]: group for group in plan_groups}

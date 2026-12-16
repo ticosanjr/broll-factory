@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     web_storage_state_path: Path | None = None
     web_cdp_url: str | None = None
     web_headless: bool = True
+    web_fallback_headed: bool = True
     web_challenge_wait_sec: float = Field(default=12.0, ge=0.0, le=120.0)
     web_default_locale: str = "auto"
     site_default_duration_sec: float = Field(default=10.0, gt=0.0, le=60.0)

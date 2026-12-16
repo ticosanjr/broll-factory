@@ -15,10 +15,19 @@
     try { return localStorage.getItem("broll_api_token") || ""; } catch (e) { return ""; }
   }
 
-  function mediaUrl(kind, assetId) {
+  function mediaUrl(kind, assetId, extraParams) {
     var base = "/" + kind + "/" + assetId;
+    var params = new URLSearchParams();
     var token = getToken();
-    return token ? base + "?token=" + encodeURIComponent(token) : base;
+    if (token) { params.set("token", token); }
+    if (extraParams && typeof extraParams === "object") {
+      Object.keys(extraParams).forEach(function (key) {
+        var value = extraParams[key];
+        if (value !== undefined && value !== null) { params.set(key, String(value)); }
+      });
+    }
+    var query = params.toString();
+    return query ? base + "?" + query : base;
   }
 
   function parseTags(text) {
@@ -169,6 +178,93 @@
       modal.hidden = false;
       yesBtn.focus();
     });
+  }
+
+  /* ---------------- Lightbox de preview de vídeo ---------------- */
+
+  function closeVideoModal() {
+    var modal = $("video-preview-modal");
+    var player = $("video-preview-player");
+    if (!modal || modal.hidden) { return false; }
+    if (player) {
+      player.pause();
+      player.removeAttribute("src");
+      if (typeof player.load === "function") { player.load(); }
+    }
+    modal.hidden = true;
+    return true;
+  }
+
+  function bindVideoModalAction(buttonId, handler) {
+    var button = $(buttonId);
+    if (!button) { return; }
+    button.onclick = async function () {
+      if (typeof handler !== "function") { return; }
+      button.disabled = true;
+      try {
+        var result = await handler();
+        if (result !== false) { closeVideoModal(); }
+      } catch (e) {
+        toast(e && e.message ? e.message : String(e), "error");
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
+
+  function openVideoModal(asset, handlers) {
+    if (!asset) { return; }
+    var opts = handlers || {};
+    var modal = $("video-preview-modal");
+    var player = $("video-preview-player");
+    if (!modal || !player) { return; }
+    player.controls = true;
+    player.autoplay = true;
+    player.muted = true;
+    player.loop = true;
+    player.playsInline = true;
+    player.setAttribute("muted", "");
+    player.setAttribute("playsinline", "");
+    if (asset.thumb_path) { player.poster = mediaUrl("thumbs", asset.id); }
+    player.src = mediaUrl("media", asset.id, { web_preview: "1" });
+    var titleEl = $("video-preview-title");
+    if (titleEl) {
+      titleEl.textContent =
+        "#" + asset.id + " " + (asset.title || asset.source_type || "vídeo");
+    }
+    var metaEl = $("video-preview-meta");
+    if (metaEl) {
+      var bits = [];
+      if (asset.title) { bits.push(String(asset.title)); }
+      if (asset.duration_sec) { bits.push(Number(asset.duration_sec).toFixed(1) + "s"); }
+      if (asset.width && asset.height) { bits.push(asset.width + "x" + asset.height); }
+      if (asset.source_url) { bits.push(String(asset.source_url)); }
+      metaEl.textContent = bits.join(" · ");
+    }
+    var tagsEl = $("video-preview-tags");
+    if (tagsEl) {
+      tagsEl.replaceChildren();
+      (asset.tags || []).forEach(function (tag) {
+        tagsEl.appendChild(el("span", null, tag));
+      });
+    }
+    var closeBtn = $("video-preview-close-btn");
+    if (closeBtn) { closeBtn.onclick = function () { closeVideoModal(); }; }
+    var closeBtn2 = $("video-preview-close-btn2");
+    if (closeBtn2) { closeBtn2.onclick = function () { closeVideoModal(); }; }
+    modal.onclick = function (event) {
+      if (event.target === modal) { closeVideoModal(); }
+    };
+    bindVideoModalAction("video-preview-approve-btn", opts.onApprove);
+    bindVideoModalAction("video-preview-reject-btn", function () {
+      return typeof opts.onReject === "function" ? opts.onReject(false) : undefined;
+    });
+    bindVideoModalAction("video-preview-delete-btn", function () {
+      return typeof opts.onReject === "function" ? opts.onReject(true) : undefined;
+    });
+    modal.hidden = false;
+    var playPromise = player.play();
+    if (playPromise && playPromise.catch) { playPromise.catch(function () {}); }
   }
 
   /* ---------------- JobsDock ---------------- */
@@ -429,8 +525,9 @@
       mediaBox.replaceChildren();
       if (drawerAsset.media_type === "video") {
         var video = document.createElement("video");
-        video.src = mediaUrl("media", drawerAsset.id);
+        video.src = mediaUrl("media", drawerAsset.id, { web_preview: "1" });
         video.controls = true;
+        video.preload = "metadata";
         video.muted = true;
         video.playsInline = true;
         if (drawerAsset.thumb_path) { video.poster = mediaUrl("thumbs", drawerAsset.id); }
@@ -782,6 +879,8 @@
     refreshBadges: refreshBadges,
     openAssetDrawer: openAssetDrawer,
     closeAssetDrawer: closeAssetDrawer,
+    openVideoModal: openVideoModal,
+    closeVideoModal: closeVideoModal,
     CmdPalette: {
       open: cmdPaletteOpen,
       close: cmdPaletteClose,

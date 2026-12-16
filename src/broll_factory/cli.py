@@ -160,6 +160,7 @@ def _site_config_from_args(args: argparse.Namespace, settings: Settings) -> Site
         camera_preset=getattr(args, "site_camera", "gentle_orbit") or "gentle_orbit",
         scroll_mode=getattr(args, "site_scroll", "down") or "down",
         window_fit=getattr(args, "window_fit", "adaptive") or "adaptive",
+        dedup_mode=getattr(args, "dedup_mode", "per_anchor") or "per_anchor",
         animated=not bool(getattr(args, "site_static", False)),
         enable_3d=not bool(getattr(args, "site_flat", False)),
         enable_scroll=not bool(getattr(args, "no_site_scroll", False)),
@@ -1488,6 +1489,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--window-fit",
         choices=["adaptive", "wide", "compact", "fullscreen"],
         default="adaptive",
+    )
+    p_ingest.add_argument(
+        "--dedup-mode",
+        choices=["per_anchor", "static_anchors_only", "per_page"],
+        default="per_anchor",
+        help="como agrupar sites: 1 B-roll por passagem (#:~:text=), "
+        "âncoras só no modo estático, ou 1 B-roll por página única",
     )
     p_ingest.add_argument("--site-static", action="store_true")
     p_ingest.add_argument("--site-flat", action="store_true")

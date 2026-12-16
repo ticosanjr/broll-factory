@@ -9,7 +9,7 @@
 <body>
 <div class="layout">
   <aside class="sidebar">
-    <div class="brand">broll-factory <span>v0.10</span></div>
+    <div class="brand">broll-factory <span>v0.10.1</span></div>
     <div class="status-line">
       <span id="api-status-dot" data-tooltip="Saúde da conexão com a API local (atualizado pela UI)"></span>
       <span>Jobs ativos:</span><span class="badge-count" id="badge-jobs-count">0</span>
@@ -30,6 +30,7 @@
       <kbd>J</kbd>/<kbd>K</kbd> Próximo/anterior<br>
       <kbd>T</kbd> Editar tags<br>
       <kbd>Space</kbd> Tocar/pausar<br>
+      <kbd>P</kbd> Visualizar<br>
       <kbd>?</kbd> Ajuda
     </div>
   </aside>
@@ -246,6 +247,13 @@
                   <option value="compact">Compacta</option>
                 </select>
               </label>
+              <label class="field-label" for="ingest-site-dedup-mode">Links de sites (dedup)
+                <select id="ingest-site-dedup-mode" data-tooltip="Define o que gera um B-roll próprio: cada passagem (#:~:text=) é o padrão; static_anchors_only separa âncoras só no modo estático; per_page gera 1 por página única ignorando âncoras">
+                  <option value="per_anchor" selected>1 B-roll por passagem (#:~:text=)</option>
+                  <option value="static_anchors_only">1 por página se animado; por passagem se estático</option>
+                  <option value="per_page">1 B-roll por página única (ignora âncoras)</option>
+                </select>
+              </label>
             </div>
             <div class="row">
               <label class="check"><input type="checkbox" id="ingest-site-animated" checked data-tooltip="Desmarque para gerar o site totalmente parado"> Animação</label>
@@ -279,7 +287,7 @@
           <div class="row">
             <button type="button" id="ingest-group-btn" class="secondary" data-tooltip="Organiza os links por tipo e prevê criação, reúso e duplicados sem baixar nada">Organizar links por tipo</button>
           </div>
-          <p class="muted">Regra de páginas: no modo animado, cada página gera 1 B-roll e os links repetidos são reutilizados; no modo estático com âncora localizada na tela, cada trecho distinto gera o seu.</p>
+          <p class="muted">Regra de páginas: por passagem (#:~:text=) é o padrão (cada trecho distinto gera 1 B-roll e links repetidos com a mesma âncora são reutilizados); por página única ignora âncoras e gera 1 B-roll por página.</p>
           <div id="ingest-groups" aria-live="polite"></div>
           <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest" data-tooltip="Enfileira a ingestão em segundo plano e mostra o progresso">Ingerir em lote</button>
           <div id="job-progress-wrap" style="display:none">
@@ -897,6 +905,24 @@
   </div>
 </aside>
 
+<div id="video-preview-modal" role="dialog" aria-modal="true" aria-labelledby="video-preview-title" hidden>
+  <div class="modal-box video-preview-box">
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <h3 id="video-preview-title" style="margin:0">Preview do vídeo</h3>
+      <button type="button" id="video-preview-close-btn" class="secondary" aria-label="Fechar preview">×</button>
+    </div>
+    <video id="video-preview-player" controls muted loop playsinline preload="metadata"></video>
+    <div id="video-preview-meta" class="muted"></div>
+    <div id="video-preview-tags" class="chips"></div>
+    <div class="row" style="margin-top:10px">
+      <button type="button" id="video-preview-approve-btn">Aprovar</button>
+      <button type="button" id="video-preview-reject-btn" class="danger secondary">Rejeitar</button>
+      <button type="button" id="video-preview-delete-btn" class="danger secondary">Rejeitar e apagar</button>
+      <button type="button" id="video-preview-close-btn2" class="secondary">Fechar (Esc)</button>
+    </div>
+  </div>
+</div>
+
 <div id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
   <div class="modal-box">
     <h3 id="confirm-title">Confirmar</h3>
@@ -913,7 +939,7 @@
 
 <div id="help-box" hidden>
   <strong>Atalhos:</strong> <kbd>A</kbd> aprovar · <kbd>D</kbd> rejeitar · <kbd>Shift+D</kbd> rejeitar e apagar ·
-  <kbd>J</kbd>/<kbd>K</kbd> próximo/anterior · <kbd>T</kbd> editar tags · <kbd>Space</kbd> tocar/pausar · <kbd>Esc</kbd> fechar painel · <kbd>?</kbd> ajuda
+  <kbd>J</kbd>/<kbd>K</kbd> próximo/anterior · <kbd>T</kbd> editar tags · <kbd>Space</kbd> tocar/pausar · <kbd>P</kbd> visualizar · <kbd>Esc</kbd> fechar painel · <kbd>?</kbd> ajuda
 </div>
 <div id="toast" role="status"></div>
 <div id="cmd-palette" class="cmd-palette" style="display:none" role="dialog" aria-label="Paleta de comandos">

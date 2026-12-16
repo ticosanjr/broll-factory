@@ -9,6 +9,7 @@ import json
 import mimetypes
 import shutil
 import tempfile
+import threading
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,10 +52,12 @@ from broll_factory.logging_utils import (
 )
 from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
 from broll_factory.media.ffmpeg import (
+    WEB_NATIVE_VIDEO_SUFFIXES,
     FitMode,
     KenBurnsMotion,
     VideoLookEffect,
     VideoTransitionEffect,
+    build_web_preview_mp4,
     image_to_ken_burns,
     normalize_video,
 )
@@ -377,6 +380,42 @@ def _not_found(asset_id: int) -> HTTPException:
 def _media_type(path: Path) -> str:
     mime, _encoding = mimetypes.guess_type(str(path))
     return mime or "application/octet-stream"
+
+
+_PREVIEW_LOCKS_GUARD = threading.Lock()
+_PREVIEW_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _preview_lock_for(asset_id: int) -> threading.Lock:
+    with _PREVIEW_LOCKS_GUARD:
+        lock = _PREVIEW_LOCKS.get(int(asset_id))
+        if lock is None:
+            lock = threading.Lock()
+            _PREVIEW_LOCKS[int(asset_id)] = lock
+        return lock
+
+
+def _preview_proxy_path(settings: Settings, asset: AssetRecord) -> Path:
+    thumb_dir = Path(settings.thumb_dir or (settings.data_dir / "thumbs"))
+    return thumb_dir / f"preview_{asset.id}_{asset.sha256[:12]}.mp4"
+
+
+def _ensure_preview_proxy(
+    settings: Settings, asset: AssetRecord, media_path: Path
+) -> Path:
+    proxy_path = _preview_proxy_path(settings, asset)
+    if proxy_path.exists():
+        return proxy_path
+    with _preview_lock_for(int(asset.id)):
+        if proxy_path.exists():
+            return proxy_path
+        proxy_path.parent.mkdir(parents=True, exist_ok=True)
+        build_web_preview_mp4(
+            media_path,
+            proxy_path,
+            has_alpha=bool(asset.has_alpha),
+        )
+    return proxy_path
 
 
 class _TokenAuthMiddleware:
@@ -850,6 +889,7 @@ def create_app(
         files = [record.file_path]
         if record.thumb_path is not None:
             files.append(record.thumb_path)
+        files.append(_preview_proxy_path(resolved_settings, record))
         resolved_repo.delete_asset(asset_id)
         for path in files:
             with contextlib.suppress(OSError):
@@ -1205,6 +1245,7 @@ def create_app(
                 files = [record.file_path]
                 if record.thumb_path is not None:
                     files.append(record.thumb_path)
+                files.append(_preview_proxy_path(resolved_settings, record))
                 resolved_repo.delete_asset(asset_id)
                 for path in files:
                     with contextlib.suppress(OSError):
@@ -1253,6 +1294,7 @@ def create_app(
             targets = [Path(record.file_path)]
             if record.thumb_path is not None:
                 targets.append(Path(record.thumb_path))
+            targets.append(_preview_proxy_path(resolved_settings, record))
             for target in targets:
                 existed = target.exists()
                 with contextlib.suppress(OSError):
@@ -2088,11 +2130,23 @@ def create_app(
                     temp_path.unlink(missing_ok=True)
 
     @app.get("/media/{asset_id}", include_in_schema=False)
-    async def asset_media(asset_id: int) -> FileResponse:
+    async def asset_media(asset_id: int, web_preview: bool = False) -> FileResponse:
         record = _get_asset_or_404(asset_id)
         media_path = Path(record.file_path)
         if not media_path.exists():
             raise HTTPException(status_code=404, detail="arquivo de mídia ausente")
+        if (
+            web_preview
+            and record.media_type == "video"
+            and media_path.suffix.lower() not in WEB_NATIVE_VIDEO_SUFFIXES
+        ):
+            try:
+                proxy_path = await asyncio.to_thread(
+                    _ensure_preview_proxy, resolved_settings, record, media_path
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+            return FileResponse(str(proxy_path), media_type="video/mp4")
         return FileResponse(
             str(media_path),
             media_type=_media_type(media_path),

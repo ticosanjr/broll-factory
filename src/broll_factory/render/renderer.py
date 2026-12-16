@@ -47,6 +47,7 @@ SiteCameraPreset = Literal[
 ]
 SiteScrollMode = Literal["none", "down", "up", "down_up", "up_down"]
 SiteWindowFit = Literal["adaptive", "wide", "compact", "fullscreen"]
+SiteDedupMode = Literal["per_anchor", "static_anchors_only", "per_page"]
 
 ELEGANT_SITE_PRESETS: tuple[SiteCameraPreset, ...] = (
     "gentle_orbit",
@@ -64,6 +65,7 @@ class SiteRenderConfig(BaseModel):
     camera_preset: SiteCameraPreset = "gentle_orbit"
     scroll_mode: SiteScrollMode = "down"
     window_fit: SiteWindowFit = "adaptive"
+    dedup_mode: SiteDedupMode = "per_anchor"
     animated: bool = True
     enable_3d: bool = True
     enable_scroll: bool = True
@@ -738,6 +740,7 @@ __all__ = [
     "RenderTemplateError",
     "Site3DPayload",
     "SiteCameraPreset",
+    "SiteDedupMode",
     "SiteRenderConfig",
     "SiteScrollMode",
     "SiteWindowFit",

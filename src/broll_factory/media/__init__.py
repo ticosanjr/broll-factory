@@ -1,12 +1,14 @@
 """Mídia: wrapper FFmpeg determinístico e utilitários."""
 
 from broll_factory.media.ffmpeg import (
+    WEB_NATIVE_VIDEO_SUFFIXES,
     EncoderUnavailableError,
     FfmpegNotFoundError,
     MediaInfo,
     MediaProcessingError,
     VideoLookEffect,
     VideoTransitionEffect,
+    build_web_preview_mp4,
     compute_sha256,
     encode_png_stream,
     extract_middle_frame,
@@ -36,6 +38,8 @@ __all__ = [
     "MediaProcessingError",
     "VideoLookEffect",
     "VideoTransitionEffect",
+    "WEB_NATIVE_VIDEO_SUFFIXES",
+    "build_web_preview_mp4",
     "compute_dhash",
     "compute_sha256",
     "encode_png_stream",

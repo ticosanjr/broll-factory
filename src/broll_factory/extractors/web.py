@@ -32,10 +32,11 @@ from broll_factory.logging_utils import log_event
 _MAX_HEIGHT_PX = 8000
 _VIEWPORT_WIDTH = 1920
 _VIEWPORT_HEIGHT = 1080
-_DESKTOP_UA = (
+_DESKTOP_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+_DESKTOP_UA = _DESKTOP_USER_AGENT
 _HIDE_CSS = """
 html, body { overflow: auto !important; overflow-y: auto !important; height: auto !important; }
 [id*="cookie"], [class*="cookie"], [id*="consent"], [class*="consent"],
@@ -61,14 +62,34 @@ class WebCaptureError(RuntimeError):
 class WebBlockedError(WebCaptureError):
     """Página bloqueada (Cloudflare/CAPTCHA/HTTP) após a espera de challenge."""
 
-    def __init__(self, url: str, reason: str) -> None:
+    def __init__(
+        self,
+        url: str,
+        reason: str,
+        *,
+        status_code: int | None = None,
+        title: str = "",
+        body_text: str = "",
+    ) -> None:
         self.url = url
         self.reason = reason
+        self.status_code = status_code
+        self.title = str(title)
+        self.body_text = str(body_text)
         super().__init__(
             f"página bloqueada ({reason}) ao capturar {url}; "
             f"faça login com 'broll-factory web-login {url}' ou configure "
             "WEB_CDP_URL/WEB_USER_DATA_DIR com uma sessão real"
         )
+
+    def diagnostics(self) -> dict[str, object]:
+        """Detalhes diagnósticos do bloqueio para o log estruturado."""
+        return {
+            "reason": self.reason,
+            "status_code": self.status_code,
+            "title": self.title[:160],
+            "body_snippet": self.body_text.strip()[:300],
+        }
 
 
 WebBrowserChannel = Literal["", "chrome", "msedge", "chromium"]
@@ -82,6 +103,7 @@ class WebSessionConfig(BaseModel):
     storage_state_path: Path | None = None
     cdp_url: str | None = None
     headless: bool = True
+    fallback_headed: bool = True
     challenge_wait_sec: float = 12.0
     locale: str = "auto"
 
@@ -93,6 +115,7 @@ class WebSessionConfig(BaseModel):
             storage_state_path=settings.web_storage_state_path,
             cdp_url=settings.web_cdp_url,
             headless=settings.web_headless,
+            fallback_headed=settings.web_fallback_headed,
             challenge_wait_sec=settings.web_challenge_wait_sec,
             locale=settings.web_default_locale,
         )
@@ -328,7 +351,7 @@ def _open_web_page(
                 device_scale_factor=1,
                 locale=locale,
                 storage_state=storage_state,
-                user_agent=_DESKTOP_UA,
+                user_agent=_DESKTOP_USER_AGENT,
                 extra_http_headers={"Accept-Language": f"{locale},en;q=0.9"},
             )
             owns_context = True
@@ -350,7 +373,7 @@ def _open_web_page(
                 browser.close()
 
 
-def _detect_block_on_page(page: Any, status_code: int | None) -> str | None:
+def _page_title_and_body(page: Any) -> tuple[str, str]:
     try:
         title = str(page.title() or "")
     except Exception:
@@ -361,7 +384,12 @@ def _detect_block_on_page(page: Any, status_code: int | None) -> str | None:
         )
     except Exception:
         body_text = ""
-    return detect_block_reason(status_code, title, str(body_text or ""))
+    return (title, str(body_text or ""))
+
+
+def _detect_block_on_page(page: Any, status_code: int | None) -> str | None:
+    title, body_text = _page_title_and_body(page)
+    return detect_block_reason(status_code, title, body_text)
 
 
 def _safe_canonical(url: str) -> str:
@@ -391,7 +419,14 @@ def _navigate_and_verify(
         waited += 1.0
         reason = _detect_block_on_page(page, status_code)
     if reason is not None:
-        raise WebBlockedError(url, reason)
+        title, body_text = _page_title_and_body(page)
+        raise WebBlockedError(
+            url,
+            reason,
+            status_code=status_code,
+            title=title,
+            body_text=body_text,
+        )
     return status_code
 
 
@@ -730,7 +765,7 @@ def capture_website(
             canonical_url=_safe_canonical(base_url),
             stage="web_capture",
             duration_ms=(time.monotonic() - started_at) * 1000.0,
-            details={"reason": exc.reason},
+            details=exc.diagnostics(),
         )
         raise
     except WebCaptureError:
@@ -771,6 +806,122 @@ def capture_website(
     )
 
 
+def _capture_passages_once(
+    *,
+    target_url: str,
+    base_url: str,
+    passages: Sequence[str | None],
+    fragment_text: str | None,
+    destination_dir: Path,
+    slug: str,
+    session: WebSessionConfig,
+    locale: str,
+    timeout_ms: int,
+    cancel_event: threading.Event | None,
+) -> list[WebCaptureResult]:
+    """Executa um ciclo único de captura (abre o navegador e tira as passagens)."""
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise WebCaptureError(
+            "Playwright não instalado; execute 'pip install playwright' e "
+            "'playwright install chromium'"
+        ) from exc
+
+    results: list[WebCaptureResult] = []
+    try:
+        with sync_playwright() as driver, _open_web_page(
+            driver, session, locale
+        ) as page:
+            _navigate_and_verify(
+                page,
+                base_url,
+                timeout_ms,
+                session.challenge_wait_sec,
+                cancel_event,
+            )
+            page.add_style_tag(content=_HIDE_CSS)
+            _warmup_lazy_images(page)
+            title = str(page.title() or "")
+            page_height = _page_height(page)
+            for index, passage in enumerate(passages, start=1):
+                check_cancelled(cancel_event, "web_passage")
+                effective_highlight = (
+                    passage if passage is not None else fragment_text
+                )
+                highlight_info: dict[str, Any] = {}
+                if effective_highlight:
+                    highlight_info = _apply_passage_highlight(
+                        page, effective_highlight
+                    )
+                    found_word = (
+                        "encontrado"
+                        if highlight_info.get("found")
+                        else "não encontrado"
+                    )
+                    log_event(
+                        "DEBUG",
+                        "web",
+                        "web_passage_highlight",
+                        f"passagem {index}: destaque {found_word}",
+                        url=base_url,
+                        canonical_url=_safe_canonical(base_url),
+                        stage="web_highlight",
+                        details={
+                            "passage_index": int(index),
+                            "highlight_found": bool(highlight_info.get("found")),
+                            "highlight_text": str(effective_highlight),
+                        },
+                    )
+                clip_y = 0
+                if page_height > _MAX_HEIGHT_PX and highlight_info.get("found"):
+                    clip_y = int(
+                        float(highlight_info.get("top") or 0)
+                        - _VIEWPORT_HEIGHT * 0.25
+                    )
+                shot_path = destination_dir / f"{slug}-{index:02d}.png"
+                _take_screenshot(page, shot_path, page_height, clip_y)
+                start_pct, end_pct = _recommended_window(highlight_info)
+                results.append(
+                    WebCaptureResult(
+                        url=base_url,
+                        title=title,
+                        screenshot_path=shot_path,
+                        extracted_images=[],
+                        highlight_text=effective_highlight,
+                        highlight_found=bool(highlight_info.get("found")),
+                        recommended_scroll_start_pct=start_pct,
+                        recommended_scroll_end_pct=end_pct,
+                        matched_excerpt=str(highlight_info.get("excerpt") or ""),
+                    )
+                )
+    except (OperationCancelledError, WebBlockedError, WebCaptureError):
+        raise
+    except PlaywrightError as exc:
+        raise WebCaptureError(f"falha ao capturar {target_url}: {exc}") from exc
+    return results
+
+
+def _should_retry_headed(session: WebSessionConfig) -> bool:
+    return bool(session.headless and session.fallback_headed and not session.cdp_url)
+
+
+def _headed_retry_session(session: WebSessionConfig) -> WebSessionConfig:
+    channel: WebBrowserChannel = (
+        session.browser_channel
+        if session.browser_channel in ("chrome", "msedge")
+        else ""
+    )
+    return session.model_copy(
+        update={
+            "headless": False,
+            "fallback_headed": False,
+            "browser_channel": channel,
+        }
+    )
+
+
 def capture_website_passages(
     url: str,
     passages: Sequence[str | None],
@@ -804,87 +955,78 @@ def capture_website_passages(
         stage="web_capture",
         details={"passages": int(len(passages))},
     )
-
-    try:
-        from playwright.sync_api import Error as PlaywrightError
-        from playwright.sync_api import sync_playwright
-    except ImportError as exc:
-        raise WebCaptureError(
-            "Playwright não instalado; execute 'pip install playwright' e "
-            "'playwright install chromium'"
-        ) from exc
-
     results: list[WebCaptureResult] = []
     try:
-        with sync_playwright() as driver, _open_web_page(
-            driver, resolved_session, resolved_locale
-        ) as page:
-                _navigate_and_verify(
-                    page,
-                    base_url,
-                    timeout_ms,
-                    resolved_session.challenge_wait_sec,
-                    cancel_event,
+        try:
+            results = _capture_passages_once(
+                target_url=target_url,
+                base_url=base_url,
+                passages=passages,
+                fragment_text=fragment_text,
+                destination_dir=destination_dir,
+                slug=slug,
+                session=resolved_session,
+                locale=resolved_locale,
+                timeout_ms=timeout_ms,
+                cancel_event=cancel_event,
+            )
+        except WebBlockedError as blocked:
+            if not _should_retry_headed(resolved_session):
+                raise
+            retry_session = _headed_retry_session(resolved_session)
+            log_event(
+                "WARNING",
+                "web",
+                "web_capture_retry_headed",
+                f"bloqueio ({blocked.reason}); tentando modo visível: {base_url}",
+                url=base_url,
+                canonical_url=_safe_canonical(base_url),
+                stage="web_retry_headed",
+                details={
+                    "reason": blocked.reason,
+                    "headless": False,
+                    "channel": retry_session.browser_channel,
+                },
+            )
+            try:
+                results = _capture_passages_once(
+                    target_url=target_url,
+                    base_url=base_url,
+                    passages=passages,
+                    fragment_text=fragment_text,
+                    destination_dir=destination_dir,
+                    slug=slug,
+                    session=retry_session,
+                    locale=resolved_locale,
+                    timeout_ms=timeout_ms,
+                    cancel_event=cancel_event,
                 )
-                page.add_style_tag(content=_HIDE_CSS)
-                _warmup_lazy_images(page)
-                title = str(page.title() or "")
-                page_height = _page_height(page)
-                for index, passage in enumerate(passages, start=1):
-                    check_cancelled(cancel_event, "web_passage")
-                    effective_highlight = (
-                        passage if passage is not None else fragment_text
-                    )
-                    highlight_info: dict[str, Any] = {}
-                    if effective_highlight:
-                        highlight_info = _apply_passage_highlight(
-                            page, effective_highlight
+            except OperationCancelledError:
+                raise
+            except Exception:
+                if retry_session.browser_channel:
+                    try:
+                        chromium_session = retry_session.model_copy(
+                            update={"browser_channel": ""}
                         )
-                        found_word = (
-                            "encontrado"
-                            if highlight_info.get("found")
-                            else "não encontrado"
+                        results = _capture_passages_once(
+                            target_url=target_url,
+                            base_url=base_url,
+                            passages=passages,
+                            fragment_text=fragment_text,
+                            destination_dir=destination_dir,
+                            slug=slug,
+                            session=chromium_session,
+                            locale=resolved_locale,
+                            timeout_ms=timeout_ms,
+                            cancel_event=cancel_event,
                         )
-                        log_event(
-                            "DEBUG",
-                            "web",
-                            "web_passage_highlight",
-                            f"passagem {index}: destaque {found_word}",
-                            url=base_url,
-                            canonical_url=_safe_canonical(base_url),
-                            stage="web_highlight",
-                            details={
-                                "passage_index": int(index),
-                                "highlight_found": bool(
-                                    highlight_info.get("found")
-                                ),
-                                "highlight_text": str(effective_highlight),
-                            },
-                        )
-                    clip_y = 0
-                    if page_height > _MAX_HEIGHT_PX and highlight_info.get("found"):
-                        clip_y = int(
-                            float(highlight_info.get("top") or 0)
-                            - _VIEWPORT_HEIGHT * 0.25
-                        )
-                    shot_path = destination_dir / f"{slug}-{index:02d}.png"
-                    _take_screenshot(page, shot_path, page_height, clip_y)
-                    start_pct, end_pct = _recommended_window(highlight_info)
-                    results.append(
-                        WebCaptureResult(
-                            url=base_url,
-                            title=title,
-                            screenshot_path=shot_path,
-                            extracted_images=[],
-                            highlight_text=effective_highlight,
-                            highlight_found=bool(highlight_info.get("found")),
-                            recommended_scroll_start_pct=start_pct,
-                            recommended_scroll_end_pct=end_pct,
-                            matched_excerpt=str(
-                                highlight_info.get("excerpt") or ""
-                            ),
-                        )
-                    )
+                    except OperationCancelledError:
+                        raise
+                    except Exception:
+                        raise blocked from None
+                else:
+                    raise blocked from None
     except OperationCancelledError:
         log_event(
             "WARNING",
@@ -908,13 +1050,11 @@ def capture_website_passages(
             canonical_url=_safe_canonical(base_url),
             stage="web_capture",
             duration_ms=(time.monotonic() - started_at) * 1000.0,
-            details={"reason": exc.reason},
+            details=exc.diagnostics(),
         )
         raise
     except WebCaptureError:
         raise
-    except PlaywrightError as exc:
-        raise WebCaptureError(f"falha ao capturar {target_url}: {exc}") from exc
     log_event(
         "INFO",
         "web",
@@ -927,7 +1067,6 @@ def capture_website_passages(
         details={"passages": int(len(results))},
     )
     return results
-
 
 def open_interactive_login_session(
     url: str,

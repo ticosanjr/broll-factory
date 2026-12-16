@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -181,6 +182,18 @@ def is_static_site_mode(site_config: SiteRenderConfig) -> bool:
     return not site_config.animated or site_config.camera_preset in ("static", "flat")
 
 
+def should_dedup_by_anchor(site_config: SiteRenderConfig) -> bool:
+    """Decide se âncoras ``#:~:text=`` distintas geram B-rolls separados."""
+    mode = site_config.dedup_mode
+    if mode == "per_anchor":
+        return True
+    if mode == "static_anchors_only":
+        return is_static_site_mode(site_config)
+    if mode == "per_page":
+        return False
+    raise ValueError(f"dedup_mode inválido: {mode!r}")
+
+
 def _safe_canonical(raw_url: str) -> str:
     try:
         return canonicalize_url(raw_url)
@@ -195,9 +208,9 @@ def _resolve_auto_rotate_preset(canonical_url: str) -> SiteCameraPreset:
 
 
 def _plan_dedup_key(
-    kind: str, canonical_url: str, anchor_key: str, *, static_anchored: bool
+    kind: str, canonical_url: str, anchor_key: str, *, anchored: bool
 ) -> tuple[str, str, str]:
-    return (kind, canonical_url, anchor_key if static_anchored else "")
+    return (kind, canonical_url, anchor_key if anchored else "")
 
 
 def group_urls_for_ingest(
@@ -208,6 +221,7 @@ def group_urls_for_ingest(
     """Agrupa URLs por tipo e prevê criação/reúso/dedupe conforme a regra v0.9."""
     config = site_config if site_config is not None else SiteRenderConfig()
     static_mode = is_static_site_mode(config)
+    dedup_by_anchor = should_dedup_by_anchor(config)
     buckets: dict[str, UrlGroupBucket] = {
         kind: UrlGroupBucket(kind=kind, label=label) for kind, label in _GROUP_ORDER
     }
@@ -239,11 +253,11 @@ def group_urls_for_ingest(
                 anchor_key = normalize_anchor_key(highlight_text)
             if canonical_url:
                 web_pages.add(canonical_url)
-        static_anchored = bool(kind == "website" and static_mode and anchor_key)
+        anchored = bool(kind == "website" and dedup_by_anchor and anchor_key)
         existing_id: int | None = None
         if repo is not None and canonical_url:
             existing = None
-            if static_anchored:
+            if anchored:
                 existing = repo.find_by_canonical_url(
                     canonical_url, anchor_key=anchor_key
                 )
@@ -254,7 +268,7 @@ def group_urls_for_ingest(
             if existing is not None:
                 existing_id = int(existing.id)
         dedup_key = _plan_dedup_key(
-            kind, canonical_url, anchor_key, static_anchored=static_anchored
+            kind, canonical_url, anchor_key, anchored=anchored
         )
         if existing_id is not None:
             action: UrlPlanAction = "reuse_db"
@@ -546,9 +560,26 @@ class IngestPipeline:
             base_url, _highlight = parse_text_fragment(original)
             groups.setdefault(base_url, []).append(original)
         results: dict[str, WebCaptureResult | Exception] = {}
+        dedup_by_anchor = should_dedup_by_anchor(site_config)
         for group_index, (base_url, originals) in enumerate(groups.items(), start=1):
             check_cancelled(cancel_event, "precapture_group")
-            passages = [parse_text_fragment(url)[1] for url in originals]
+            selected: list[tuple[str, str | None]] = []
+            if dedup_by_anchor and site_config.enable_highlight:
+                seen_anchors: set[str] = set()
+                for original in originals:
+                    passage = parse_text_fragment(original)[1]
+                    key = normalize_anchor_key(passage)
+                    if key and key in seen_anchors:
+                        continue
+                    if key:
+                        seen_anchors.add(key)
+                    selected.append((original, passage))
+            else:
+                first_original = originals[0]
+                selected.append(
+                    (first_original, parse_text_fragment(first_original)[1])
+                )
+            passages = [passage for _original, passage in selected]
             capture_dir = Path(work_dir) / f"precapture-{group_index:02d}"
             try:
                 captured = capture_website_passages(
@@ -564,8 +595,27 @@ class IngestPipeline:
                 for original in originals:
                     results[original] = exc
                 continue
-            for original, result in zip(originals, captured, strict=False):
+            for (original, _passage), result in zip(
+                selected, captured, strict=False
+            ):
                 results[original] = result
+            captured_by_anchor = {
+                normalize_anchor_key(result.highlight_text): result
+                for result in captured
+            }
+            for original in originals:
+                if original in results:
+                    continue
+                if dedup_by_anchor and site_config.enable_highlight:
+                    key = normalize_anchor_key(
+                        parse_text_fragment(original)[1]
+                    )
+                    matched = captured_by_anchor.get(key)
+                    if matched is not None:
+                        results[original] = matched
+                        continue
+                if captured:
+                    results[original] = captured[0]
         return results
 
     # -- branches ----------------------------------------------------------
@@ -589,8 +639,34 @@ class IngestPipeline:
         if existing is not None:
             return self._reuse_record(existing, canonical_url)
         check_cancelled(cancel_event, "tweet_fetch")
-        provider = resolve_tweet_provider(self.settings)
-        tweet: TweetData = provider.fetch(url)
+        started_at = time.monotonic()
+        log_event(
+            "INFO",
+            "ingest",
+            "tweet_ingest_start",
+            f"processando tweet: {canonical_url}",
+            url=url,
+            canonical_url=canonical_url,
+            stage="tweet",
+        )
+        try:
+            provider = resolve_tweet_provider(self.settings)
+            tweet: TweetData = provider.fetch(url)
+        except OperationCancelledError:
+            raise
+        except Exception as exc:
+            log_event(
+                "ERROR",
+                "ingest",
+                "tweet_ingest_error",
+                f"falha ao buscar tweet ({url}): {exc}",
+                url=url,
+                canonical_url=canonical_url,
+                stage="tweet",
+                duration_ms=(time.monotonic() - started_at) * 1000.0,
+                details={"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            raise
         records: list[AssetRecord] = []
         if tweet.has_video and prefer_tweet_video:
             download_target = tweet.video_url or url
@@ -629,6 +705,17 @@ class IngestPipeline:
                 )
             )
             if not alpha:
+                log_event(
+                    "INFO",
+                    "ingest",
+                    "tweet_ingest_ok",
+                    f"tweet concluído: {canonical_url}",
+                    url=url,
+                    canonical_url=canonical_url,
+                    stage="tweet",
+                    duration_ms=(time.monotonic() - started_at) * 1000.0,
+                    details={"records": len(records), "kind": "video"},
+                )
                 return records
         avatar_uri = (
             download_image_as_data_uri(tweet.avatar_url)
@@ -678,6 +765,17 @@ class IngestPipeline:
             canonical_url=canonical_url,
         )
         records.append(record)
+        log_event(
+            "INFO",
+            "ingest",
+            "tweet_ingest_ok",
+            f"tweet concluído: {canonical_url}",
+            url=url,
+            canonical_url=canonical_url,
+            stage="tweet",
+            duration_ms=(time.monotonic() - started_at) * 1000.0,
+            details={"records": len(records), "kind": "card"},
+        )
         return records
 
     def _ingest_website(
@@ -704,24 +802,52 @@ class IngestPipeline:
             fragment_text if resolved_site_config.enable_highlight else None
         )
         canonical_url = _safe_canonical(url)
-        static_mode = is_static_site_mode(resolved_site_config)
+        dedup_by_anchor = should_dedup_by_anchor(resolved_site_config)
         anchor_key = (
             normalize_anchor_key(fragment_text)
-            if static_mode and resolved_site_config.enable_highlight
+            if dedup_by_anchor and resolved_site_config.enable_highlight
             else ""
         )
-        static_anchored = bool(anchor_key)
-        if static_anchored:
+        anchored = bool(anchor_key)
+        if anchored:
             existing_exact = self.repo.find_by_canonical_url(
                 canonical_url, anchor_key=anchor_key
             )
             if existing_exact is not None:
+                log_event(
+                    "INFO",
+                    "ingest",
+                    "website_reused",
+                    f"site reutilizado: {canonical_url}",
+                    url=url,
+                    canonical_url=canonical_url,
+                    stage="dedupe",
+                    details={
+                        "asset_id": int(existing_exact.id),
+                        "anchor_key": anchor_key,
+                        "reason": "reuse_db",
+                    },
+                )
                 return self._reuse_record(existing_exact, canonical_url)
         else:
             existing_page = self.repo.find_by_canonical_url(
                 canonical_url, anchor_key=None
             )
             if existing_page is not None:
+                log_event(
+                    "INFO",
+                    "ingest",
+                    "website_reused",
+                    f"site reutilizado: {canonical_url}",
+                    url=url,
+                    canonical_url=canonical_url,
+                    stage="dedupe",
+                    details={
+                        "asset_id": int(existing_page.id),
+                        "anchor_key": "",
+                        "reason": "reuse_db",
+                    },
+                )
                 return self._reuse_record(existing_page, canonical_url)
         check_cancelled(cancel_event, "web_capture")
         if isinstance(_precaptured, Exception):
@@ -749,7 +875,7 @@ class IngestPipeline:
             )
         check_cancelled(cancel_event, "site_render")
         save_anchor_key = ""
-        if static_anchored:
+        if anchored:
             if result.highlight_found:
                 save_anchor_key = anchor_key
             else:
@@ -757,6 +883,20 @@ class IngestPipeline:
                     canonical_url, anchor_key=None
                 )
                 if existing_any is not None:
+                    log_event(
+                        "INFO",
+                        "ingest",
+                        "website_reused",
+                        f"site reutilizado (âncora não encontrada): {canonical_url}",
+                        url=url,
+                        canonical_url=canonical_url,
+                        stage="dedupe",
+                        details={
+                            "asset_id": int(existing_any.id),
+                            "anchor_key": "",
+                            "reason": "page_reused_after_miss",
+                        },
+                    )
                     return self._reuse_record(existing_any, canonical_url)
         screenshot_path = Path(result.screenshot_path)
         title = str(getattr(result, "title", "") or "")
@@ -810,8 +950,12 @@ class IngestPipeline:
             render_site_3d(site_payload, temp_output, render_options)
         else:
             render_site_3d(site_payload, temp_output, render_options, cancel_event)
-        effective_max_sim = None if effective_highlight else max_duplicate_sim
-        effective_max_dhash = None if effective_highlight else max_dhash_distance
+        effective_max_sim = (
+            None if (effective_highlight or anchored) else max_duplicate_sim
+        )
+        effective_max_dhash = (
+            None if (effective_highlight or anchored) else max_dhash_distance
+        )
         uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
         site_tags = _merged_tags(["tipo:site3d", uso_tag], extra_tags)
         records = [
@@ -885,73 +1029,121 @@ class IngestPipeline:
             if existing is not None:
                 return self._reuse_record(existing, canonical_url)
         check_cancelled(cancel_event, "video_download")
-        download_dir = work_dir / "download"
-        downloaded = download_video_section(
-            url,
-            download_dir,
-            start_sec=start_sec,
-            end_sec=end_sec,
-            cookies_file=self.settings.ytdlp_cookies_file,
-            cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
-            js_runtime=self.settings.ytdlp_js_runtime,
-        )
-        uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
-        tags = _merged_tags(["tipo:footage", uso_tag], extra_tags)
-        if (
-            slice_long_videos
-            and start_sec is None
-            and end_sec is None
-            and float(probe_media(Path(downloaded)).duration_sec)
-            > float(long_video_threshold_sec)
-        ):
-            clips_dir = work_dir / "slices"
-            clips = slice_video_into_brolls(
-                Path(downloaded),
-                clips_dir,
-                max_clips=int(clips_per_video),
-                encoder=self.settings.video_encoder,
-                fit_mode=fit_mode,
-            )
-            sliced_records: list[AssetRecord] = []
-            for clip_index, clip_obj in enumerate(list(clips), start=1):
-                sliced_records.append(
-                    self._register_file(
-                        temp_file=Path(str(clip_obj)),
-                        stem_hint=f"video_{Path(downloaded).stem}_{clip_index}",
-                        source_url=url,
-                        source_type="video",
-                        title=Path(downloaded).stem,
-                        tags=tags,
-                        max_duplicate_sim=max_duplicate_sim,
-                        max_dhash_distance=max_dhash_distance,
-                        canonical_url=canonical_url,
-                    )
-                )
-            return sliced_records
-        check_cancelled(cancel_event, "video_normalize")
-        normalized_temp = work_dir / "video_normalized.mp4"
-        normalize_video(
-            Path(downloaded),
-            normalized_temp,
-            encoder=self.settings.video_encoder,
-            fit_mode=fit_mode,
-            look_effect=look_effect,
-            transition_effect=transition_effect,
-        )
-        uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
-        tags = _merged_tags(["tipo:footage", uso_tag], extra_tags)
-        record = self._register_file(
-            temp_file=normalized_temp,
-            stem_hint=f"video_{Path(downloaded).stem}",
-            source_url=url,
-            source_type="video",
-            title=Path(downloaded).stem,
-            tags=tags,
-            max_duplicate_sim=max_duplicate_sim,
-            max_dhash_distance=max_dhash_distance,
+        started_at = time.monotonic()
+        log_event(
+            "INFO",
+            "ingest",
+            "video_download_start",
+            f"baixando vídeo: {canonical_url}",
+            url=url,
             canonical_url=canonical_url,
+            stage="video_download",
+            details={"start_sec": start_sec, "end_sec": end_sec},
         )
-        return [record]
+        try:
+            download_dir = work_dir / "download"
+            downloaded = download_video_section(
+                url,
+                download_dir,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                cookies_file=self.settings.ytdlp_cookies_file,
+                cookies_from_browser=self.settings.ytdlp_cookies_from_browser,
+                js_runtime=self.settings.ytdlp_js_runtime,
+            )
+            uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
+            tags = _merged_tags(["tipo:footage", uso_tag], extra_tags)
+            records: list[AssetRecord]
+            sliced = False
+            if (
+                slice_long_videos
+                and start_sec is None
+                and end_sec is None
+                and float(probe_media(Path(downloaded)).duration_sec)
+                > float(long_video_threshold_sec)
+            ):
+                clips_dir = work_dir / "slices"
+                clips = slice_video_into_brolls(
+                    Path(downloaded),
+                    clips_dir,
+                    max_clips=int(clips_per_video),
+                    encoder=self.settings.video_encoder,
+                    fit_mode=fit_mode,
+                )
+                sliced_records: list[AssetRecord] = []
+                for clip_index, clip_obj in enumerate(list(clips), start=1):
+                    sliced_records.append(
+                        self._register_file(
+                            temp_file=Path(str(clip_obj)),
+                            stem_hint=f"video_{Path(downloaded).stem}_{clip_index}",
+                            source_url=url,
+                            source_type="video",
+                            title=Path(downloaded).stem,
+                            tags=tags,
+                            max_duplicate_sim=max_duplicate_sim,
+                            max_dhash_distance=max_dhash_distance,
+                            canonical_url=canonical_url,
+                        )
+                    )
+                sliced = True
+                records = sliced_records
+            else:
+                check_cancelled(cancel_event, "video_normalize")
+                normalized_temp = work_dir / "video_normalized.mp4"
+                normalize_video(
+                    Path(downloaded),
+                    normalized_temp,
+                    encoder=self.settings.video_encoder,
+                    fit_mode=fit_mode,
+                    look_effect=look_effect,
+                    transition_effect=transition_effect,
+                )
+                uso_tag = "uso:alpha" if alpha else "uso:fullscreen"
+                tags = _merged_tags(["tipo:footage", uso_tag], extra_tags)
+                record = self._register_file(
+                    temp_file=normalized_temp,
+                    stem_hint=f"video_{Path(downloaded).stem}",
+                    source_url=url,
+                    source_type="video",
+                    title=Path(downloaded).stem,
+                    tags=tags,
+                    max_duplicate_sim=max_duplicate_sim,
+                    max_dhash_distance=max_dhash_distance,
+                    canonical_url=canonical_url,
+                )
+                records = [record]
+        except OperationCancelledError:
+            raise
+        except Exception as exc:
+            log_event(
+                "ERROR",
+                "ingest",
+                "video_download_error",
+                f"falha no vídeo ({url}): {exc}",
+                url=url,
+                canonical_url=canonical_url,
+                stage="video_download",
+                duration_ms=(time.monotonic() - started_at) * 1000.0,
+                details={"error_type": type(exc).__name__, "error": str(exc)},
+            )
+            raise
+        elapsed_ms = (time.monotonic() - started_at) * 1000.0
+        log_event(
+            "INFO",
+            "ingest",
+            "video_download_ok",
+            f"vídeo concluído: {canonical_url}",
+            url=url,
+            canonical_url=canonical_url,
+            stage="video_download",
+            duration_ms=elapsed_ms,
+            details={
+                "duration_ms": elapsed_ms,
+                "sliced": bool(sliced),
+                "clips_count": int(len(records)),
+            },
+        )
+        return records
 
     def _ingest_image_url(
         self,
@@ -1321,4 +1513,5 @@ __all__ = [
     "classify_url",
     "group_urls_for_ingest",
     "is_static_site_mode",
+    "should_dedup_by_anchor",
 ]

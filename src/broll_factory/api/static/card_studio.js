@@ -19,6 +19,7 @@
   var activeKind = "stat";
   var initPromise = null;
   var fieldEls = {};
+  var previewObjectUrl = null;
 
   var FALLBACK_KINDS = [
     ["tweet", "Tweet / X"],
@@ -521,7 +522,9 @@
           var blob = await response.blob();
           var img = $("studio-preview-img");
           if (img) {
-            img.src = URL.createObjectURL(blob);
+            if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); }
+            previewObjectUrl = URL.createObjectURL(blob);
+            img.src = previewObjectUrl;
             img.style.display = "block";
           }
           updatePreviewFrame();
@@ -553,7 +556,12 @@
           }
           toast("B-roll gerado para o Inbox/Acervo.", "success");
           if (UI.refreshBadges) { await UI.refreshBadges(); }
-          if (document.loadQueue) { await document.loadQueue(); }
+          if (
+            window.__BrollApp &&
+            typeof window.__BrollApp.loadQueue === "function"
+          ) {
+            await window.__BrollApp.loadQueue();
+          }
         }).catch(function (e) { toast(e.message, "error"); });
       });
     }

@@ -9,3 +9,6 @@ dist/
 *.egg-info/
 .env
 repomix-output.xml
+repomix-*.md
+repomix-*.xml
+repomix-output*

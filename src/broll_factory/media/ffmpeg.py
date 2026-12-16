@@ -50,6 +50,8 @@ VideoLookEffect = Literal[
 ]
 VideoTransitionEffect = Literal["none", "fade_in", "fade_out", "fade_in_out"]
 
+WEB_NATIVE_VIDEO_SUFFIXES: frozenset[str] = frozenset({".mp4", ".webm"})
+
 _FIT_MODES: tuple[str, ...] = ("auto", "cover", "blur_bg", "pad")
 _KEN_BURNS_MOTIONS: tuple[str, ...] = (
     "zoom_in",
@@ -794,6 +796,93 @@ def image_to_ken_burns(
             remove_partial(temp_input)
 
 
+def _web_preview_scale_filter(max_width: int, max_height: int) -> str:
+    return (
+        f"scale='min(iw,{int(max_width)})':'min(ih,{int(max_height)})'"
+        ":force_original_aspect_ratio=decrease,"
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    )
+
+
+def _web_preview_target_dims(
+    source_width: int, source_height: int, max_width: int, max_height: int
+) -> tuple[int, int]:
+    width = max(1, int(source_width))
+    height = max(1, int(source_height))
+    ratio = min(
+        1.0,
+        float(max_width) / float(width),
+        float(max_height) / float(height),
+    )
+    target_width = max(2, (int(width * ratio) // 2) * 2)
+    target_height = max(2, (int(height * ratio) // 2) * 2)
+    return (target_width, target_height)
+
+
+def build_web_preview_mp4(
+    input_path: Path,
+    output_path: Path,
+    *,
+    has_alpha: bool = False,
+    max_width: int = 1280,
+    max_height: int = 720,
+    encoder: VideoEncoder = "auto",
+) -> Path:
+    """Gera proxy MP4 H.264 ``yuv420p`` reproduzível em navegadores (atômico)."""
+    _ = encoder  # proxy sempre usa libx264 ultrafast (compatibilidade máxima)
+    source = Path(input_path)
+    destination = Path(output_path)
+    if not source.exists():
+        raise FileNotFoundError(f"vídeo de entrada não encontrado: {source}")
+    if int(max_width) <= 0 or int(max_height) <= 0:
+        raise ValueError("max_width e max_height devem ser > 0")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = require_binary("ffmpeg")
+    tmp_path = _tmp_output_path(destination)
+    scale_filter = _web_preview_scale_filter(int(max_width), int(max_height))
+    cmd: list[str] = [ffmpeg, "-hide_banner", "-y", "-i", str(source)]
+    if has_alpha:
+        info = probe_media(source)
+        target_width, target_height = _web_preview_target_dims(
+            int(info.width), int(info.height), int(max_width), int(max_height)
+        )
+        fps = float(info.fps) if float(info.fps) > 0 else 30.0
+        cmd += [
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x0f172a:s={target_width}x{target_height}:r={fps:.6f}",
+        ]
+        filter_complex = (
+            f"[0:v]{scale_filter},format=rgba[fg];"
+            "[fg][1:v]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+            "format=yuv420p[v]"
+        )
+        cmd += ["-filter_complex", filter_complex, "-map", "[v]"]
+    else:
+        cmd += ["-vf", scale_filter]
+    cmd += [
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(tmp_path),
+    ]
+    try:
+        run_ffmpeg(cmd, cleanup=tmp_path)
+        os.replace(tmp_path, destination)
+        return destination
+    finally:
+        remove_partial(tmp_path)
+
+
 def _close_and_wait(proc: subprocess.Popen[bytes]) -> None:
     if proc.stdin is not None:
         with contextlib.suppress(BrokenPipeError, OSError):
@@ -948,6 +1037,8 @@ __all__ = [
     "VideoEncoder",
     "VideoLookEffect",
     "VideoTransitionEffect",
+    "WEB_NATIVE_VIDEO_SUFFIXES",
+    "build_web_preview_mp4",
     "compute_sha256",
     "encode_png_stream",
     "extract_middle_frame",

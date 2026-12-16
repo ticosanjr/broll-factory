@@ -226,6 +226,52 @@
     if (promise && promise.catch) { promise.catch(function () {}); }
   }
 
+  function attachVideoErrorFallback(card, video) {
+    var errorBox = null;
+    video.addEventListener("error", function () {
+      if (errorBox) { return; }
+      errorBox = el("div", "video-error-box");
+      errorBox.appendChild(
+        el("span", null, "Não foi possível carregar o preview deste vídeo.")
+      );
+      var retryBtn = el("button", "secondary", "Tentar novamente");
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", function (event) {
+        event.stopPropagation();
+        if (errorBox) { errorBox.remove(); errorBox = null; }
+        if (typeof video.load === "function") { video.load(); }
+        var promise = video.play();
+        if (promise && promise.catch) { promise.catch(function () {}); }
+      });
+      errorBox.appendChild(retryBtn);
+      if (video.parentNode) {
+        video.parentNode.insertBefore(errorBox, video.nextSibling);
+      } else {
+        card.appendChild(errorBox);
+      }
+    });
+  }
+
+  function openAssetPreview(asset) {
+    if (!asset || typeof UI.openVideoModal !== "function") { return; }
+    UI.openVideoModal(asset, {
+      onApprove: function () { return approve(asset); },
+      onReject: async function (deleteFile) {
+        if (deleteFile) {
+          var confirmed = await UI.confirmDialog({
+            title: "Rejeitar e apagar",
+            message: "Rejeitar o asset #" + asset.id + " e apagar os arquivos do disco?",
+            confirmLabel: "Apagar",
+            danger: true,
+          });
+          if (!confirmed) { return false; }
+        }
+        await reject(asset, Boolean(deleteFile));
+        return true;
+      },
+    });
+  }
+
   function cardFor(asset, index) {
     var card = el("article", "card" + (index === state.activeIndex ? " active" : ""));
     card.dataset.assetId = String(asset.id);
@@ -252,13 +298,16 @@
       card.appendChild(wrap);
     } else {
       var video = document.createElement("video");
-      video.src = mediaUrl("media", asset.id);
-      if (asset.thumb_path) { video.poster = mediaUrl("thumbs", asset.id); }
+      video.controls = true;
+      video.preload = "metadata";
       video.muted = true;
       video.loop = true;
       video.playsInline = true;
       video.setAttribute("muted", "");
       video.setAttribute("playsinline", "");
+      if (asset.thumb_path) { video.poster = mediaUrl("thumbs", asset.id); }
+      attachVideoErrorFallback(card, video);
+      video.src = mediaUrl("media", asset.id, { web_preview: "1" });
       card.addEventListener("mouseleave", function () { video.pause(); });
       card.addEventListener("focusin", function () { setActive(index); playCardMedia(card); });
       card.appendChild(video);
@@ -282,6 +331,12 @@
     meta.appendChild(el("div", "title", titleText));
     if (asset.description) { meta.appendChild(el("div", "description", asset.description)); }
     addBadges(meta, asset);
+    if (
+      asset.has_alpha &&
+      String(asset.file_path || "").toLowerCase().endsWith(".mov")
+    ) {
+      meta.appendChild(el("span", "badge alpha-master-badge", "ALPHA (master .mov)"));
+    }
     tagChips(meta, asset.tags);
     card.appendChild(meta);
 
@@ -293,6 +348,16 @@
     selectBox.setAttribute("aria-label", "Selecionar para lote");
     selectBox.addEventListener("change", refreshInboxSelectedCount);
     actions.appendChild(selectBox);
+
+    if (asset.media_type === "video") {
+      var previewBtn = el("button", "secondary", "Visualizar (P)");
+      previewBtn.type = "button";
+      previewBtn.addEventListener("click", function (event) {
+        event.stopPropagation();
+        openAssetPreview(asset);
+      });
+      actions.appendChild(previewBtn);
+    }
 
     var approveBtn = el("button", null, "Aprovar (A)");
     approveBtn.type = "button";
@@ -495,6 +560,7 @@
       camera_preset: ($("ingest-site-camera") || {}).value || "gentle_orbit",
       scroll_mode: ($("ingest-site-scroll") || {}).value || "down",
       window_fit: ($("ingest-site-window-fit") || {}).value || "adaptive",
+      dedup_mode: ($("ingest-site-dedup-mode") || {}).value || "per_anchor",
       animated: Boolean($("ingest-site-animated") && $("ingest-site-animated").checked),
       enable_3d: Boolean($("ingest-site-3d") && $("ingest-site-3d").checked),
       enable_scroll: true,
@@ -505,6 +571,26 @@
   }
 
   /* ---------------- ingestão & criação ---------------- */
+
+  function renderIngestReport(reportEl, summaryText, errors) {
+    if (!reportEl) { return; }
+    reportEl.replaceChildren();
+    reportEl.appendChild(el("div", null, summaryText));
+    if (!errors || !errors.length) { return; }
+    var details = el("div", "ingest-details");
+    errors.forEach(function (error) {
+      var parts = [];
+      if (Array.isArray(error)) {
+        error.forEach(function (part) { parts.push(String(part)); });
+      } else {
+        parts.push(String(error));
+      }
+      details.appendChild(
+        el("div", "ingest-detail-line", parts.join(" · "))
+      );
+    });
+    reportEl.appendChild(details);
+  }
 
   var ingestBtn = $("ingest-btn");
   if (ingestBtn) {
@@ -583,7 +669,7 @@
             } else {
               toast("Ingestão concluída.", "success");
             }
-            reportEl.textContent = text;
+            renderIngestReport(reportEl, text, errors);
             await loadQueue();
             await UI.refreshBadges();
           });
@@ -1135,8 +1221,9 @@
 
     if (asset.media_type === "video") {
       var video = document.createElement("video");
-      video.src = mediaUrl("media", asset.id);
+      video.src = mediaUrl("media", asset.id, { web_preview: "1" });
       video.controls = true;
+      video.preload = "metadata";
       video.muted = true;
       video.playsInline = true;
       card.appendChild(video);
@@ -2001,6 +2088,7 @@
 
   document.addEventListener("keydown", async function (event) {
     if (event.key === "Escape") {
+      if (UI.closeVideoModal && UI.closeVideoModal()) { event.preventDefault(); return; }
       if (UI.closeAssetDrawer()) { event.preventDefault(); return; }
       var confirmModal = $("confirm-modal");
       if (confirmModal && !confirmModal.hidden) { return; }
@@ -2055,8 +2143,16 @@
       event.preventDefault();
       tagsInput.focus();
       tagsInput.select();
+    } else if (event.key === "p" || event.key === "P") {
+      event.preventDefault();
+      if (asset.media_type === "video") { openAssetPreview(asset); }
     }
   });
+
+  window.__BrollApp = {
+    loadQueue: loadQueue,
+    activateTab: activateTab,
+  };
 
   loadQueue().catch(function (e) { toast(e.message); });
   refreshWebSessionBadge();

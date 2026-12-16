@@ -24,6 +24,7 @@ from broll_factory.pipeline.ingest import (
     UrlGroupItem,
     classify_url,
     group_urls_for_ingest,
+    should_dedup_by_anchor,
 )
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.renderer import SiteRenderConfig
@@ -75,14 +76,14 @@ def _take_pipeline_reused_ids(pipeline: object) -> list[int]:
     return [int(value) for value in values]
 
 
-def _item_dedup_key(item: UrlGroupItem, static_mode: bool) -> tuple[str, str, str]:
-    static_anchored = bool(
-        static_mode and item.kind == "website" and item.anchor_key
-    )
+def _item_dedup_key(
+    item: UrlGroupItem, dedup_by_anchor: bool
+) -> tuple[str, str, str]:
+    anchored = bool(dedup_by_anchor and item.kind == "website" and item.anchor_key)
     return (
         item.kind,
         item.canonical_url,
-        item.anchor_key if static_anchored else "",
+        item.anchor_key if anchored else "",
     )
 
 
@@ -221,7 +222,13 @@ class JobManager:
                 else 100.0
             )
 
-    def _finish(self, job_id: str, status: JobStatus) -> None:
+    def _finish(
+        self,
+        job_id: str,
+        status: JobStatus,
+        *,
+        details: dict[str, object] | None = None,
+    ) -> None:
         with self._lock:
             current = self._jobs.get(job_id)
             if current is None:
@@ -248,6 +255,7 @@ class JobManager:
                 f"job {job_id} {status}",
                 job_id=job_id,
                 stage=str(status),
+                details=details,
             )
 
     def _finish_cancelled(self, job_id: str) -> None:
@@ -404,7 +412,7 @@ class JobManager:
             return
         except Exception:
             precaptured = {}
-        plan_static_mode = bool(plan.is_static_anchored_mode) if plan is not None else False
+        dedup_by_anchor = should_dedup_by_anchor(resolved_site_config)
         owner_asset_by_key: dict[tuple[str, str, str], int] = {}
         cancelled = False
         try:
@@ -417,6 +425,22 @@ class JobManager:
                         and item.action == "reuse_db"
                         and item.existing_asset_id is not None
                     ):
+                        log_event(
+                            "INFO",
+                            "jobs",
+                            "job_item_reused",
+                            f"item reutilizado do banco: {url}",
+                            job_id=job_id,
+                            url=url,
+                            canonical_url=item.canonical_url,
+                            stage="reutilizado",
+                            details={
+                                "asset_id": int(item.existing_asset_id),
+                                "reason": "reuse_db",
+                                "kind": item.kind,
+                                "dedup_mode": resolved_site_config.dedup_mode,
+                            },
+                        )
                         self._advance(
                             job_id,
                             reused_ids=[int(item.existing_asset_id)],
@@ -425,9 +449,27 @@ class JobManager:
                         )
                         continue
                     if item is not None and item.action == "dedup_batch":
-                        owner_key = _item_dedup_key(item, plan_static_mode)
+                        owner_key = _item_dedup_key(item, dedup_by_anchor)
                         owner_id = owner_asset_by_key.get(
                             owner_key, item.existing_asset_id
+                        )
+                        log_event(
+                            "INFO",
+                            "jobs",
+                            "job_item_deduped",
+                            f"item deduplicado no lote: {url}",
+                            job_id=job_id,
+                            url=url,
+                            canonical_url=item.canonical_url,
+                            stage="reutilizado",
+                            details={
+                                "asset_id": (
+                                    int(owner_id) if owner_id is not None else None
+                                ),
+                                "reason": "dedup_batch",
+                                "dedup_mode": resolved_site_config.dedup_mode,
+                                "kind": item.kind,
+                            },
                         )
                         self._advance(
                             job_id,
@@ -478,8 +520,24 @@ class JobManager:
                         )
                         if owner_candidate:
                             owner_asset_by_key[
-                                _item_dedup_key(item, plan_static_mode)
+                                _item_dedup_key(item, dedup_by_anchor)
                             ] = int(owner_candidate)
+                    log_event(
+                        "INFO",
+                        "jobs",
+                        "job_item_created",
+                        f"item processado: {url}",
+                        job_id=job_id,
+                        url=url,
+                        canonical_url=item.canonical_url if item is not None else None,
+                        stage="processando",
+                        details={
+                            "created_ids": created_ids,
+                            "reused_ids": reused_ids,
+                            "kind": item.kind if item is not None else "",
+                            "dedup_mode": resolved_site_config.dedup_mode,
+                        },
+                    )
                     self._advance(
                         job_id,
                         created_ids=created_ids,
@@ -490,6 +548,22 @@ class JobManager:
                 except OperationCancelledError:
                     raise
                 except Exception as exc:
+                    log_event(
+                        "ERROR",
+                        "jobs",
+                        "job_item_error",
+                        f"erro no item {url}: {exc}",
+                        job_id=job_id,
+                        url=url,
+                        canonical_url=(
+                            item.canonical_url if item is not None else None
+                        ),
+                        stage="erro",
+                        details={
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
                     self._advance(
                         job_id,
                         error=(url, type(exc).__name__, str(exc)),
@@ -507,7 +581,20 @@ class JobManager:
         if cancelled:
             self._finish_cancelled(job_id)
             return
-        self._finish(job_id, "completed")
+        completed_snapshot = self.get_job(job_id)
+        finish_details: dict[str, object] = {
+            "dedup_mode": resolved_site_config.dedup_mode,
+        }
+        if completed_snapshot is not None:
+            finish_details.update(
+                {
+                    "created": len(completed_snapshot.created_ids),
+                    "reused": len(completed_snapshot.reused_ids),
+                    "skipped": int(completed_snapshot.skipped_count),
+                    "errors": len(completed_snapshot.errors),
+                }
+            )
+        self._finish(job_id, "completed", details=finish_details)
 
     def submit_slice_entity(
         self,

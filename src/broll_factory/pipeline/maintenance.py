@@ -158,6 +158,12 @@ def garbage_collect(
         for asset in all_assets
         if asset.thumb_path is not None
     }
+    for asset in all_assets:
+        referenced_thumbs.add(
+            _resolved(
+                thumb_dir / f"preview_{asset.id}_{asset.sha256[:12]}.mp4"
+            )
+        )
     orphan_media = [
         path
         for path in _files_under(media_dir)

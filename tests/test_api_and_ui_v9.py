@@ -122,7 +122,13 @@ def test_preview_urls_animated_static_and_empty(tmp_path: Path) -> None:
         "https://www.youtube.com/watch?v=abc123",
         "not-a-url",
     ]
-    animated = client.post("/api/ingest/preview-urls", json={"urls": urls})
+    animated = client.post(
+        "/api/ingest/preview-urls",
+        json={
+            "urls": urls,
+            "site_config": {"dedup_mode": "static_anchors_only"},
+        },
+    )
     assert animated.status_code == 200
     plan = animated.json()
     assert plan["total_urls"] == 4
@@ -136,7 +142,11 @@ def test_preview_urls_animated_static_and_empty(tmp_path: Path) -> None:
         "/api/ingest/preview-urls",
         json={
             "urls": urls,
-            "site_config": {"animated": False, "camera_preset": "static"},
+            "site_config": {
+                "animated": False,
+                "camera_preset": "static",
+                "dedup_mode": "static_anchors_only",
+            },
         },
     )
     assert static.status_code == 200
@@ -167,7 +177,10 @@ def test_preview_urls_reuse_from_db(tmp_path: Path) -> None:
     )
     response = client.post(
         "/api/ingest/preview-urls",
-        json={"urls": ["https://example.com/pagina#:~:text=Trecho"]},
+        json={
+            "urls": ["https://example.com/pagina#:~:text=Trecho"],
+            "site_config": {"dedup_mode": "static_anchors_only"},
+        },
     )
     assert response.status_code == 200
     plan = response.json()

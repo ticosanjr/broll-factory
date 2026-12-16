@@ -9,6 +9,7 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 - Contrato HTTP/MCP endurecido: escritas atômicas + leitura `utf-8-sig`, retry/circuit-breaker HTTP com limite de 40 MB, metadados de licença/crédito, `blur_bg` sem barras pretas, envelope SFX com `peak_offset_sec`/ganho linear e `@tool_guard` estruturado no MCP (`ok`/`error_code`/`fix_hint`)
 - Motor determinístico HTML → vídeo (Playwright): Tweet, Site 3D, Headline, Quote e os cards Stat/Comparison/Chart/Code/List/Social, com alpha, presets de câmera, preview PNG e looks/transições FFmpeg em passada única
 - Estúdio Visual de Cards na WebUI: 9 tipos com formulários dinâmicos, customizador de estilo (`CardStyleConfig` + presets próprios no SQLite), scrubber de preview, exemplos em 1 clique e paleta de comandos (`Ctrl+K`); API/CLI/MCP unificados (`/api/cards/*`, `card`/`card-catalog`, `generate_card_broll`)
+- Inbox com reprodução universal de vídeos: proxy H.264 em cache para `.mov`/ProRes (master original intacto para download/FCPXML), controles inline, Lightbox (`P`) com Aprovar/Rejeitar e fallback headed anti-bloqueio (`WEB_FALLBACK_HEADED`)
 - Extratores custo zero: Tweets (syndication/manual/`twitterapi.io` plugável, com vídeo nativo), sites/imagens via Playwright, download e fatiamento `yt-dlp` + PySceneDetect com filtros de qualidade visual e deduplicação por `dHash` persistido no SQLite
 - Biblioteca de SFX local: normalização EBU R128, waveform PNG, sintetizador procedural (8 presets), busca semântica/lexical e pareamento automático no plano de roteiro
 - Música de fundo (BGM) custo 0: normalização FLAC `-24 LUFS`, detecção de BPM, 4 beds procedurais loopáveis, busca por mood/BPM e faixa de música contínua no plano
@@ -19,7 +20,7 @@ B-rolls, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.10.0-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.10.1-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -65,7 +66,7 @@ cp .env.example .env          # Windows: copy .env.example .env
 broll-factory init
 broll-factory doctor
 broll-factory ingest "https://x.com/user/status/123" --tag ent:exemplo
-broll-factory ingest --urls-file links.txt --site-duration 12 --site-camera full_turn --site-scroll down_up --slice-long
+broll-factory ingest --urls-file links.txt --site-duration 12 --site-camera gentle_orbit --site-scroll down --dedup-mode per_anchor --slice-long
 broll-factory web-login "https://example.com/login"   # salva sessão real (cookies) p/ sites com login/Cloudflare
 broll-factory verify-urls --urls-file links.txt        # audita classificação/locale (offline); --live testa acesso real
 broll-factory export-logs --out debug.zip             # pacote de debug (logs redigidos + stats/doctor); --format jsonl|txt
@@ -125,10 +126,16 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
 
 ```bash
 ruff check . && mypy src tests && pytest -q
-npx -y repomix --style markdown -o repomix-output.md
+python scripts/pack_repomix.py   # gera repomix-broll-factory-v<versão>.md
 ```
 
-Release atual: `v0.10.0` (motor unificado de estilo/efeitos de cards:
+Release atual: `v0.10.1` (preview web automático de vídeos `.mov`/ProRes no
+Inbox via proxy H.264 em cache + controles inline + Lightbox `P` com
+Aprovar/Rejeitar, deduplicação explícita `--dedup-mode`/`SiteDedupMode`
+(`per_anchor`, `static_anchors_only`, `per_page`) com logs completos por item,
+fallback headed anti-bloqueio via `WEB_FALLBACK_HEADED` e Repomix versionado
+`repomix-broll-factory-v<versão>.md`).
+Antes (`v0.10.0`): motor unificado de estilo/efeitos de cards:
 `CardStyleConfig` com 7 presets built-in + presets próprios no SQLite, 9
 efeitos de entrada / 4 de saída / 9 de movimento / 4 de destaque, proporções
 `16:9`/`9:16`/`1:1` e looks/transições FFmpeg em passada única; 6 novos

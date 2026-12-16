@@ -181,7 +181,11 @@ def test_animated_same_page_captures_once_and_reuses(
     fake = _CaptureFake(highlight_found=True)
     _install_fakes(monkeypatch, fake)
 
-    config = SiteRenderConfig(animated=True, camera_preset="gentle_orbit")
+    config = SiteRenderConfig(
+        animated=True,
+        camera_preset="gentle_orbit",
+        dedup_mode="static_anchors_only",
+    )
     returned_ids: list[int] = []
     for url in _same_page_links():
         records = pipeline.ingest_url(
@@ -282,7 +286,10 @@ def test_auto_rotate_resolves_to_elegant_preset(
 
 
 def test_grouping_54_links_animated_and_static() -> None:
-    animated = group_urls_for_ingest(REFERENCE_54_LINKS)
+    animated = group_urls_for_ingest(
+        REFERENCE_54_LINKS,
+        site_config=SiteRenderConfig(dedup_mode="static_anchors_only"),
+    )
     assert [bucket.kind for bucket in animated.groups] == [
         "video",
         "website",
@@ -300,7 +307,11 @@ def test_grouping_54_links_animated_and_static() -> None:
     assert animated.unique_web_pages == 8
     assert animated.is_static_anchored_mode is False
 
-    static_config = SiteRenderConfig(animated=False, camera_preset="static")
+    static_config = SiteRenderConfig(
+        animated=False,
+        camera_preset="static",
+        dedup_mode="static_anchors_only",
+    )
     static_plan = group_urls_for_ingest(
         REFERENCE_54_LINKS, site_config=static_config
     )
@@ -329,7 +340,9 @@ def test_grouping_reuse_db_and_invalid(tmp_path: Path) -> None:
         )
     )
     plan = group_urls_for_ingest(
-        [*REFERENCE_54_LINKS, "not-a-url"], repo=repo
+        [*REFERENCE_54_LINKS, "not-a-url"],
+        repo=repo,
+        site_config=SiteRenderConfig(dedup_mode="static_anchors_only"),
     )
     by_kind = {bucket.kind: bucket for bucket in plan.groups}
     assert by_kind["website"].to_reuse == 24
@@ -493,7 +506,10 @@ def test_jobs_dedup_same_page_one_create_four_reused(
     _install_fakes(monkeypatch, fake)
     manager = JobManager(pipeline, max_workers=1)
     try:
-        submitted = manager.submit_ingest_urls(_same_page_links())
+        submitted = manager.submit_ingest_urls(
+            _same_page_links(),
+            site_config=SiteRenderConfig(dedup_mode="static_anchors_only"),
+        )
         final = _wait_for(
             manager, submitted.job_id, lambda snap: snap.status == "completed"
         )
