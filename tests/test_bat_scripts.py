@@ -233,6 +233,20 @@ def test_launcher_version_matches_project_and_free_port_script() -> None:
     assert (REPO_ROOT / "scripts" / "free_port.py").exists()
 
 
+def test_for_f_command_uses_unquoted_relative_venv_python() -> None:
+    """CMD quebra `for /f ... in (`\"path\" -c ...`)` ao remover aspas externas."""
+    _raw, text = _read()
+    venv_lines = [
+        line for line in text.splitlines()
+        if "for /f" in line and "%VENV_PY%" in line
+    ]
+    assert len(venv_lines) >= 5
+    for line in venv_lines:
+        assert 'in (`"%VENV_PY%"' not in line
+        assert "in (`%VENV_PY% -c" in line
+    assert text.count("in (`%VENV_PY% -c") == len(venv_lines)
+
+
 def test_detect_uv_subroutine_and_perf_env() -> None:
     _raw, text = _read()
     assert 'set "UV_HTTP_TIMEOUT=120"' in text

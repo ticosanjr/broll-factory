@@ -4,7 +4,7 @@ Plataforma local, custo 0, para construir, buscar e montar uma biblioteca de
 B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 (RTX 3060 com fallback CPU; também roda em Linux/macOS):
 
-- **Versão atual: `v0.13.2`** — arquitetura realinhada por classes de asset
+- **Versão atual: `v0.13.3`** — arquitetura realinhada por classes de asset
   (`video`, `image`, `sfx`, `music` e templates/overlays HTML), com **Curadoria**
   (antigo Inbox), **Collection** com Sublabels hierárquicas, conversão
   bidirecional **Imagem ↔ Vídeo** (`generate-broll` e `extract-images`),
@@ -16,7 +16,7 @@ B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
   existentes no banco por `media_type` (`match_existing_tags`) e taxonomia
   `ent:`, `tipo:`, `tema:`, `uso:`, `sfx:`, `music:`, `mood:`, `fmt:`,
   `orient:`, `src:`, `img:`, `vid:`
-- WebUI **v0.13.2** com 7 áreas (`Curadoria`, `Collection`, `Criação & Ingestão`,
+- WebUI **v0.13.3** com 7 áreas (`Curadoria`, `Collection`, `Criação & Ingestão`,
   `Entidades & YouTube`, `Roteiro & Sugestões`, `Preferências & Taxonomia` e
   `Diagnóstico & Logs`), biblioteca offline de ícones SVG (`icons.js`),
   componente unificado de card (`curation_ui.js`), tooltips/ajuda `?`
@@ -60,7 +60,7 @@ B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.13.2-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.13.3-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -88,7 +88,7 @@ continue servindo a UI antiga. Há fallback embutido no `.bat` via
 
 O launcher também valida versões para nunca abrir a UI errada por engano:
 
-- O menu exibe `broll-factory v0.13.2` e a pasta atual (`%CD%`); se você não
+- O menu exibe `broll-factory v0.13.3` e a pasta atual (`%CD%`); se você não
   vir o item `[8]` nem a versão nova, está executando o `.bat` de uma pasta
   antiga (extraia/execute o `broll-factory.bat` da pasta do release atual).
 - `open` compara a versão do launcher com `broll_factory.__version__` do
@@ -180,7 +180,7 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
 
 ## API, UI e MCP
 
-- `broll-factory serve` sobe a API FastAPI + WebUI **v0.13.2** em 7 abas:
+- `broll-factory serve` sobe a API FastAPI + WebUI **v0.13.3** em 7 abas:
   **Curadoria** (antigo Inbox) com cards grandes, preview inline, edição rápida
   de título/tags/Labels, acordeão de detalhes, propagação de tags e rejeição
   com deleção automática; **Collection** somente com aprovados, busca livre,
@@ -239,15 +239,23 @@ ruff check . && mypy src tests && pytest -q
 python scripts/pack_repomix.py   # gera repomix-broll-factory-v<versão>.md
 ```
 
-Release atual: `v0.13.2` (endurecimento do launcher Windows para impedir
+Release atual: `v0.13.3` (correção crítica do launcher Windows nos comandos
+`for /f` que chamavam `.venv\Scripts\python.exe`: as aspas externas em volta
+do executável relativo faziam o `cmd` remover as aspas erradas e quebrar a
+linha com `'.venv\Scripts\python.exe" -c "from' is not recognized`, deixando a
+versão detectada como `desconhecida` e quebrando também a leitura do `.env` e
+a contagem de SFX/músicas dos starter packs; agora todos os `for /f` usam
+`%VENV_PY%` relativo sem aspas externas, com teste estático de regressão;
+instalador Windows `0.13.3`).
+Antes (`v0.13.2`): endurecimento do launcher Windows para impedir
 abertura silenciosa de versão antiga: novo `scripts/free_port.py` com
 `netstat -ano -p tcp` + `taskkill /T /F` + espera por socket (independente do
-idioma do Windows); menu exibe versão do launcher `v0.13.2` e pasta `%CD%`;
+idioma do Windows); menu exibe versão do launcher e pasta `%CD%`;
 `open` valida que `broll_factory.__version__` do `.venv` é igual à versão do
 launcher, verifica que a porta ficou livre após o `stop` e compara a versão do
 `/api/health` antes de abrir o navegador, abortando com mensagens claras em
 caso de `.bat`/venv antigos ou servidor de versão diferente; fallbacks
-PowerShell/netstat mantidos no `.bat`; instalador Windows `0.13.2`).
+PowerShell/netstat mantidos no `.bat`; instalador Windows `0.13.2`.
 Antes (`v0.13.1`): correção do launcher Windows `broll-factory.bat`: novo
 modo `stop`/`stop-server` e item de menu `[8]` para encerrar qualquer servidor
 ouvindo na `API_PORT` e liberar a porta; modo `open`/menu `[3]` parando

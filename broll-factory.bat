@@ -4,7 +4,7 @@ cd /d "%~dp0"
 set "UV_HTTP_TIMEOUT=120"
 set "PIP_DISABLE_PIP_VERSION_CHECK=1"
 set "PIP_NO_INPUT=1"
-set "LAUNCHER_VERSION=0.13.2"
+set "LAUNCHER_VERSION=0.13.3"
 if not "%~1"=="" set "CLI_MODE=1"
 if /I "%~1"=="mcp" goto :mode_mcp
 if /I "%~1"=="install" goto :mode_install_full
@@ -104,7 +104,7 @@ set "INSTALL_TARGET=."
 if not defined NO_AI set "INSTALL_TARGET=.[ai]"
 if defined INSTALL_DEV if defined NO_AI set "INSTALL_TARGET=.[dev]"
 if defined INSTALL_DEV if not defined NO_AI set "INSTALL_TARGET=.[ai,dev]"
-if exist ".env" for /f "usebackq tokens=1 delims=|" %%a in (`"%VENV_PY%" -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore'); d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('TORCH_CUDA_INDEX_URL', ''))"`) do set "TORCH_CUDA_INDEX_URL=%%a"
+if exist ".env" for /f "usebackq tokens=1 delims=|" %%a in (`%VENV_PY% -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore'); d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('TORCH_CUDA_INDEX_URL', ''))"`) do set "TORCH_CUDA_INDEX_URL=%%a"
 if not defined TORCH_CUDA_INDEX_URL set "TORCH_CUDA_INDEX_URL=https://download.pytorch.org/whl/cu124"
 if not defined NO_AI (
   set "HAS_GPU="
@@ -149,7 +149,7 @@ if not exist ".env" copy ".env.example" ".env" >nul
 if errorlevel 1 goto :fail
 set "SFX_COUNT=0"
 set "MUSIC_COUNT=0"
-for /f "usebackq tokens=1,2 delims=|" %%a in (`"%VENV_PY%" -c "from broll_factory.config import Settings; from broll_factory.db import AssetRepository; st=AssetRepository(Settings()).get_stats(); print(str(st.by_media_type.get('sfx', 0)) + '|' + str(st.by_media_type.get('music', 0)))"`) do (
+for /f "usebackq tokens=1,2 delims=|" %%a in (`%VENV_PY% -c "from broll_factory.config import Settings; from broll_factory.db import AssetRepository; st=AssetRepository(Settings()).get_stats(); print(str(st.by_media_type.get('sfx', 0)) + '|' + str(st.by_media_type.get('music', 0)))"`) do (
   set "SFX_COUNT=%%a"
   set "MUSIC_COUNT=%%b"
 )
@@ -174,7 +174,7 @@ set "VENV_EXE=.venv\Scripts\broll-factory.exe"
 set "VENV_PY=.venv\Scripts\python.exe"
 if not exist "%VENV_EXE%" goto :missing_exe
 set "INSTALLED_VERSION="
-for /f "usebackq delims=" %%v in (`"%VENV_PY%" -c "import broll_factory; print(getattr(broll_factory, '__version__', 'desconhecida'))" 2^>nul`) do set "INSTALLED_VERSION=%%v"
+for /f "usebackq delims=" %%v in (`%VENV_PY% -c "import broll_factory; print(getattr(broll_factory, '__version__', 'desconhecida'))" 2^>nul`) do set "INSTALLED_VERSION=%%v"
 if not defined INSTALLED_VERSION set "INSTALLED_VERSION=desconhecida"
 if not "%INSTALLED_VERSION%"=="%LAUNCHER_VERSION%" (
   echo ERRO: launcher v%LAUNCHER_VERSION% nao corresponde ao pacote instalado v%INSTALLED_VERSION%.
@@ -186,7 +186,7 @@ if not "%INSTALLED_VERSION%"=="%LAUNCHER_VERSION%" (
 echo Launcher v%LAUNCHER_VERSION% - pacote instalado v%INSTALLED_VERSION% - %CD%
 set "API_HOST=127.0.0.1"
 set "API_PORT=64011"
-if exist ".env" for /f "usebackq tokens=1,2 delims=|" %%a in (`"%VENV_PY%" -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore') if pathlib.Path('.env').exists() else ''; d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('API_HOST', '127.0.0.1') + '|' + d.get('API_PORT', '64011'))"`) do (
+if exist ".env" for /f "usebackq tokens=1,2 delims=|" %%a in (`%VENV_PY% -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore') if pathlib.Path('.env').exists() else ''; d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('API_HOST', '127.0.0.1') + '|' + d.get('API_PORT', '64011'))"`) do (
   set "API_HOST=%%a"
   set "API_PORT=%%b"
 )
@@ -283,7 +283,7 @@ goto :menu
 set "VENV_PY=.venv\Scripts\python.exe"
 set "API_HOST=127.0.0.1"
 set "API_PORT=64011"
-if exist ".env" if exist "%VENV_PY%" for /f "usebackq tokens=1,2 delims=|" %%a in (`"%VENV_PY%" -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore') if pathlib.Path('.env').exists() else ''; d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('API_HOST', '127.0.0.1') + '|' + d.get('API_PORT', '64011'))"`) do (
+if exist ".env" if exist "%VENV_PY%" for /f "usebackq tokens=1,2 delims=|" %%a in (`%VENV_PY% -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore') if pathlib.Path('.env').exists() else ''; d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('API_HOST', '127.0.0.1') + '|' + d.get('API_PORT', '64011'))"`) do (
   set "API_HOST=%%a"
   set "API_PORT=%%b"
 )
