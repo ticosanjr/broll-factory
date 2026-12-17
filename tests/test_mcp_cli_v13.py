@@ -1406,10 +1406,10 @@ def test_cli_extract_images_and_ingest_style_flags(
 def test_version_synchronized_and_static_assets_present() -> None:
     from broll_factory import __version__
 
-    assert __version__ == "0.13.0"
+    assert __version__ == "0.13.1"
     root = Path(__file__).resolve().parent.parent
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.13.0"' in pyproject
+    assert 'version = "0.13.1"' in pyproject
     static_dir = root / "src" / "broll_factory" / "api" / "static"
     for name in (
         "icons.js",
@@ -1424,5 +1424,5 @@ def test_version_synchronized_and_static_assets_present() -> None:
     ):
         assert (static_dir / name).exists()
     index_html = (static_dir / "index.html").read_text(encoding="utf-8")
-    assert "v0.13.0" in index_html
+    assert "v0.13.1" in index_html
     assert "api/static/*.js" in pyproject

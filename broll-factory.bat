@@ -13,6 +13,8 @@ if /I "%~1"=="update" goto :mode_update
 if /I "%~1"=="doctor" goto :mode_doctor
 if /I "%~1"=="mcp-config" goto :mode_mcp_config
 if /I "%~1"=="stats" goto :mode_stats
+if /I "%~1"=="stop" goto :mode_stop
+if /I "%~1"=="stop-server" goto :mode_stop
 if not "%~1"=="" goto :usage_error
 :menu
 set "CLI_MODE="
@@ -24,6 +26,7 @@ echo [4] Atualizar (yt-dlp + dependencias + pacote)
 echo [5] Diagnostico do Ambiente (doctor)
 echo [6] Gerar Configuracao MCP (JSON)
 echo [7] Estatisticas da Biblioteca (stats)
+echo [8] Parar servidor e liberar a porta
 echo [0] Sair
 set "CHOICE="
 set /p "CHOICE=Escolha: "
@@ -34,11 +37,12 @@ if "%CHOICE%"=="4" goto :mode_update
 if "%CHOICE%"=="5" goto :mode_doctor
 if "%CHOICE%"=="6" goto :mode_mcp_config
 if "%CHOICE%"=="7" goto :mode_stats
+if "%CHOICE%"=="8" goto :mode_stop
 if "%CHOICE%"=="0" exit /b 0
 echo Opcao invalida.
 goto :menu
 :usage_error
-echo Uso: broll-factory.bat [mcp install install-lite open update doctor mcp-config stats] 1>&2
+echo Uso: broll-factory.bat [mcp install install-lite open update doctor mcp-config stats stop] 1>&2
 exit /b 2
 :mode_mcp
 if not exist ".venv\Scripts\broll-factory.exe" (
@@ -177,6 +181,13 @@ set "BROWSER_HOST=%API_HOST%"
 if /I "%BROWSER_HOST%"=="0.0.0.0" set "BROWSER_HOST=127.0.0.1"
 if "%BROWSER_HOST%"=="::" set "BROWSER_HOST=127.0.0.1"
 set "URL=http://%BROWSER_HOST%:%API_PORT%"
+call :stop_server_on_port "%API_PORT%"
+if errorlevel 1 (
+  echo ERRO: nao foi possivel liberar a porta %API_PORT% para iniciar a versao atual.
+  pause
+  if defined CLI_MODE exit /b 1
+  goto :menu
+)
 "%VENV_PY%" -c "import urllib.request,sys; urllib.request.urlopen(sys.argv[1],timeout=1)" "%URL%/api/health" >nul 2>&1
 if not errorlevel 1 (
   echo broll-factory ja esta rodando em %URL%
@@ -240,6 +251,19 @@ set "RC=%errorlevel%"
 pause
 if defined CLI_MODE exit /b %RC%
 goto :menu
+:mode_stop
+set "VENV_PY=.venv\Scripts\python.exe"
+set "API_HOST=127.0.0.1"
+set "API_PORT=64011"
+if exist ".env" if exist "%VENV_PY%" for /f "usebackq tokens=1,2 delims=|" %%a in (`"%VENV_PY%" -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore') if pathlib.Path('.env').exists() else ''; d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('API_HOST', '127.0.0.1') + '|' + d.get('API_PORT', '64011'))"`) do (
+  set "API_HOST=%%a"
+  set "API_PORT=%%b"
+)
+call :stop_server_on_port "%API_PORT%"
+set "RC=%errorlevel%"
+pause
+if defined CLI_MODE exit /b %RC%
+goto :menu
 :missing_exe
 echo ERRO: broll-factory nao instalado. Escolha Instalar no menu.
 set "RC=1"
@@ -255,6 +279,41 @@ exit /b 1
 echo ERRO: uma etapa falhou. Veja as mensagens acima.
 pause
 exit /b 1
+:stop_server_on_port
+set "STOP_PORT=%~1"
+if not defined STOP_PORT set "STOP_PORT=64011"
+set "STOP_PIDS="
+for /f "usebackq delims=" %%p in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "(Get-NetTCPConnection -LocalPort %STOP_PORT% -State Listen -ErrorAction SilentlyContinue).OwningProcess" 2^>nul`) do (
+  if not "%%p"=="0" set "STOP_PIDS=!STOP_PIDS! %%p"
+)
+if not defined STOP_PIDS (
+  for /f "tokens=5" %%p in ('netstat -ano -p tcp ^| findstr /R /C:":%STOP_PORT% .*LISTENING"') do (
+    if not "%%p"=="0" set "STOP_PIDS=!STOP_PIDS! %%p"
+  )
+)
+if not defined STOP_PIDS (
+  echo Nenhum servidor ouvindo na porta %STOP_PORT%.
+  exit /b 0
+)
+for %%p in (%STOP_PIDS%) do (
+  echo Encerrando servidor PID %%p na porta %STOP_PORT%...
+  taskkill /PID %%p /T /F >nul 2>&1
+  if errorlevel 1 echo Aviso: taskkill retornou erro para o PID %%p.
+)
+set "STOP_WAIT=0"
+:stop_wait_port
+set /a STOP_WAIT+=1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Get-NetTCPConnection -LocalPort %STOP_PORT% -State Listen -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }" >nul 2>&1
+if not errorlevel 1 (
+  if !STOP_WAIT! LSS 10 (
+    timeout /t 1 /nobreak >nul
+    goto :stop_wait_port
+  )
+  echo ERRO: porta %STOP_PORT% continua em uso apos encerrar os processos.
+  exit /b 1
+)
+echo Porta %STOP_PORT% liberada.
+exit /b 0
 :detect_uv
 set "UV_BIN="
 where uv >nul 2>&1 && set "UV_BIN=uv"

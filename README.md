@@ -4,17 +4,19 @@ Plataforma local, custo 0, para construir, buscar e montar uma biblioteca de
 B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 (RTX 3060 com fallback CPU; também roda em Linux/macOS):
 
-- **Versão atual: `v0.13.0`** — arquitetura realinhada por classes de asset
+- **Versão atual: `v0.13.1`** — arquitetura realinhada por classes de asset
   (`video`, `image`, `sfx`, `music` e templates/overlays HTML), com **Curadoria**
   (antigo Inbox), **Collection** com Sublabels hierárquicas, conversão
   bidirecional **Imagem ↔ Vídeo** (`generate-broll` e `extract-images`),
-  rejeição com deleção automática e logs verbosos de curadoria (`curation`)
+  rejeição com deleção automática e logs verbosos de curadoria (`curation`);
+  launcher Windows `broll-factory.bat` com `stop`/menu `[8]` para encerrar
+  qualquer servidor que esteja ocupando a porta e iniciar sempre a versão atual
 - Quatro tipos de recurso separados (`video`, `image`, `sfx`, `music`) com
   auto-tagging determinístico (`infer_smart_tags`), reutilização de tags já
   existentes no banco por `media_type` (`match_existing_tags`) e taxonomia
   `ent:`, `tipo:`, `tema:`, `uso:`, `sfx:`, `music:`, `mood:`, `fmt:`,
   `orient:`, `src:`, `img:`, `vid:`
-- WebUI **v0.13.0** com 7 áreas (`Curadoria`, `Collection`, `Criação & Ingestão`,
+- WebUI **v0.13.1** com 7 áreas (`Curadoria`, `Collection`, `Criação & Ingestão`,
   `Entidades & YouTube`, `Roteiro & Sugestões`, `Preferências & Taxonomia` e
   `Diagnóstico & Logs`), biblioteca offline de ícones SVG (`icons.js`),
   componente unificado de card (`curation_ui.js`), tooltips/ajuda `?`
@@ -58,20 +60,31 @@ B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.12.0-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.13.1-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
 - Menu `[2]` Instalar Leve (sem PyTorch / IA)
+- Menu `[3]` Abrir Interface Web (UI)
+- Menu `[8]` Parar servidor e liberar a porta
 
 O instalador cria `.venv`, instala o pacote, o Chromium do Playwright, copia
 `.env.example` para `.env` (se não existir), roda `init` + `seed-sfx` +
 `seed-music` e o `doctor`. Alternativamente, os modos diretos funcionam por
 linha de comando: `broll-factory.bat install`, `install-lite`, `open`,
-`update`, `doctor`, `mcp-config` e `stats`. Todos os modos (exceto `mcp`,
-que é silencioso para clientes MCP) mantêm `pause` ao final quando abertos
-interativamente; no modo CLI o launcher encerra com o código de saída do
-comando (`CLI_MODE`).
+`update`, `doctor`, `mcp-config`, `stats` e `stop` (alias `stop-server`).
+Todos os modos (exceto `mcp`, que é silencioso para clientes MCP) mantêm
+`pause` ao final quando abertos interativamente; no modo CLI o launcher
+encerra com o código de saída do comando (`CLI_MODE`).
+
+O modo `open` (menu `[3]`) sempre executa a limpeza da porta configurada em
+`API_PORT` (padrão `64011`) antes de subir o servidor: identifica qualquer
+processo ouvindo nessa porta (via `Get-NetTCPConnection`, com fallback
+`netstat`), encerra a árvore com `taskkill /T /F`, aguarda a porta ficar livre
+e só então inicia a versão instalada atual — evitando que uma instância antiga
+(por exemplo, `v0.12.x`) continue servindo a UI antiga. O modo `stop`
+(ou menu `[8]`) executa apenas essa parada/liberação; se a porta continuar
+ocupada, o launcher reporta erro e orienta executar como administrador.
 
 Desde a `v0.6.2` o instalador/atualizador usa **`uv`** (cache e downloads
 paralelos mais rápidos) com **fallback automático para `pip`** quando o
@@ -150,7 +163,7 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
 
 ## API, UI e MCP
 
-- `broll-factory serve` sobe a API FastAPI + WebUI **v0.13.0** em 7 abas:
+- `broll-factory serve` sobe a API FastAPI + WebUI **v0.13.1** em 7 abas:
   **Curadoria** (antigo Inbox) com cards grandes, preview inline, edição rápida
   de título/tags/Labels, acordeão de detalhes, propagação de tags e rejeição
   com deleção automática; **Collection** somente com aprovados, busca livre,
@@ -209,7 +222,15 @@ ruff check . && mypy src tests && pytest -q
 python scripts/pack_repomix.py   # gera repomix-broll-factory-v<versão>.md
 ```
 
-Release atual: `v0.13.0` (arquitetura realinhada por classes de asset e
+Release atual: `v0.13.1` (correção do launcher Windows `broll-factory.bat`:
+novo modo `stop`/`stop-server` e item de menu `[8]` para encerrar qualquer
+servidor ouvindo na `API_PORT` e liberar a porta; o modo `open`/menu `[3]`
+agora para automaticamente a instância anterior antes de subir o servidor,
+evitando abrir a UI presa na versão antiga `v0.12.x`; descoberta de PID via
+`Get-NetTCPConnection -State Listen` com fallback `netstat -ano -p tcp`,
+encerramento com `taskkill /PID /T /F` e espera ativa até a porta ficar livre;
+instalador Windows atualizado para `0.13.1`).
+Antes (`v0.13.0`): arquitetura realinhada por classes de asset e
 evolução completa da WebUI/API/CLI/MCP: Labels com `parent_slug`/`full_path`,
 árvore recursiva com filtro `include_sublabels` e proteção anti-ciclo;
 extração de frames **Vídeo → Imagens** (`extract_frames_from_video`/

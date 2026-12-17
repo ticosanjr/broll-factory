@@ -50,8 +50,10 @@ def test_bat_dispatch_modes_present() -> None:
         "doctor",
         "mcp-config",
         "stats",
+        "stop",
     ]:
         assert f'if /I "%~1"=="{mode}" goto :mode_' in text
+    assert 'if /I "%~1"=="stop-server" goto :mode_stop' in text
     assert "goto :usage_error" in text
 
 
@@ -65,9 +67,11 @@ def test_bat_menu_items_present() -> None:
         "[5] Diagnostico do Ambiente (doctor)",
         "[6] Gerar Configuracao MCP (JSON)",
         "[7] Estatisticas da Biblioteca (stats)",
+        "[8] Parar servidor e liberar a porta",
         "[0] Sair",
     ]:
         assert item in text
+    assert 'if "%CHOICE%"=="8" goto :mode_stop' in text
 
 
 def test_mode_mcp_is_silent() -> None:
@@ -82,7 +86,7 @@ def test_mode_mcp_is_silent() -> None:
     assert "MCP_ARGS" in segment
     assert 'broll-factory.exe" mcp!MCP_ARGS!' in segment
     assert "exit /b %errorlevel%" in segment
-    assert "[mcp install install-lite open update doctor mcp-config stats]" in text
+    assert "[mcp install install-lite open update doctor mcp-config stats stop]" in text
 
 
 def test_install_lite_segment_skips_gpu_and_torch() -> None:
@@ -140,6 +144,10 @@ def test_open_mode_waits_on_health() -> None:
     assert 'set "BROWSER_HOST=%API_HOST%"' in segment
     assert 'set "BROWSER_HOST=127.0.0.1"' in segment
     assert 'set "URL=http://%BROWSER_HOST%:%API_PORT%"' in segment
+    assert 'call :stop_server_on_port "%API_PORT%"' in segment
+    assert segment.index('call :stop_server_on_port "%API_PORT%"') < segment.index(
+        'urlopen(sys.argv[1],timeout=1)'
+    )
 
 
 def test_stats_mode_present() -> None:
@@ -161,12 +169,39 @@ def test_cli_mode_pause_and_exit_preserved() -> None:
         "update": _segment(text, "\n:mode_update\n", "\n:mode_doctor\n"),
         "doctor": _segment(text, "\n:mode_doctor\n", "\n:mode_mcp_config\n"),
         "mcp_config": _segment(text, "\n:mode_mcp_config\n", "\n:mode_stats\n"),
-        "stats": _segment(text, "\n:mode_stats\n", "\n:missing_exe\n"),
+        "stats": _segment(text, "\n:mode_stats\n", "\n:mode_stop\n"),
+        "stop": _segment(text, "\n:mode_stop\n", "\n:missing_exe\n"),
         "missing_exe": _segment(text, "\n:missing_exe\n", "\n:no_python\n"),
     }
     for name, segment in segments.items():
         assert "pause" in segment, name
         assert "if defined CLI_MODE exit /b %RC%" in segment, name
+
+
+def test_stop_mode_stops_port_owner_and_waits_port_release() -> None:
+    _raw, text = _read()
+    stop_segment = _segment(text, "\n:mode_stop\n", "\n:missing_exe\n")
+    assert 'call :stop_server_on_port "%API_PORT%"' in stop_segment
+    assert 'set "RC=%errorlevel%"' in stop_segment
+    assert 'set "API_PORT=64011"' in stop_segment
+
+    helper = _segment(
+        text, "\n:stop_server_on_port\n", "\n:detect_uv\n"
+    )
+    assert 'set "STOP_PORT=%~1"' in helper
+    assert "Get-NetTCPConnection" in helper
+    assert "-State Listen" in helper
+    assert "netstat -ano -p tcp" in helper
+    assert "taskkill /PID %%p /T /F" in helper
+    assert "timeout /t 1 /nobreak" in helper
+    assert "STOP_WAIT" in helper
+    assert "Porta %STOP_PORT% liberada." in helper
+    assert "exit /b 0" in helper
+    assert "exit /b 1" in helper
+
+    open_segment = _segment(text, "\n:mode_open\n", "\n:mode_update\n")
+    assert 'call :stop_server_on_port "%API_PORT%"' in open_segment
+    assert "nao foi possivel liberar a porta" in open_segment
 
 
 def test_detect_uv_subroutine_and_perf_env() -> None:
