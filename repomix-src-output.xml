@@ -39558,8 +39558,8 @@ if __name__ == "__main__":
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-<!-- broll-factory WebUI v0.13.1 (design studio, 7 áreas, ícones SVG offline) -->
-<!-- Histórico de versões da UI: v0.11, v0.12, v0.13.0, v0.13.1 -->
+<!-- broll-factory WebUI v0.13.2 (design studio, 7 áreas, ícones SVG offline) -->
+<!-- Histórico de versões da UI: v0.11, v0.12, v0.13.0, v0.13.1, v0.13.2 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>broll-factory — Biblioteca de B-rolls & SFX</title>
@@ -39572,7 +39572,7 @@ if __name__ == "__main__":
     <div class="brand">
       <img src="/static/favicon.svg" class="brand-icon" alt="">
       <span class="brand-word">broll-factory</span>
-      <span class="brand-version">v0.13.1</span>
+      <span class="brand-version">v0.13.2</span>
     </div>
     <div class="status-line">
       <span id="api-status-dot" data-tooltip="Saúde da conexão com a API local (atualizado pela UI)"></span>
@@ -44674,7 +44674,7 @@ __all__ = [
 <file path="src/broll_factory/__init__.py">
 """broll-factory: biblioteca local de B-rolls com busca semântica."""
 
-__version__ = "0.13.1"
+__version__ = "0.13.2"
 
 __all__ = ["__version__"]
 </file>
@@ -44686,7 +44686,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "broll-factory"
-version = "0.13.1"
+version = "0.13.2"
 description = "Plataforma local custo 0 para biblioteca de B-rolls: SQLite + busca semântica SigLIP, motor HTML determinístico para vídeo, extratores yt-dlp/PySceneDetect, UI de aprovação, API FastAPI e servidor MCP"
 readme = "README.md"
 requires-python = ">=3.11"

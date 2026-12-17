@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -148,6 +149,19 @@ def test_open_mode_waits_on_health() -> None:
     assert segment.index('call :stop_server_on_port "%API_PORT%"') < segment.index(
         'urlopen(sys.argv[1],timeout=1)'
     )
+    # Diagnóstico/guarda de versão: nunca abrir pacote ou servidor antigo.
+    assert "INSTALLED_VERSION" in segment
+    assert "LAUNCHER_VERSION" in segment
+    assert "nao corresponde ao pacote instalado" in segment
+    assert "socket.socket()" in segment
+    assert "data.get('version','')" in segment
+    assert "servidor de versao diferente" in segment
+    assert segment.index("nao corresponde ao pacote instalado") < segment.index(
+        'call :stop_server_on_port "%API_PORT%"'
+    )
+    assert segment.index("socket.socket()") < segment.index(
+        "data.get('version','')"
+    )
 
 
 def test_stats_mode_present() -> None:
@@ -184,11 +198,14 @@ def test_stop_mode_stops_port_owner_and_waits_port_release() -> None:
     assert 'call :stop_server_on_port "%API_PORT%"' in stop_segment
     assert 'set "RC=%errorlevel%"' in stop_segment
     assert 'set "API_PORT=64011"' in stop_segment
+    assert 'set "BROWSER_HOST=%API_HOST%"' in stop_segment
 
     helper = _segment(
         text, "\n:stop_server_on_port\n", "\n:detect_uv\n"
     )
     assert 'set "STOP_PORT=%~1"' in helper
+    assert "scripts\\free_port.py" in helper
+    assert '--port %STOP_PORT% --host "%STOP_HOST%" --wait 10' in helper
     assert "Get-NetTCPConnection" in helper
     assert "-State Listen" in helper
     assert "netstat -ano -p tcp" in helper
@@ -202,6 +219,18 @@ def test_stop_mode_stops_port_owner_and_waits_port_release() -> None:
     open_segment = _segment(text, "\n:mode_open\n", "\n:mode_update\n")
     assert 'call :stop_server_on_port "%API_PORT%"' in open_segment
     assert "nao foi possivel liberar a porta" in open_segment
+
+
+def test_launcher_version_matches_project_and_free_port_script() -> None:
+    _raw, text = _read()
+    pyproject = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    version = str(pyproject["project"]["version"])
+    assert f'set "LAUNCHER_VERSION={version}"' in text
+    assert "==== broll-factory v%LAUNCHER_VERSION% ====" in text
+    assert "echo Pasta: %CD%" in text
+    assert (REPO_ROOT / "scripts" / "free_port.py").exists()
 
 
 def test_detect_uv_subroutine_and_perf_env() -> None:

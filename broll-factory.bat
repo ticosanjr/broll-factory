@@ -4,6 +4,7 @@ cd /d "%~dp0"
 set "UV_HTTP_TIMEOUT=120"
 set "PIP_DISABLE_PIP_VERSION_CHECK=1"
 set "PIP_NO_INPUT=1"
+set "LAUNCHER_VERSION=0.13.2"
 if not "%~1"=="" set "CLI_MODE=1"
 if /I "%~1"=="mcp" goto :mode_mcp
 if /I "%~1"=="install" goto :mode_install_full
@@ -18,7 +19,8 @@ if /I "%~1"=="stop-server" goto :mode_stop
 if not "%~1"=="" goto :usage_error
 :menu
 set "CLI_MODE="
-echo ==== broll-factory ====
+echo ==== broll-factory v%LAUNCHER_VERSION% ====
+echo Pasta: %CD%
 echo [1] Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
 echo [2] Instalar Leve (sem PyTorch / IA)
 echo [3] Abrir Interface Web (UI)
@@ -171,6 +173,17 @@ goto :menu
 set "VENV_EXE=.venv\Scripts\broll-factory.exe"
 set "VENV_PY=.venv\Scripts\python.exe"
 if not exist "%VENV_EXE%" goto :missing_exe
+set "INSTALLED_VERSION="
+for /f "usebackq delims=" %%v in (`"%VENV_PY%" -c "import broll_factory; print(getattr(broll_factory, '__version__', 'desconhecida'))" 2^>nul`) do set "INSTALLED_VERSION=%%v"
+if not defined INSTALLED_VERSION set "INSTALLED_VERSION=desconhecida"
+if not "%INSTALLED_VERSION%"=="%LAUNCHER_VERSION%" (
+  echo ERRO: launcher v%LAUNCHER_VERSION% nao corresponde ao pacote instalado v%INSTALLED_VERSION%.
+  echo Use a pasta extraida do release v%LAUNCHER_VERSION% e execute install ou update.
+  pause
+  if defined CLI_MODE exit /b 1
+  goto :menu
+)
+echo Launcher v%LAUNCHER_VERSION% - pacote instalado v%INSTALLED_VERSION% - %CD%
 set "API_HOST=127.0.0.1"
 set "API_PORT=64011"
 if exist ".env" for /f "usebackq tokens=1,2 delims=|" %%a in (`"%VENV_PY%" -c "import pathlib; txt=pathlib.Path('.env').read_text(encoding='utf-8',errors='ignore') if pathlib.Path('.env').exists() else ''; d={}; [d.__setitem__(k.strip(), v.split('#')[0].strip().strip(chr(34)).strip(chr(39)).strip()) for k, v in (l.split('=', 1) for l in txt.splitlines() if '=' in l and not l.strip().startswith('#'))]; print(d.get('API_HOST', '127.0.0.1') + '|' + d.get('API_PORT', '64011'))"`) do (
@@ -188,11 +201,26 @@ if errorlevel 1 (
   if defined CLI_MODE exit /b 1
   goto :menu
 )
-"%VENV_PY%" -c "import urllib.request,sys; urllib.request.urlopen(sys.argv[1],timeout=1)" "%URL%/api/health" >nul 2>&1
+"%VENV_PY%" -c "import socket,sys; s=socket.socket(); s.settimeout(0.5); rc=s.connect_ex((sys.argv[1], int(sys.argv[2]))); s.close(); sys.exit(1 if rc==0 else 0)" "%BROWSER_HOST%" "%API_PORT%" >nul 2>&1
+if errorlevel 1 (
+  echo ERRO: ainda existe um servidor ocupando a porta %API_PORT% apos a parada.
+  echo Execute broll-factory.bat stop como administrador e tente novamente.
+  pause
+  if defined CLI_MODE exit /b 1
+  goto :menu
+)
+"%VENV_PY%" -c "import json,urllib.request,sys; data=json.load(urllib.request.urlopen(sys.argv[1],timeout=1)); sys.exit(0 if str(data.get('version',''))==sys.argv[2] else 2)" "%URL%/api/health" "%LAUNCHER_VERSION%" >nul 2>&1
 if not errorlevel 1 (
-  echo broll-factory ja esta rodando em %URL%
+  echo broll-factory v%LAUNCHER_VERSION% ja esta rodando em %URL%
   start "" "%URL%"
   if defined CLI_MODE exit /b 0
+  goto :menu
+)
+if errorlevel 2 (
+  echo ERRO: existe um servidor de versao diferente respondendo em %URL%.
+  echo Encerre-o com broll-factory.bat stop ou como administrador.
+  pause
+  if defined CLI_MODE exit /b 1
   goto :menu
 )
 start "" /min "%VENV_PY%" -c "import sys,time,urllib.request,webbrowser; exec('for _ in range(20):\n try:\n  urllib.request.urlopen(sys.argv[1] + \"/api/health\",timeout=1)\n  webbrowser.open(sys.argv[1])\n  break\n except Exception:\n  time.sleep(1)\n')" "%URL%"
@@ -259,6 +287,9 @@ if exist ".env" if exist "%VENV_PY%" for /f "usebackq tokens=1,2 delims=|" %%a i
   set "API_HOST=%%a"
   set "API_PORT=%%b"
 )
+set "BROWSER_HOST=%API_HOST%"
+if /I "%BROWSER_HOST%"=="0.0.0.0" set "BROWSER_HOST=127.0.0.1"
+if "%BROWSER_HOST%"=="::" set "BROWSER_HOST=127.0.0.1"
 call :stop_server_on_port "%API_PORT%"
 set "RC=%errorlevel%"
 pause
@@ -282,6 +313,16 @@ exit /b 1
 :stop_server_on_port
 set "STOP_PORT=%~1"
 if not defined STOP_PORT set "STOP_PORT=64011"
+set "STOP_HOST=%BROWSER_HOST%"
+if not defined STOP_HOST set "STOP_HOST=127.0.0.1"
+set "STOP_SCRIPT=scripts\free_port.py"
+if exist "%VENV_PY%" if exist "%STOP_SCRIPT%" goto :stop_via_python
+goto :stop_via_shell
+:stop_via_python
+"%VENV_PY%" "%STOP_SCRIPT%" --port %STOP_PORT% --host "%STOP_HOST%" --wait 10
+if errorlevel 1 exit /b 1
+exit /b 0
+:stop_via_shell
 set "STOP_PIDS="
 for /f "usebackq delims=" %%p in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "(Get-NetTCPConnection -LocalPort %STOP_PORT% -State Listen -ErrorAction SilentlyContinue).OwningProcess" 2^>nul`) do (
   if not "%%p"=="0" set "STOP_PIDS=!STOP_PIDS! %%p"
