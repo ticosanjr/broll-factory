@@ -339,6 +339,10 @@ def test_webui_v12_e2e_full_flow(tmp_path: Path) -> None:
             assert page.locator(".gallery-card img.gallery-image").count() == 1
 
             # Gerar B-roll a partir da imagem aprovada, preservando o original.
+            image_card = page.locator(".gallery-card").first
+            details = image_card.locator("details.card-details")
+            if details.count() and not details.evaluate("node => node.open"):
+                details.locator("summary").click()
             generate_btn = page.locator(
                 ".gallery-card button", has_text="Gerar B-roll (Vídeo)"
             ).first

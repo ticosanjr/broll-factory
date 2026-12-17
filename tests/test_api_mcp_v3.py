@@ -202,7 +202,11 @@ def test_root_ui_has_sfx_tab(env: EnvTuple) -> None:
     _s, _r, _e, _p, client = env
     body = client.get("/").text
     assert "Efeitos Sonoros (SFX)" in body
-    assert "<audio" in body or "createElement(\"audio\")" in body
+    scripts = "\n".join(
+        client.get(f"/static/{name}").text
+        for name in ("app.js", "curation_ui.js", "ui_helpers.js")
+    )
+    assert "createElement(\"audio\")" in scripts
     assert "Gerar Pack SFX Inicial (8 efeitos)" in body
     assert "/api/upload/sfx" in body
     assert "sfx:whoosh" in body

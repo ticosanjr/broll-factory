@@ -59,6 +59,7 @@ from broll_factory.logging_utils import (
     LogEntry,
     LogLevel,
     configure_log_store,
+    log_event,
     redact_secrets,
 )
 from broll_factory.media.audio import SUPPORTED_AUDIO_EXTENSIONS
@@ -91,11 +92,13 @@ from broll_factory.pipeline.maintenance import (
 from broll_factory.pipeline.matcher import (
     MatchPlan,
     ScriptCue,
+    ScriptSuggestionReport,
     attach_music_tracks,
     attach_sfx_suggestions,
     group_cues_into_windows,
     match_cues,
     parse_srt,
+    suggest_assets_for_script,
 )
 from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.recipes import (
@@ -108,6 +111,7 @@ from broll_factory.render.cards import (
     CARD_REGISTRY,
     CardKind,
     get_card_catalog,
+    get_card_schema,
     render_card,
 )
 from broll_factory.render.cards import preview_card_png as preview_card_png_unified
@@ -128,6 +132,7 @@ from broll_factory.render.styles_config import (
     CardStyleConfig,
 )
 from broll_factory.render.templates_manager import (
+    inspect_html_template_schema,
     preview_managed_template_lorem,
     render_managed_template,
 )
@@ -183,6 +188,28 @@ _MEDIA_TYPE_FILTERS: frozenset[str] = frozenset(
 
 class TagsUpdate(BaseModel):
     tags: list[str] = Field(default_factory=list)
+
+
+class CopyTagsRequest(BaseModel):
+    source_asset_id: int
+    target_asset_ids: list[int] = Field(default_factory=list)
+    mode: Literal["merge", "replace"] = "merge"
+    include_labels: bool = False
+
+
+class ExtractImagesRequest(BaseModel):
+    count: int = 4
+    timestamps: list[float] | None = None
+    extra_tags: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
+    auto_approve: bool = False
+
+
+class ScriptSuggestRequest(BaseModel):
+    script_content: str
+    max_per_class: int = 3
+    min_score: float = 0.15
+    labels: list[str] = Field(default_factory=list)
 
 
 class SearchRequest(BaseModel):
@@ -267,6 +294,8 @@ class JobsIngestRequest(BaseModel):
     default_recipe: str | None = None
     url_recipes: dict[str, str] | None = None
     labels: list[str] = Field(default_factory=list)
+    style_variants: list[str] = Field(default_factory=list)
+    randomize_styles: bool = False
 
 
 class JobSliceRequest(BaseModel):
@@ -446,12 +475,14 @@ class LabelCreateRequest(BaseModel):
     color: str = "#4f8cff"
     description: str = ""
     slug: str | None = None
+    parent_slug: str | None = None
 
 
 class LabelUpdateRequest(BaseModel):
     name: str | None = None
     color: str | None = None
     description: str | None = None
+    parent_slug: str | None = None
 
 
 class AssetLabelsUpdate(BaseModel):
@@ -630,6 +661,30 @@ def _preview_lock_for(asset_id: int) -> threading.Lock:
 def _preview_proxy_path(settings: Settings, asset: AssetRecord) -> Path:
     thumb_dir = Path(settings.thumb_dir or (settings.data_dir / "thumbs"))
     return thumb_dir / f"preview_v2_{asset.id}_{asset.sha256[:12]}.mp4"
+
+
+def _asset_files_to_delete(settings: Settings, asset: AssetRecord) -> list[Path]:
+    """Lista master, thumbnail e proxies ``preview_v2_*`` do asset."""
+    thumb_dir = Path(settings.thumb_dir or (settings.data_dir / "thumbs"))
+    paths: list[Path] = [Path(asset.file_path)]
+    if asset.thumb_path is not None:
+        paths.append(Path(asset.thumb_path))
+    paths.append(_preview_proxy_path(settings, asset))
+    if thumb_dir.exists():
+        paths.extend(
+            sorted(thumb_dir.glob(f"preview_v2_{int(asset.id)}_*.mp4"))
+        )
+    return list(dict.fromkeys(paths))
+
+
+def _curation_details(asset: AssetRecord) -> dict[str, object]:
+    return {
+        "asset_id": int(asset.id),
+        "media_type": str(asset.media_type),
+        "title": str(asset.title),
+        "tags": list(asset.tags),
+        "labels": list(asset.labels),
+    }
 
 
 def _ensure_preview_proxy(
@@ -873,6 +928,18 @@ def create_app(
         )
         return cast(
             Callable[..., AssetRecord], fallback.generate_broll_from_image
+        )
+
+    def _extract_images_from_video_fn() -> Callable[..., list[AssetRecord]]:
+        fn = getattr(resolved_pipeline, "extract_images_from_video", None)
+        if callable(fn):
+            return cast(Callable[..., list[AssetRecord]], fn)
+        fallback = IngestPipeline(
+            resolved_settings, resolved_repo, resolved_embedder
+        )
+        return cast(
+            Callable[..., list[AssetRecord]],
+            fallback.extract_images_from_video,
         )
 
     def _get_template_or_404(slug: str) -> HtmlTemplateRecord:
@@ -1141,6 +1208,7 @@ def create_app(
         orientation: OrientationFilter = "any",
         min_duration_sec: float | None = None,
         max_duration_sec: float | None = None,
+        include_sublabels: bool = True,
     ) -> list[AssetRecord]:
         def _flatten(values: Sequence[str] | None) -> list[str]:
             parts: list[str] = []
@@ -1166,6 +1234,7 @@ def create_app(
                 orientation=orientation,
                 min_duration_sec=min_duration_sec,
                 max_duration_sec=max_duration_sec,
+                include_sublabels=include_sublabels,
             )
             assets = resolved_repo.list_assets(
                 status=status,
@@ -1181,6 +1250,7 @@ def create_app(
                 orientation=orientation,
                 min_duration_sec=min_duration_sec,
                 max_duration_sec=max_duration_sec,
+                include_sublabels=include_sublabels,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1190,41 +1260,166 @@ def create_app(
     @app.post("/api/assets/{asset_id}/approve", response_model=AssetRecord)
     async def approve_asset(asset_id: int) -> AssetRecord:
         try:
-            return resolved_repo.set_status(asset_id, "approved")
+            record = resolved_repo.set_status(asset_id, "approved")
         except AssetNotFoundError as exc:
             raise _not_found(asset_id) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        log_event(
+            "INFO",
+            "curation",
+            "asset_approved",
+            f"asset #{int(record.id)} aprovado",
+            details=_curation_details(record),
+        )
+        return record
 
     @app.post("/api/assets/{asset_id}/reject", response_model=AssetRecord)
-    async def reject_asset(asset_id: int, delete_file: bool = False) -> AssetRecord:
+    async def reject_asset(asset_id: int, delete_file: bool = True) -> AssetRecord:
         record = _get_asset_or_404(asset_id)
         if not delete_file:
             try:
-                return resolved_repo.set_status(asset_id, "rejected")
+                rejected = resolved_repo.set_status(asset_id, "rejected")
             except AssetNotFoundError as exc:
                 raise _not_found(asset_id) from exc
-        files = [record.file_path]
-        if record.thumb_path is not None:
-            files.append(record.thumb_path)
-        files.append(_preview_proxy_path(resolved_settings, record))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            log_event(
+                "INFO",
+                "curation",
+                "asset_rejected",
+                f"asset #{asset_id} rejeitado",
+                details={
+                    **_curation_details(rejected),
+                    "deleted_files": False,
+                },
+            )
+            return rejected
+        files = _asset_files_to_delete(resolved_settings, record)
         resolved_repo.delete_asset(asset_id)
         for path in files:
             with contextlib.suppress(OSError):
                 Path(path).unlink(missing_ok=True)
+        log_event(
+            "INFO",
+            "curation",
+            "asset_rejected_deleted",
+            f"asset #{asset_id} rejeitado e arquivos removidos",
+            details={
+                "asset_id": int(record.id),
+                "media_type": str(record.media_type),
+                "title": str(record.title),
+                "deleted_files": True,
+            },
+        )
         return record.model_copy(update={"status": "rejected"})
+
+    @app.post("/api/assets/copy-tags")
+    async def copy_tags_between_assets_endpoint(
+        body: CopyTagsRequest,
+    ) -> dict[str, object]:
+        if not body.target_asset_ids:
+            raise HTTPException(
+                status_code=400, detail="target_asset_ids não pode ser vazio"
+            )
+        if resolved_repo.get_asset(int(body.source_asset_id)) is None:
+            raise _not_found(int(body.source_asset_id))
+        try:
+            updated = resolved_repo.copy_tags_between_assets(
+                int(body.source_asset_id),
+                list(body.target_asset_ids),
+                mode=body.mode,
+                include_labels=bool(body.include_labels),
+            )
+        except AssetNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            detail = str(exc)
+            status_code = 404 if "não encontrado" in detail else 400
+            raise HTTPException(status_code=status_code, detail=detail) from exc
+        updated_ids = [int(record.id) for record in updated]
+        log_event(
+            "INFO",
+            "curation",
+            "asset_tags_copied",
+            (
+                f"tags copiadas do asset #{body.source_asset_id} "
+                f"para {len(updated_ids)} asset(s)"
+            ),
+            details={
+                "source_asset_id": int(body.source_asset_id),
+                "target_asset_ids": updated_ids,
+                "mode": body.mode,
+                "include_labels": bool(body.include_labels),
+                "updated_ids": updated_ids,
+            },
+        )
+        return {"updated": updated, "mode": body.mode}
+
+    @app.post(
+        "/api/assets/{asset_id}/extract-images",
+        status_code=201,
+        response_model=list[AssetRecord],
+    )
+    async def extract_images_endpoint(
+        asset_id: int,
+        body: ExtractImagesRequest | None = None,
+    ) -> list[AssetRecord]:
+        request = body or ExtractImagesRequest()
+        record = _get_asset_or_404(asset_id)
+        if record.media_type != "video":
+            raise HTTPException(
+                status_code=400,
+                detail="extract-images exige um asset de vídeo",
+            )
+        if not (1 <= int(request.count) <= 20):
+            raise HTTPException(
+                status_code=400,
+                detail="count deve estar entre 1 e 20",
+            )
+        validated_tags = _validate_extra_tags(request.extra_tags)
+        cleaned_labels = _clean_labels(request.labels)
+        extract_fn = _extract_images_from_video_fn()
+        try:
+            return await asyncio.to_thread(
+                extract_fn,
+                asset_id,
+                count=int(request.count),
+                timestamps=request.timestamps,
+                extra_tags=validated_tags,
+                labels=cleaned_labels,
+                auto_approve=bool(request.auto_approve),
+            )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            detail = str(exc)
+            status_code = 404 if "não encontrado" in detail else 400
+            raise HTTPException(status_code=status_code, detail=detail) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.put("/api/assets/{asset_id}/tags", response_model=AssetRecord)
     async def replace_asset_tags(asset_id: int, body: TagsUpdate) -> AssetRecord:
         coerced_tags = _coerce_tags(body.tags)
         try:
-            return resolved_repo.replace_tags(asset_id, coerced_tags)
+            updated = resolved_repo.replace_tags(asset_id, coerced_tags)
         except AssetNotFoundError as exc:
             raise _not_found(asset_id) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except DuplicateAssetError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        log_event(
+            "INFO",
+            "curation",
+            "asset_tags_updated",
+            f"tags do asset #{asset_id} atualizadas",
+            details=_curation_details(updated),
+        )
+        return updated
 
     @app.post("/api/assets/{asset_id}/mark-used", response_model=AssetRecord)
     async def mark_asset_used(asset_id: int) -> AssetRecord:
@@ -1470,12 +1665,15 @@ def create_app(
     @app.post("/api/jobs/ingest", status_code=202, response_model=JobRecord)
     async def submit_ingest_job(body: JobsIngestRequest) -> JobRecord:
         submit_fn = resolved_job_manager.submit_ingest_urls
-        parameters = inspect.signature(submit_fn).parameters.values()
-        accepts_labels = any(
-            parameter.name == "labels"
-            or parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters
-        )
+        parameters = list(inspect.signature(submit_fn).parameters.values())
+
+        def _accepts(name: str) -> bool:
+            return any(
+                parameter.name == name
+                or parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters
+            )
+
         submit_kwargs: dict[str, object] = {
             "extra_tags": list(body.extra_tags),
             "alpha": bool(body.alpha),
@@ -1489,8 +1687,12 @@ def create_app(
             "default_recipe": body.default_recipe,
             "url_recipes": body.url_recipes,
         }
-        if accepts_labels:
+        if _accepts("labels"):
             submit_kwargs["labels"] = list(body.labels)
+        if _accepts("style_variants"):
+            submit_kwargs["style_variants"] = list(body.style_variants)
+        if _accepts("randomize_styles"):
+            submit_kwargs["randomize_styles"] = bool(body.randomize_styles)
         try:
             return cast(
                 JobRecord,
@@ -2012,6 +2214,32 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post(
+        "/api/script/suggest-assets", response_model=ScriptSuggestionReport
+    )
+    async def suggest_script_assets(
+        body: ScriptSuggestRequest,
+    ) -> ScriptSuggestionReport:
+        if not str(body.script_content or "").strip():
+            raise HTTPException(
+                status_code=400, detail="script_content não pode ser vazio"
+            )
+
+        def _run_suggest() -> ScriptSuggestionReport:
+            return suggest_assets_for_script(
+                body.script_content,
+                resolved_repo,
+                resolved_engine,
+                max_per_class=int(body.max_per_class),
+                min_score=float(body.min_score),
+                labels=list(body.labels) or None,
+            )
+
+        try:
+            return await asyncio.to_thread(_run_suggest)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/preview/tweet")
     async def preview_tweet(body: TweetCardPayload) -> Response:
         try:
@@ -2243,6 +2471,14 @@ def create_app(
             for record in resolved_repo.list_card_presets()
         }
         return get_card_catalog(custom)
+
+    @app.get("/api/cards/{kind}/schema")
+    async def card_schema_endpoint(kind: str) -> dict[str, object]:
+        if kind not in CARD_REGISTRY:
+            raise HTTPException(
+                status_code=404, detail=f"kind de card desconhecido: {kind!r}"
+            )
+        return get_card_schema(kind)
 
     @app.post("/api/cards/preview")
     async def cards_preview(body: CardPreviewRequest) -> Response:
@@ -2691,6 +2927,7 @@ def create_app(
                 color=body.color,
                 description=body.description,
                 slug=body.slug,
+                parent_slug=body.parent_slug,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2712,6 +2949,14 @@ def create_app(
                 status_code=404, detail=f"label não encontrada: {slug}"
             )
         try:
+            if "parent_slug" in body.model_fields_set:
+                return resolved_repo.update_label(
+                    slug,
+                    name=body.name,
+                    color=body.color,
+                    description=body.description,
+                    parent_slug=body.parent_slug,
+                )
             return resolved_repo.update_label(
                 slug,
                 name=body.name,
@@ -2735,11 +2980,19 @@ def create_app(
         asset_id: int, body: AssetLabelsUpdate
     ) -> AssetRecord:
         try:
-            return resolved_repo.set_asset_labels(asset_id, body.labels)
+            updated = resolved_repo.set_asset_labels(asset_id, body.labels)
         except AssetNotFoundError as exc:
             raise _not_found(asset_id) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        log_event(
+            "INFO",
+            "curation",
+            "asset_labels_updated",
+            f"labels do asset #{asset_id} atualizadas",
+            details=_curation_details(updated),
+        )
+        return updated
 
     @app.post("/api/assets/batch-labels", response_model=BatchUpdateResult)
     async def batch_labels(body: BatchLabelsRequest) -> BatchUpdateResult:
@@ -2931,6 +3184,55 @@ def create_app(
     @app.get("/api/templates", response_model=list[HtmlTemplateRecord])
     async def list_templates_endpoint() -> list[HtmlTemplateRecord]:
         return [*_builtin_html_templates(), *resolved_repo.list_html_templates()]
+
+    @app.get("/api/templates/catalog")
+    async def templates_catalog_endpoint() -> dict[str, object]:
+        cards: list[dict[str, object]] = []
+        for kind, info in CARD_REGISTRY.items():
+            schema = get_card_schema(kind)
+            cards.append(
+                {
+                    "id": kind,
+                    "slug": kind,
+                    "kind": kind,
+                    "label": info.label,
+                    "name": info.label,
+                    "description": info.description,
+                    "schema": schema,
+                    "supports": schema["supports"],
+                }
+            )
+        html_templates: list[dict[str, object]] = []
+        for template_record in [
+            *_builtin_html_templates(),
+            *resolved_repo.list_html_templates(),
+        ]:
+            schema = inspect_html_template_schema(template_record)
+            html_templates.append(
+                {
+                    "id": template_record.slug,
+                    "slug": template_record.slug,
+                    "label": template_record.name,
+                    "name": template_record.name,
+                    "description": template_record.description,
+                    "schema": schema,
+                    "supports": schema["supports"],
+                }
+            )
+        return {"cards": cards, "html_templates": html_templates}
+
+    @app.get("/api/templates/{slug}/schema")
+    async def template_schema_endpoint(slug: str) -> dict[str, object]:
+        template_record = _get_template_or_404(slug)
+        try:
+            return inspect_html_template_schema(template_record)
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"arquivo do template não encontrado: {exc}",
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @app.get("/api/templates/{slug}")
     async def get_template_endpoint(slug: str) -> dict[str, object]:
@@ -3320,7 +3622,9 @@ __all__ = [
     "BatchStatusResult",
     "BatchTagsRequest",
     "BatchTagsResult",
+    "CopyTagsRequest",
     "ExportFcpxmlRequest",
+    "ExtractImagesRequest",
     "ExtractNewsMetaRequest",
     "GenerateBrollRequest",
     "HtmlTemplateCreateRequest",
@@ -3347,6 +3651,7 @@ __all__ = [
     "CardPreviewRequest",
     "ManualTweetRequest",
     "MatchScriptRequest",
+    "ScriptSuggestRequest",
     "SearchRequest",
     "SfxFolderRequest",
     "SfxSearchRequest",

@@ -14,8 +14,10 @@
     ingestRecipes: [],
     ingestDefaultRecipe: "",
     ingestLabels: [],
+    styleVariants: [],
     linkRecipes: {},
     lastPlan: null,
+    lastSuggestionReport: null,
     systemLoaded: false
   };
   var ingestLabelsPickerInstance = null;
@@ -66,16 +68,30 @@
       UI.loadLabels().then(function (labels) {
         state.labels = Array.isArray(labels) ? labels : [];
         renderGalleryLabelsBar();
+        renderLabelParentSelect();
         renderLabelsManager();
       }).catch(function () {});
       loadGalleryTagSuggestions();
-      loadTagsManager(true);
       loadGallery(0).catch(function (e) { toast(e.message); });
     }
+    if (name === "preferences") {
+      UI.loadLabels().then(function (labels) {
+        state.labels = Array.isArray(labels) ? labels : [];
+        renderGalleryLabelsBar();
+        renderLabelParentSelect();
+        renderLabelsManager();
+      }).catch(function () {});
+      loadTagsManager(true);
+      loadPreferencesWallpapers(false).catch(function () {});
+    }
     if (name === "ingest") { loadIngestRecipes(); }
-    if (name === "system" && !state.systemLoaded) {
-      state.systemLoaded = true;
-      loadSystem().catch(function (e) { toast(e.message); });
+    if (name === "system") {
+      if (!state.systemLoaded) {
+        state.systemLoaded = true;
+        loadSystem().catch(function (e) { toast(e.message); });
+      } else {
+        loadLogs().catch(function (e) { toast(e.message); });
+      }
     }
   }
 
@@ -248,15 +264,16 @@
     if (!asset || asset._removing || asset._exiting) { return; }
     var cardNode = queueEl.querySelector('.card[data-asset-id="' + asset.id + '"]');
     if (cardNode && cardNode.dataset.exiting === "1") { return; }
+    var shouldDelete = deleteFile !== false;
     asset._removing = true;
     try {
-      await act(asset.id, "reject", deleteFile ? "?delete_file=true" : "");
+      await act(asset.id, "reject", shouldDelete ? "?delete_file=true" : "");
     } catch (error) {
       asset._removing = false;
       throw error;
     }
     removeActive(asset, "reject");
-    toast(deleteFile ? "Asset rejeitado e apagado." : "Asset rejeitado.", "success");
+    toast(shouldDelete ? "Asset rejeitado e apagado." : "Asset rejeitado.", "success");
     UI.refreshBadges();
   }
 
@@ -534,166 +551,73 @@
     return editBox;
   }
 
+  function queueSelectedIds() {
+    if (!queueEl) { return []; }
+    return Array.from(queueEl.querySelectorAll(".batch-select:checked")).map(
+      function (input) { return Number(input.value); }
+    );
+  }
+
+  function queueNextAssetId(assetId) {
+    for (var i = 0; i < state.assets.length; i += 1) {
+      if (String(state.assets[i].id) === String(assetId)) {
+        var next = state.assets[i + 1];
+        return next ? next.id : null;
+      }
+    }
+    return null;
+  }
+
+  function applyCopiedRecordsToState(result) {
+    var updated = result && Array.isArray(result.updated) ? result.updated : [];
+    updated.forEach(function (record) {
+      var target = null;
+      state.assets.forEach(function (item) {
+        if (String(item.id) === String(record.id)) { target = item; }
+      });
+      if (!target) { return; }
+      if (Array.isArray(record.tags)) { target.tags = record.tags; }
+      if (Array.isArray(record.labels)) { target.labels = record.labels; }
+      if (typeof record.title === "string") { target.title = record.title; }
+      if (typeof record.description === "string") {
+        target.description = record.description;
+      }
+      if (record.source_url !== undefined) { target.source_url = record.source_url; }
+    });
+  }
+
   function cardFor(asset, index) {
-    var card = el("article", "card" + (index === state.activeIndex ? " active" : ""));
-    card.dataset.assetId = String(asset.id);
-
-    if (asset.media_type === "sfx" || asset.media_type === "music") {
-      var wrap = el("div", null);
-      var wave = el("img", "waveform");
-      wave.src = mediaUrl("thumbs", asset.id);
-      wave.alt = "Waveform";
-      wave.addEventListener("click", function () {
-        var preview = $("sfx-preview-audio");
-        if (preview) {
-          preview.src = mediaUrl("media", asset.id);
-          var p = preview.play();
-          if (p && p.catch) { p.catch(function () {}); }
+    var Curation = window.__BrollCuration;
+    if (!Curation || typeof Curation.createAssetCard !== "function") {
+      var fallback = el("article", "card", "#" + asset.id + " " + (asset.title || ""));
+      fallback.dataset.assetId = String(asset.id);
+      return fallback;
+    }
+    var card = Curation.createAssetCard(asset, {
+      mode: "curation",
+      active: index === state.activeIndex,
+      labels: state.labels || [],
+      getNextAssetId: queueNextAssetId,
+      getSelectedAssetIds: queueSelectedIds,
+      onSelectionChange: refreshInboxSelectedCount,
+      onApprove: function (target) { return approve(target); },
+      onReject: function (target) { return reject(target, true); },
+      onUpdated: function () {
+        var current = activeAsset();
+        if (current && String(current.id) === String(asset.id)) {
+          renderInspector(asset);
         }
-      });
-      wrap.appendChild(wave);
-      var audio = document.createElement("audio");
-      audio.controls = true;
-      audio.preload = "metadata";
-      audio.src = mediaUrl("media", asset.id);
-      wrap.appendChild(audio);
-      card.appendChild(wrap);
-    } else if (asset.media_type === "image") {
-      var imageEl = document.createElement("img");
-      imageEl.className = "card-image";
-      imageEl.src = mediaUrl("media", asset.id);
-      imageEl.alt = asset.title || "Imagem";
-      imageEl.addEventListener("click", function (event) {
-        event.stopPropagation();
-        setActive(index);
-        imageEl.classList.toggle("zoomed");
-      });
-      card.appendChild(imageEl);
-    } else {
-      var video = document.createElement("video");
-      video.controls = true;
-      video.preload = "metadata";
-      video.muted = true;
-      video.loop = true;
-      video.playsInline = true;
-      video.setAttribute("muted", "");
-      video.setAttribute("playsinline", "");
-      if (asset.thumb_path) { video.poster = mediaUrl("thumbs", asset.id); }
-      attachVideoErrorFallback(card, video);
-      video.src = mediaUrl("media", asset.id, { web_preview: "1" });
-      card.addEventListener("mouseleave", function () { video.pause(); });
-      card.addEventListener("focusin", function (event) {
-        setActive(index);
-        var tag = event.target && event.target.tagName ? event.target.tagName : "";
-        if (["INPUT", "TEXTAREA", "SELECT"].indexOf(tag) === -1) {
-          playCardMedia(card);
-        }
-      });
-      card.appendChild(video);
-      var videoStatus = el("div", "muted video-preview-status", "carregando preview…");
-      video.addEventListener("loadedmetadata", function () { videoStatus.hidden = true; });
-      video.addEventListener("loadeddata", function () { videoStatus.hidden = true; });
-      video.addEventListener("error", function () { videoStatus.hidden = true; });
-      card.appendChild(videoStatus);
-    }
-    card.addEventListener("mouseenter", function () {
-      setActive(index);
-      if (
-        asset.media_type !== "sfx" &&
-        asset.media_type !== "music" &&
-        asset.media_type !== "image"
-      ) {
-        playCardMedia(card);
+      },
+      onCopied: function (result) {
+        applyCopiedRecordsToState(result);
+        renderQueue();
+      },
+      onChanged: function () {
+        return loadQueuePreservingSelection().catch(function () {});
       }
     });
-    card.addEventListener("click", function (event) {
-      var tag = event.target && event.target.tagName ? event.target.tagName : "";
-      if (
-        ["INPUT", "BUTTON", "A", "AUDIO", "VIDEO", "TEXTAREA", "SELECT"].indexOf(tag) !== -1
-      ) {
-        setActive(index);
-        return;
-      }
-      setActive(index);
-    });
-
-    var meta = el("div", "meta");
-    var titleNode = el("div", "title", cardTitleText(asset));
-    meta.appendChild(titleNode);
-    var descriptionNode = el("div", "description", asset.description || "");
-    descriptionNode.hidden = !asset.description;
-    meta.appendChild(descriptionNode);
-    addBadges(meta, asset);
-    if (
-      asset.has_alpha &&
-      String(asset.file_path || "").toLowerCase().endsWith(".mov")
-    ) {
-      meta.appendChild(el("span", "badge alpha-master-badge", "ALPHA (master .mov)"));
-    }
-    if (asset.source_url) {
-      var sourceLine = el("div", "source-link-line");
-      sourceLine.appendChild(el("span", "muted", "Origem: "));
-      var sourceUrl = String(asset.source_url);
-      if (/^https?:\/\//i.test(sourceUrl)) {
-        var sourceLink = document.createElement("a");
-        sourceLink.className = "source-link";
-        sourceLink.href = sourceUrl;
-        sourceLink.target = "_blank";
-        sourceLink.rel = "noopener";
-        sourceLink.textContent = sourceUrl;
-        sourceLine.appendChild(sourceLink);
-      } else {
-        sourceLine.appendChild(el("span", "source-link", sourceUrl));
-      }
-      meta.appendChild(sourceLine);
-    }
-    meta.appendChild(createInlineEditBox(asset, card, titleNode, descriptionNode));
-    card.appendChild(meta);
-
-    var actions = el("div", "actions");
-    var selectBox = document.createElement("input");
-    selectBox.type = "checkbox";
-    selectBox.className = "batch-select";
-    selectBox.value = String(asset.id);
-    selectBox.setAttribute("aria-label", "Selecionar para lote");
-    selectBox.addEventListener("change", refreshInboxSelectedCount);
-    actions.appendChild(selectBox);
-
-    if (asset.media_type === "video") {
-      var previewBtn = el("button", "secondary", "Visualizar (P)");
-      previewBtn.type = "button";
-      previewBtn.addEventListener("click", function (event) {
-        event.stopPropagation();
-        openAssetPreview(asset);
-      });
-      actions.appendChild(previewBtn);
-    }
-    if (asset.media_type === "image") {
-      actions.appendChild(UI.createGenerateBrollButton(asset, {}));
-    }
-
-    var approveBtn = el("button", null, "Aprovar (A)");
-    approveBtn.type = "button";
-    approveBtn.addEventListener("click", function () { approve(asset).catch(function (e) { toast(e.message); }); });
-    var rejectBtn = el("button", "danger", "Rejeitar (D)");
-    rejectBtn.type = "button";
-    rejectBtn.addEventListener("click", function () { reject(asset, false).catch(function (e) { toast(e.message); }); });
-    var deleteBtn = el("button", "secondary", "Rejeitar e apagar");
-    deleteBtn.type = "button";
-    deleteBtn.addEventListener("click", async function () {
-      var confirmed = await UI.confirmDialog({
-        title: "Rejeitar e apagar",
-        message: "Rejeitar o asset #" + asset.id + " e apagar os arquivos do disco?",
-        confirmLabel: "Apagar",
-        danger: true,
-      });
-      if (!confirmed) { return; }
-      reject(asset, true).catch(function (e) { toast(e.message, "error"); });
-    });
-    actions.appendChild(approveBtn);
-    actions.appendChild(rejectBtn);
-    actions.appendChild(deleteBtn);
-    card.appendChild(actions);
+    card.addEventListener("mouseenter", function () { setActive(index); });
+    card.addEventListener("click", function () { setActive(index); });
     return card;
   }
 
@@ -701,8 +625,8 @@
     queueEl.replaceChildren();
     if (!state.assets.length) {
       var emptyBox = el("div", "empty");
-      emptyBox.appendChild(el("div", null, "Inbox vazio. Ingira URLs na aba Ingestão & Criação."));
-      var gotoIngestBtn = el("button", null, "Ir para Ingestão & Criação");
+      emptyBox.appendChild(el("div", null, "Curadoria vazia. Ingira URLs na aba Criação & Ingestão."));
+      var gotoIngestBtn = el("button", null, "Ir para Criação & Ingestão");
       gotoIngestBtn.type = "button";
       gotoIngestBtn.addEventListener("click", function () { activateTab("ingest"); });
       emptyBox.appendChild(gotoIngestBtn);
@@ -1015,6 +939,150 @@
       });
       bar.appendChild(pill);
     });
+    renderIngestStyleVariantControls();
+  }
+
+  function setupIngestMultiStyleControls() {
+    var bar = $("ingest-recipe-bar");
+    if (!bar || !bar.parentNode || $("ingest-multi-style-row")) { return; }
+    var row = el("div", "row ingest-multi-style-row");
+    row.id = "ingest-multi-style-row";
+    row.appendChild(
+      el("span", "muted", "Estilos múltiplos por URL (style_variants):")
+    );
+    var select = document.createElement("select");
+    select.id = "ingest-style-variants";
+    select.multiple = true;
+    select.size = 4;
+    select.setAttribute(
+      "data-tooltip",
+      "Selecione 2 ou mais estilos/receitas para gerar variações de cada URL"
+    );
+    select.addEventListener("change", function () {
+      state.styleVariants = Array.from(select.selectedOptions || []).map(
+        function (option) { return option.value; }
+      );
+      syncIngestStyleVariantControls();
+    });
+    row.appendChild(select);
+    var checksBox = el("div", "ingest-style-variant-checks");
+    checksBox.id = "ingest-style-variant-checks";
+    row.appendChild(checksBox);
+    var randomLabel = document.createElement("label");
+    randomLabel.className = "check";
+    randomLabel.setAttribute(
+      "data-tooltip",
+      "Aplica randomize_site_config por URL com seed determinística"
+    );
+    var randomCheck = document.createElement("input");
+    randomCheck.type = "checkbox";
+    randomCheck.id = "ingest-randomize-styles";
+    randomLabel.appendChild(randomCheck);
+    randomLabel.appendChild(
+      document.createTextNode(" Aleatorizar estilos por recurso")
+    );
+    row.appendChild(randomLabel);
+    var randomBtn = document.createElement("button");
+    randomBtn.type = "button";
+    randomBtn.id = "ingest-randomize-btn";
+    randomBtn.className = "secondary";
+    randomBtn.setAttribute("aria-pressed", "false");
+    randomBtn.setAttribute(
+      "data-tooltip",
+      "Ativa/desativa a aleatorização de estilos por recurso no lote"
+    );
+    if (window.__BrollIcons && typeof window.__BrollIcons.svg === "function") {
+      randomBtn.appendChild(window.__BrollIcons.svg("dice", 15));
+    }
+    randomBtn.appendChild(document.createTextNode(" Estilo Aleatório"));
+    function syncRandomUi() {
+      randomBtn.setAttribute(
+        "aria-pressed",
+        randomCheck.checked ? "true" : "false"
+      );
+    }
+    randomCheck.addEventListener("change", syncRandomUi);
+    randomBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      randomCheck.checked = !randomCheck.checked;
+      syncRandomUi();
+      toast(
+        randomCheck.checked
+          ? "Aleatorização de estilos ativada por recurso."
+          : "Aleatorização de estilos desativada.",
+        "info"
+      );
+    });
+    row.appendChild(randomBtn);
+    bar.parentNode.insertBefore(row, bar.nextSibling);
+    renderIngestStyleVariantControls();
+  }
+
+  function syncIngestStyleVariantControls() {
+    var select = $("ingest-style-variants");
+    if (select) {
+      Array.prototype.forEach.call(select.options, function (option) {
+        option.selected = state.styleVariants.indexOf(option.value) !== -1;
+      });
+    }
+    var checks = document.querySelectorAll(
+      "#ingest-style-variant-checks .style-variant-checkbox"
+    );
+    Array.prototype.forEach.call(checks, function (checkbox) {
+      checkbox.checked = state.styleVariants.indexOf(String(checkbox.value)) !== -1;
+    });
+  }
+
+  function renderIngestStyleVariantControls() {
+    var select = $("ingest-style-variants");
+    var checksBox = $("ingest-style-variant-checks");
+    if (!select || !checksBox) { return; }
+    var recipes = state.ingestRecipes || [];
+    var validSlugs = {};
+    select.replaceChildren();
+    checksBox.replaceChildren();
+    recipes.forEach(function (recipe) {
+      var slug = String(recipe && recipe.slug ? recipe.slug : "");
+      if (!slug) { return; }
+      validSlugs[slug] = true;
+      var name = String(recipe.name || slug);
+      var option = document.createElement("option");
+      option.value = slug;
+      option.textContent = name;
+      option.selected = state.styleVariants.indexOf(slug) !== -1;
+      select.appendChild(option);
+      var label = document.createElement("label");
+      label.className = "check style-variant-item";
+      label.setAttribute("data-tooltip", String(recipe.description || name));
+      var checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.id = "ingest-style-variant-" + slug;
+      checkbox.className = "style-variant-checkbox";
+      checkbox.value = slug;
+      checkbox.setAttribute("data-recipe-slug", slug);
+      checkbox.setAttribute("data-style-variant", slug);
+      checkbox.setAttribute("aria-label", "Estilo " + name);
+      checkbox.checked = state.styleVariants.indexOf(slug) !== -1;
+      checkbox.addEventListener("change", function () {
+        var current = (state.styleVariants || []).slice();
+        var index = current.indexOf(slug);
+        if (checkbox.checked && index === -1) {
+          current.push(slug);
+        } else if (!checkbox.checked && index !== -1) {
+          current.splice(index, 1);
+        }
+        state.styleVariants = current;
+        syncIngestStyleVariantControls();
+      });
+      label.appendChild(checkbox);
+      label.appendChild(document.createTextNode(" " + name));
+      checksBox.appendChild(label);
+    });
+    state.styleVariants = (state.styleVariants || []).filter(function (slug) {
+      return Boolean(validSlugs[slug]);
+    });
+    syncIngestStyleVariantControls();
   }
 
   function setIngestControlValue(id, value) {
@@ -1195,6 +1263,7 @@
         var saved = await response.json();
         if (fileInput) { fileInput.value = ""; }
         if (UI.loadWallpapers) { await UI.loadWallpapers(true); }
+        await loadPreferencesWallpapers(false);
         var modeSelect = $("ingest-wallpaper-mode");
         if (modeSelect) { modeSelect.value = "image"; }
         var imageSelect = $("ingest-wallpaper-image");
@@ -1292,6 +1361,10 @@
       ) {
         selectedLabels = ingestLabelsPickerInstance.getSelected();
       }
+      var styleVariants = (state.styleVariants || []).slice();
+      var randomizeStyles = Boolean(
+        $("ingest-randomize-styles") && $("ingest-randomize-styles").checked
+      );
       UI.withLoading(ingestBtn, async function () {
         try {
           var response = await apiFetch("/api/jobs/ingest", {
@@ -1313,6 +1386,8 @@
               default_recipe: state.ingestDefaultRecipe || null,
               url_recipes: urlRecipes,
               labels: selectedLabels,
+              style_variants: styleVariants,
+              randomize_styles: randomizeStyles,
             })
           });
           var job = await response.json();
@@ -2046,18 +2121,76 @@
         return valid[slug];
       });
       renderGalleryLabelsBar();
+      renderLabelParentSelect();
       renderLabelsManager();
       return state.labels;
     });
   }
 
+  function renderGalleryLabelTree() {
+    var treeBox = $("gallery-label-tree");
+    if (!treeBox) { return; }
+    treeBox.replaceChildren();
+    var labels = state.labels || [];
+    if (!labels.length) {
+      treeBox.appendChild(
+        el("div", "label-tree-empty muted", "Nenhuma label cadastrada.")
+      );
+      return;
+    }
+    if (typeof UI.renderLabelTree !== "function") { return; }
+    var selectedSlug = (state.galleryLabels || [])[0] || "";
+    var tree = UI.renderLabelTree(labels, {
+      selectedSlug: selectedSlug,
+      onSelect: function (slug) {
+        var current = state.galleryLabels || [];
+        if (current.length === 1 && current[0] === slug) {
+          state.galleryLabels = [];
+        } else {
+          state.galleryLabels = [slug];
+        }
+        renderGalleryLabelsBar();
+        loadGallery(0).catch(function (e) { toast(e.message, "error"); });
+      }
+    });
+    treeBox.appendChild(tree);
+  }
+
+  function renderLabelParentSelect() {
+    var select = $("label-create-parent");
+    if (!select) { return; }
+    var current = String(select.value || "");
+    select.replaceChildren();
+    var rootOption = document.createElement("option");
+    rootOption.value = "";
+    rootOption.textContent = "Nenhuma (Label raiz)";
+    select.appendChild(rootOption);
+    (state.labels || []).forEach(function (label) {
+      var slug = String(label && label.slug ? label.slug : "");
+      if (!slug) { return; }
+      var option = document.createElement("option");
+      option.value = slug;
+      var path = String(label.full_path || slug);
+      option.textContent = path + " — " + String(label.name || slug);
+      select.appendChild(option);
+    });
+    var exists = (state.labels || []).some(function (label) {
+      return String(label.slug || "") === current;
+    });
+    select.value = exists ? current : "";
+  }
+
   function renderGalleryLabelsBar() {
     var bar = $("gallery-labels-bar");
-    if (!bar) { return; }
+    if (!bar) {
+      renderGalleryLabelTree();
+      return;
+    }
     bar.replaceChildren();
     var labels = state.labels || [];
     if (!labels.length) {
       bar.appendChild(el("span", "muted", "Nenhuma label ainda."));
+      renderGalleryLabelTree();
       return;
     }
     labels.forEach(function (label) {
@@ -2088,6 +2221,7 @@
       });
       bar.appendChild(pill);
     });
+    renderGalleryLabelTree();
   }
 
   function renderLabelsManager() {
@@ -2114,6 +2248,22 @@
       colorInput.value = /^#[0-9a-fA-F]{6}$/.test(String(label.color || ""))
         ? String(label.color)
         : "#4f8cff";
+      var parentSelect = document.createElement("select");
+      parentSelect.className = "label-manage-parent";
+      parentSelect.setAttribute("aria-label", "Label pai de " + slug);
+      var rootParentOption = document.createElement("option");
+      rootParentOption.value = "";
+      rootParentOption.textContent = "(raiz)";
+      parentSelect.appendChild(rootParentOption);
+      labels.forEach(function (other) {
+        var otherSlug = String(other.slug || "");
+        if (!otherSlug || otherSlug === slug) { return; }
+        var option = document.createElement("option");
+        option.value = otherSlug;
+        option.textContent = String(other.full_path || otherSlug);
+        parentSelect.appendChild(option);
+      });
+      parentSelect.value = label.parent_slug ? String(label.parent_slug) : "";
       var saveBtn = el("button", "secondary", "Salvar");
       saveBtn.type = "button";
       saveBtn.addEventListener("click", async function () {
@@ -2125,6 +2275,7 @@
               body: JSON.stringify({
                 name: String(nameInput.value || "").trim(),
                 color: colorInput.value,
+                parent_slug: parentSelect.value ? parentSelect.value : null,
               }),
             });
           });
@@ -2149,7 +2300,15 @@
       });
       row.appendChild(nameInput);
       row.appendChild(colorInput);
-      row.appendChild(el("span", "muted", slug + " · " + Number(label.asset_count || 0) + " uso(s)"));
+      row.appendChild(parentSelect);
+      row.appendChild(
+        el(
+          "span",
+          "muted",
+          String(label.full_path || slug) + " · " +
+          Number(label.asset_count || 0) + " uso(s)"
+        )
+      );
       row.appendChild(saveBtn);
       row.appendChild(deleteBtn);
       box.appendChild(row);
@@ -2236,99 +2395,49 @@
   }
 
   function galleryCard(asset) {
-    var card = el("div", "gallery-card");
-    var selectBox = document.createElement("input");
-    selectBox.type = "checkbox";
-    selectBox.className = "batch-select";
-    selectBox.value = String(asset.id);
-    selectBox.addEventListener("change", refreshGallerySelectedCount);
-    card.appendChild(selectBox);
-
-    if (asset.media_type === "video") {
-      var video = document.createElement("video");
-      video.src = mediaUrl("media", asset.id, { web_preview: "1" });
-      video.controls = true;
-      video.preload = "metadata";
-      video.muted = true;
-      video.playsInline = true;
-      card.appendChild(video);
-    } else if (asset.media_type === "image") {
-      var imageEl = document.createElement("img");
-      imageEl.className = "gallery-image";
-      imageEl.src = mediaUrl("media", asset.id);
-      imageEl.alt = asset.title || "Imagem";
-      imageEl.loading = "lazy";
-      imageEl.addEventListener("click", function () {
-        UI.openAssetDrawer(asset, async function () {
+    var Curation = window.__BrollCuration;
+    if (!Curation || typeof Curation.createAssetCard !== "function") {
+      var fallback = el("div", "gallery-card", "#" + asset.id + " " + (asset.title || ""));
+      fallback.dataset.assetId = String(asset.id);
+      return fallback;
+    }
+    return Curation.createAssetCard(asset, {
+      mode: "collection",
+      labels: state.labels || [],
+      getSelectedAssetIds: function () { return gallerySelectedIds(); },
+      onSelectionChange: refreshGallerySelectedCount,
+      onUpdated: function () {
+        if (state.galleryLabels && state.galleryLabels.length) {
+          refreshLabelsState(true).catch(function () {});
+        }
+      },
+      onOpenDetails: function (target) {
+        UI.openAssetDrawer(target, async function () {
           await loadGallery(state.galleryPage);
           UI.refreshBadges();
         });
-      });
-      card.appendChild(imageEl);
-    } else {
-      var wave = el("img", "waveform");
-      wave.src = mediaUrl("thumbs", asset.id);
-      wave.alt = "Waveform";
-      card.appendChild(wave);
-      var audio = document.createElement("audio");
-      audio.controls = true;
-      audio.preload = "metadata";
-      audio.src = mediaUrl("media", asset.id);
-      card.appendChild(audio);
-    }
-
-    card.appendChild(el("div", "title", asset.title || ("#" + asset.id)));
-    if (asset.status) { card.appendChild(el("span", "badge", asset.status)); }
-    if (asset.media_type) { card.appendChild(el("span", "badge", asset.media_type)); }
-    if (asset.width && asset.height) {
-      card.appendChild(el("span", "badge", asset.width + "x" + asset.height));
-    }
-    addBadges(card, asset);
-    var chipsBox = el("div", "chips");
-    var allTags = asset.tags || [];
-    allTags.slice(0, 4).forEach(function (tag) { chipsBox.appendChild(el("span", null, tag)); });
-    if (allTags.length > 4) { chipsBox.appendChild(el("span", null, "+" + (allTags.length - 4))); }
-    card.appendChild(chipsBox);
-
-    var actions = el("div", "card-actions");
-    var detailsBtn = el("button", "secondary", "Detalhes / Editar");
-    detailsBtn.type = "button";
-    detailsBtn.addEventListener("click", function () {
-      UI.openAssetDrawer(asset, async function () {
-        await loadGallery(state.galleryPage);
-        UI.refreshBadges();
-      });
+      },
+      onCopied: function () {
+        refreshGallerySelectedCount();
+        return loadGallery(state.galleryPage).catch(function () {});
+      },
+      onChanged: function () {
+        return loadGallery(state.galleryPage)
+          .then(function () { return UI.refreshBadges(); })
+          .catch(function () {});
+      },
+      onVoltarCuradoria: function () {
+        return loadGallery(state.galleryPage)
+          .then(function () { return loadQueue(); })
+          .then(function () { return UI.refreshBadges(); })
+          .catch(function () {});
+      },
+      onDeleted: function () {
+        return loadGallery(state.galleryPage)
+          .then(function () { return UI.refreshBadges(); })
+          .catch(function () {});
+      }
     });
-    var copyBtn = el("button", "secondary", "Copiar caminho");
-    copyBtn.type = "button";
-    copyBtn.addEventListener("click", async function () {
-      try {
-        await navigator.clipboard.writeText(String(asset.file_path));
-        toast("Caminho copiado.");
-      } catch (e) { toast("Caminho: " + asset.file_path); }
-    });
-    var downloadBtn = el("button", "secondary", "Baixar");
-    downloadBtn.type = "button";
-    downloadBtn.addEventListener("click", function () {
-      var anchor = document.createElement("a");
-      anchor.href = mediaUrl("media", asset.id);
-      anchor.download = "";
-      anchor.click();
-    });
-    if (asset.media_type === "image") {
-      actions.appendChild(UI.createGenerateBrollButton(asset, {
-        autoApprove: asset.status === "approved",
-        onDone: async function () {
-          await loadGallery(state.galleryPage);
-          UI.refreshBadges();
-        },
-      }));
-    }
-    actions.appendChild(detailsBtn);
-    actions.appendChild(copyBtn);
-    actions.appendChild(downloadBtn);
-    card.appendChild(actions);
-    return card;
   }
 
   var gallerySearchTimer = null;
@@ -2449,9 +2558,92 @@
       loadGallery(0).catch(function (e) { toast(e.message, "error"); });
     });
   }
+  function renderPreferencesWallpapers(library) {
+    var grid = $("wallpaper-library-grid");
+    if (!grid) { return; }
+    grid.replaceChildren();
+    var presets = library && Array.isArray(library.presets) ? library.presets : [];
+    var images = library && Array.isArray(library.images) ? library.images : [];
+    presets.forEach(function (preset) {
+      var id = String(preset && preset.id ? preset.id : "");
+      if (!id) { return; }
+      var card = el("div", "wallpaper-thumb");
+      card.dataset.wallpaperPreset = id;
+      card.style.background = String(preset.preview_css || "");
+      card.textContent = String(preset.label || id);
+      card.setAttribute("data-tooltip", "Wallpaper preset: " + id);
+      grid.appendChild(card);
+    });
+    images.forEach(function (image) {
+      var name = typeof image === "string"
+        ? image
+        : String(image && image.name ? image.name : "");
+      if (!name) { return; }
+      var card = el("div", "wallpaper-thumb");
+      card.dataset.wallpaperImage = name;
+      card.style.backgroundImage = "url(" + UI.wallpaperUrl(name) + ")";
+      card.style.backgroundSize = "cover";
+      card.style.backgroundPosition = "center";
+      card.textContent = name;
+      var removeBtn = el("button", "danger secondary", "Remover");
+      removeBtn.type = "button";
+      removeBtn.addEventListener("click", async function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+          await apiFetch("/api/wallpapers/" + encodeURIComponent(name), {
+            method: "DELETE"
+          });
+          toast("Wallpaper removido: " + name, "success");
+          await loadPreferencesWallpapers(true);
+        } catch (e) { toast(e.message, "error"); }
+      });
+      card.appendChild(removeBtn);
+      grid.appendChild(card);
+    });
+    if (!grid.childNodes.length) {
+      grid.appendChild(el("div", "muted", "Nenhum wallpaper disponível."));
+    }
+  }
+
+  function loadPreferencesWallpapers(force) {
+    if (!UI.loadWallpapers) { return Promise.resolve({ presets: [], images: [] }); }
+    return UI.loadWallpapers(force === true).then(function (library) {
+      renderPreferencesWallpapers(library);
+      return library;
+    }).catch(function () { return { presets: [], images: [] }; });
+  }
+
+  var preferencesWallpaperUploadBtn = $("preferences-wallpaper-upload-btn");
+  if (preferencesWallpaperUploadBtn) {
+    preferencesWallpaperUploadBtn.addEventListener("click", function () {
+      var fileInput = $("preferences-wallpaper-file");
+      var file = fileInput && fileInput.files && fileInput.files[0];
+      if (!file) {
+        toast("Selecione uma imagem de wallpaper.", "warn");
+        return;
+      }
+      UI.withLoading(preferencesWallpaperUploadBtn, async function () {
+        try {
+          var form = new FormData();
+          form.append("file", file, file.name || "wallpaper.png");
+          var response = await apiFetch("/api/wallpapers", {
+            method: "POST",
+            body: form
+          });
+          var saved = await response.json();
+          if (fileInput) { fileInput.value = ""; }
+          toast("Wallpaper salvo: " + saved.name, "success");
+          await loadPreferencesWallpapers(true);
+        } catch (e) { toast(e.message, "error"); }
+      });
+    });
+  }
+
   var galleryNewLabelBtn = $("gallery-new-label-btn");
   if (galleryNewLabelBtn) {
     galleryNewLabelBtn.addEventListener("click", function () {
+      activateTab("preferences");
       var panel = $("collection-manage-panel");
       if (panel && "open" in panel) { panel.open = true; }
       if (panel && panel.scrollIntoView) { panel.scrollIntoView({ block: "nearest" }); }
@@ -2466,12 +2658,14 @@
       var colorInput = $("label-create-color");
       var slugInput = $("label-create-slug");
       var descInput = $("label-create-description");
+      var parentSelect = $("label-create-parent");
       var nameValue = nameInput ? String(nameInput.value || "").trim() : "";
       if (!nameValue) { toast("Informe o nome da Label.", "warn"); return; }
       var payload = {
         name: nameValue,
         color: colorInput ? String(colorInput.value || "#4f8cff") : "#4f8cff",
         description: descInput ? String(descInput.value || "") : "",
+        parent_slug: parentSelect && parentSelect.value ? String(parentSelect.value) : null,
       };
       var slugText = slugInput ? String(slugInput.value || "").trim() : "";
       if (slugText) { payload.slug = slugText; }
@@ -2485,6 +2679,7 @@
           if (nameInput) { nameInput.value = ""; }
           if (slugInput) { slugInput.value = ""; }
           if (descInput) { descInput.value = ""; }
+          if (parentSelect) { parentSelect.value = ""; }
           toast("Label criada.", "success");
           await refreshLabelsState(true);
           await loadGallery(0).catch(function () {});
@@ -2688,10 +2883,60 @@
             resultsEl.appendChild(el("div", "empty", "Nenhum vídeo encontrado."));
             return;
           }
+          function closeDiscoverEmbeds() {
+            Array.prototype.forEach.call(
+              resultsEl.querySelectorAll(".yt-embed-wrap"),
+              function (node) { node.remove(); }
+            );
+            Array.prototype.forEach.call(
+              resultsEl.querySelectorAll("iframe.yt-embed"),
+              function (node) { node.remove(); }
+            );
+          }
           videos.forEach(function (video) {
             var item = el("div", "discover-item surface");
+            item.dataset.videoId = String(video.video_id || "");
+            var thumbUrl = String(video.thumbnail_url || "");
+            if (thumbUrl) {
+              var thumb = el("img", "yt-thumb");
+              thumb.src = thumbUrl;
+              thumb.alt = String(video.title || "Thumbnail do YouTube");
+              thumb.loading = "lazy";
+              item.appendChild(thumb);
+            }
             var duration = formatDurationMmSs(video.duration_sec);
-            item.appendChild(el("div", null, video.title + " · " + duration + " · " + (video.channel || "")));
+            item.appendChild(
+              el(
+                "div",
+                "yt-meta",
+                String(video.title || "") + " · " + duration + " · " +
+                String(video.channel || "")
+              )
+            );
+            var previewBtn = el("button", "secondary yt-preview-btn", "Assistir Preview");
+            previewBtn.type = "button";
+            previewBtn.addEventListener("click", function (event) {
+              event.preventDefault();
+              event.stopPropagation();
+              var existing = item.querySelector(".yt-embed-wrap");
+              closeDiscoverEmbeds();
+              if (existing) { return; }
+              var embedUrl = String(video.embed_url || "");
+              if (!embedUrl) {
+                toast("Preview embed indisponível para este vídeo.", "warn");
+                return;
+              }
+              var wrap = el("div", "yt-embed-wrap");
+              var iframe = document.createElement("iframe");
+              iframe.className = "yt-embed";
+              iframe.src = embedUrl;
+              iframe.setAttribute("allow", "autoplay; encrypted-media");
+              iframe.setAttribute("allowfullscreen", "");
+              iframe.setAttribute("title", String(video.title || "Preview do YouTube"));
+              wrap.appendChild(iframe);
+              item.appendChild(wrap);
+            });
+            item.appendChild(previewBtn);
             var sliceBtn = el("button", "secondary", "Fatiar para Entidade");
             sliceBtn.type = "button";
             sliceBtn.addEventListener("click", function () {
@@ -2782,7 +3027,7 @@
     });
   }
 
-  /* ---------------- roteiro & FCPXML ---------------- */
+  /* ---------------- roteiro & sugestões (Kdenlive + MCP/API) ---------------- */
 
   var scriptFile = $("script-file");
   if (scriptFile) {
@@ -2804,97 +3049,242 @@
     });
   }
 
-  function renderPlanLines(containerId, lines) {
-    var box = $(containerId);
-    box.replaceChildren();
-    lines.forEach(function (line) { box.appendChild(el("div", "plan-line", line)); });
+  function copyScriptText(text, successMessage, fallbackPrefix) {
+    if (
+      window.__BrollCuration
+      && typeof window.__BrollCuration.copyToClipboard === "function"
+    ) {
+      return window.__BrollCuration.copyToClipboard(
+        text, successMessage, fallbackPrefix
+      );
+    }
+    var value = String(text == null ? "" : text);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(value).then(function () {
+        toast(successMessage || "Copiado.", "success");
+        return true;
+      }).catch(function () {
+        toast((fallbackPrefix || "Conteúdo: ") + value.slice(0, 180), "info");
+        return false;
+      });
+    }
+    toast((fallbackPrefix || "Conteúdo: ") + value.slice(0, 180), "info");
+    return Promise.resolve(false);
+  }
+
+  var SCRIPT_CLASS_CONFIGS = [
+    { container: "script-matched-list", key: "videos", label: "Vídeos" },
+    { container: "script-gaps-list", key: "images", label: "Imagens" },
+    { container: "script-sfx-list", key: "sfx", label: "SFX" },
+    { container: "script-music-list", key: "music", label: "Músicas" }
+  ];
+
+  function createSuggestionPreview(suggestion) {
+    var item = el("div", "script-suggestion");
+    item.dataset.assetId = String(suggestion.asset_id);
+    item.dataset.mediaType = String(suggestion.media_type || "video");
+    var mediaType = String(suggestion.media_type || "video");
+    if (mediaType === "video") {
+      var video = document.createElement("video");
+      video.controls = true;
+      video.preload = "metadata";
+      video.muted = true;
+      video.loop = true;
+      video.playsInline = true;
+      video.setAttribute("muted", "");
+      video.setAttribute("playsinline", "");
+      video.src = mediaUrl("media", suggestion.asset_id, { web_preview: "1" });
+      video.poster = mediaUrl("thumbs", suggestion.asset_id);
+      item.appendChild(video);
+    } else if (mediaType === "image") {
+      var image = document.createElement("img");
+      image.className = "script-suggestion-image";
+      image.src = mediaUrl("media", suggestion.asset_id);
+      image.alt = String(suggestion.title || "Imagem sugerida");
+      item.appendChild(image);
+    } else {
+      var wave = el("img", "waveform");
+      wave.src = mediaUrl("thumbs", suggestion.asset_id);
+      wave.alt = "Waveform";
+      item.appendChild(wave);
+      var audio = document.createElement("audio");
+      audio.controls = true;
+      audio.preload = "metadata";
+      audio.src = mediaUrl("media", suggestion.asset_id);
+      item.appendChild(audio);
+    }
+    var meta = el(
+      "div",
+      "script-suggestion-meta",
+      "#" + String(suggestion.asset_id) + " · " +
+      String(suggestion.title || "") + " · score " +
+      Number(suggestion.score || 0).toFixed(2) +
+      (suggestion.reason ? " · " + String(suggestion.reason) : "")
+    );
+    item.appendChild(meta);
+    var actions = el("div", "card-actions script-suggestion-actions");
+    var copyPathBtn = el("button", "secondary", "Copiar caminho (Kdenlive)");
+    copyPathBtn.type = "button";
+    copyPathBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      copyScriptText(
+        String(suggestion.file_path || ""),
+        "Caminho copiado (Kdenlive).",
+        "Caminho: "
+      );
+    });
+    actions.appendChild(copyPathBtn);
+    var copyJsonBtn = el("button", "secondary", "Copiar JSON (MCP/API)");
+    copyJsonBtn.type = "button";
+    copyJsonBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      copyScriptText(
+        JSON.stringify(suggestion, null, 2),
+        "JSON do asset copiado (MCP/API).",
+        "JSON: "
+      );
+    });
+    actions.appendChild(copyJsonBtn);
+    item.appendChild(actions);
+    return item;
+  }
+
+  function renderScriptSuggestions(report) {
+    var cues = report && Array.isArray(report.cues) ? report.cues : [];
+    var totals = { videos: 0, images: 0, sfx: 0, music: 0 };
+    var coveredCues = 0;
+    cues.forEach(function (cue) {
+      var cueHasAny = false;
+      SCRIPT_CLASS_CONFIGS.forEach(function (config) {
+        var items = Array.isArray(cue[config.key]) ? cue[config.key] : [];
+        if (items.length) { totals[config.key] += items.length; cueHasAny = true; }
+      });
+      if (cueHasAny) { coveredCues += 1; }
+    });
+    SCRIPT_CLASS_CONFIGS.forEach(function (config) {
+      var box = $(config.container);
+      if (!box) { return; }
+      box.replaceChildren();
+      var rendered = 0;
+      cues.forEach(function (cue) {
+        var items = Array.isArray(cue[config.key]) ? cue[config.key] : [];
+        if (!items.length) { return; }
+        rendered += 1;
+        var group = el("div", "script-cue-group");
+        group.dataset.cueIndex = String(cue.cue_index);
+        var cueTitle =
+          "Trecho #" + String(cue.cue_index) +
+          " · " + Number(cue.start_sec || 0).toFixed(1) + "s–" +
+          Number(cue.end_sec || 0).toFixed(1) + "s · " +
+          String(cue.query || "");
+        group.appendChild(el("div", "script-cue-title", cueTitle));
+        items.forEach(function (suggestion) {
+          var payload = Object.assign({}, suggestion, {
+            cue_index: cue.cue_index,
+            cue_start_sec: cue.start_sec,
+            cue_end_sec: cue.end_sec,
+            cue_query: cue.query
+          });
+          var card = createSuggestionPreview(payload);
+          group.appendChild(card);
+        });
+        box.appendChild(group);
+      });
+      if (!rendered) {
+        box.appendChild(
+          el("div", "muted", "Nenhuma sugestão de " + config.label + " para este roteiro.")
+        );
+      }
+    });
+    var totalCues = Number(report && report.total_cues ? report.total_cues : cues.length);
+    var summary = $("script-summary");
+    if (summary) {
+      summary.textContent =
+        "Trechos: " + totalCues +
+        " · Vídeos: " + totals.videos +
+        " · Imagens: " + totals.images +
+        " · SFX: " + totals.sfx +
+        " · Músicas: " + totals.music;
+    }
+    var coveragePct = totalCues > 0 ? Math.round((coveredCues / totalCues) * 100) : 0;
+    var coverageFill = $("script-coverage-fill");
+    if (coverageFill) { coverageFill.style.width = coveragePct + "%"; }
+    var coverageLabel = $("script-coverage-label");
+    if (coverageLabel) {
+      coverageLabel.textContent =
+        coveragePct + "% dos trechos com sugestões (" + coveredCues + "/" + totalCues + ")";
+    }
+    switchScriptTab("matched");
   }
 
   var scriptMatchBtn = $("script-match-btn");
   if (scriptMatchBtn) {
     scriptMatchBtn.addEventListener("click", function () {
+      var scriptText = String(($("script-srt") || {}).value || "").trim();
+      if (!scriptText) {
+        toast("Cole um roteiro em texto livre ou SRT para gerar sugestões.", "warn");
+        return;
+      }
       UI.withLoading(scriptMatchBtn, async function () {
         try {
-          var minWindowInput = $("script-min-window");
-          var maxWindowInput = $("script-max-window");
-          var response = await apiFetch("/api/match-script", {
+          var minScoreInput = $("script-min-score");
+          var response = await apiFetch("/api/script/suggest-assets", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              srt_content: $("script-srt").value,
-              min_score: Number($("script-min-score").value || 0.22),
-              min_window_sec: Number(minWindowInput && minWindowInput.value ? minWindowInput.value : 2.0),
-              max_window_sec: Number(maxWindowInput && maxWindowInput.value ? maxWindowInput.value : 8.0),
-              include_sfx: $("script-include-sfx").checked,
-              include_music: $("script-include-music").checked,
-              music_query: $("script-music-query").value
+              script_content: scriptText,
+              max_per_class: 3,
+              min_score: Number(minScoreInput && minScoreInput.value ? minScoreInput.value : 0.15),
+              labels: []
             })
           });
-          var plan = await response.json();
-          state.lastPlan = plan;
-          $("script-summary").textContent =
-            "Cobertura: " + plan.matched_count + "/" + plan.total_cues +
-            " (" + Number(plan.coverage_ratio || 0).toFixed(2) + ") · gaps: " + plan.gap_count +
-            " · SFX: " + (plan.sfx_suggestions || []).length +
-            " · Música: " + (plan.music_tracks || []).length;
-          var coveragePct = Math.round(Number(plan.coverage_ratio || 0) * 100);
-          var coverageFill = $("script-coverage-fill");
-          if (coverageFill) { coverageFill.style.width = coveragePct + "%"; }
-          var coverageLabel = $("script-coverage-label");
-          if (coverageLabel) {
-            coverageLabel.textContent =
-              coveragePct + "% coberto · " + plan.matched_count + "/" + plan.total_cues + " cues";
-          }
-          switchScriptTab("matched");
-          renderPlanLines("script-matched-list", (plan.matched || []).map(function (s) {
-            return "#" + s.asset_id + " [" + s.start_sec + "s] " + s.query;
-          }));
-          renderPlanLines("script-gaps-list", (plan.gaps || []).map(function (s) {
-            return "GAP #" + s.cue_index + ": " + s.query;
-          }));
-          renderPlanLines("script-sfx-list", (plan.sfx_suggestions || []).map(function (s) {
-            return "#" + s.asset_id + " @" + s.start_sec + "s · " + s.trigger_reason;
-          }));
-          renderPlanLines("script-music-list", (plan.music_tracks || []).map(function (s) {
-            return "#" + s.asset_id + " " + s.start_sec + "-" + s.end_sec + "s · " + s.title;
-          }));
-          toast("Plano gerado: " + coveragePct + "% de cobertura.", "success");
+          var report = await response.json();
+          state.lastSuggestionReport = report;
+          renderScriptSuggestions(report);
+          toast(
+            "Sugestões geradas para " + String(report.total_cues || 0) + " trecho(s).",
+            "success"
+          );
         } catch (e) { toast(e.message, "error"); }
       });
+    });
+  }
+
+  function exportLegacyTimeline(plan, projectName, fps) {
+    return apiFetch("/api/export/fcpxml", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        plan: plan,
+        project_name: projectName || "broll_plan",
+        fps: Number(fps || 30)
+      })
     });
   }
 
   var scriptExportBtn = $("script-export-btn");
   if (scriptExportBtn) {
     scriptExportBtn.addEventListener("click", function () {
-      if (!state.lastPlan) { toast("Planeje os B-rolls antes de exportar.", "warn"); return; }
-      UI.withLoading(scriptExportBtn, async function () {
-        try {
-          var projectInput = $("script-project-name");
-          var fpsInput = $("script-fps");
-          var projectName = projectInput && projectInput.value.trim()
-            ? projectInput.value.trim()
-            : "broll_plan";
-          var response = await apiFetch("/api/export/fcpxml", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              plan: state.lastPlan,
-              project_name: projectName,
-              fps: Number(fpsInput && fpsInput.value ? fpsInput.value : 30),
-            })
-          });
-          var blob = await response.blob();
-          var anchor = document.createElement("a");
-          anchor.href = URL.createObjectURL(blob);
-          anchor.download = projectName.replace(/[^\w.-]+/g, "_") + ".fcpxml";
-          document.body.appendChild(anchor);
-          anchor.click();
-          anchor.remove();
-          setTimeout(function () { URL.revokeObjectURL(anchor.href); }, 2000);
-          toast("FCPXML exportado.", "success");
-        } catch (e) { toast(e.message, "error"); }
-      });
+      if (!state.lastSuggestionReport) {
+        toast("Gere as sugestões antes de copiar o JSON.", "warn");
+        return;
+      }
+      var projectInput = $("script-project-name");
+      var fpsInput = $("script-fps");
+      var payload = {
+        project_name: projectInput && projectInput.value.trim()
+          ? projectInput.value.trim()
+          : "broll_plan",
+        fps: Number(fpsInput && fpsInput.value ? fpsInput.value : 30),
+        report: state.lastSuggestionReport
+      };
+      copyScriptText(
+        JSON.stringify(payload, null, 2),
+        "JSON completo copiado (MCP/API/Kdenlive).",
+        "JSON: "
+      );
     });
   }
 
@@ -2952,6 +3342,48 @@
     }
   }
 
+  function setupLogsLoggerFilter() {
+    if ($("logs-logger-filter")) { return; }
+    var levelEl = $("logs-level");
+    if (!levelEl) { return; }
+    var levelLabel = levelEl.closest ? levelEl.closest("label") : null;
+    var row = levelLabel && levelLabel.parentNode
+      ? levelLabel.parentNode
+      : null;
+    var label = document.createElement("label");
+    label.className = "field-label";
+    label.setAttribute("for", "logs-logger-filter");
+    label.textContent = "Categoria";
+    var select = document.createElement("select");
+    select.id = "logs-logger-filter";
+    select.setAttribute(
+      "data-tooltip",
+      "Filtra os logs pela categoria/logger de origem"
+    );
+    [
+      ["", "Todos"],
+      ["curation", "Curadoria"],
+      ["ingest", "Ingestão"],
+      ["jobs", "Jobs"],
+      ["renderer", "Render"],
+      ["web", "Web"]
+    ].forEach(function (pair) {
+      var option = document.createElement("option");
+      option.value = pair[0];
+      option.textContent = pair[1];
+      select.appendChild(option);
+    });
+    select.addEventListener("change", function () {
+      loadLogs().catch(function (e) { toast(e.message, "error"); });
+    });
+    label.appendChild(select);
+    if (row && levelLabel) {
+      row.insertBefore(label, levelLabel.nextSibling);
+    } else if (row) {
+      row.appendChild(label);
+    }
+  }
+
   async function loadLogs() {
     var viewer = $("logs-viewer");
     if (!viewer) { return; }
@@ -2962,10 +3394,17 @@
     if (jobEl && jobEl.value.trim()) { params.set("job_id", jobEl.value.trim()); }
     var qEl = $("logs-q");
     if (qEl && qEl.value.trim()) { params.set("q", qEl.value.trim()); }
-    params.set("limit", "200");
+    params.set("limit", "500");
     try {
       var response = await apiFetch("/api/logs?" + params.toString());
       var entries = await response.json();
+      var loggerFilter = $("logs-logger-filter");
+      var loggerValue = loggerFilter ? String(loggerFilter.value || "") : "";
+      if (loggerValue) {
+        entries = entries.filter(function (entry) {
+          return String(entry.logger || "") === loggerValue;
+        });
+      }
       viewer.replaceChildren();
       if (!entries.length) {
         viewer.appendChild(el("div", "muted", "Nenhum log encontrado."));
@@ -2973,8 +3412,11 @@
       }
       entries.forEach(function (entry) {
         var level = String(entry.level || "INFO");
-        var line = el("div", "log-line lvl-" + level);
-        line.appendChild(el("span", "lvl-badge lvl-" + level, level));
+        var line = document.createElement("details");
+        line.className = "log-line log-entry lvl-" + level;
+        var summary = document.createElement("summary");
+        summary.className = "log-summary";
+        summary.appendChild(el("span", "lvl-badge lvl-" + level, level));
         var text =
           String(entry.timestamp_utc || "") + " " +
           String(entry.logger || "") + " " +
@@ -2983,7 +3425,20 @@
         if (entry.stage) { text += " · " + entry.stage; }
         var span = el("span", null, text);
         span.title = entry.url ? String(entry.url) : "";
-        line.appendChild(span);
+        summary.appendChild(span);
+        line.appendChild(summary);
+        var fullDetails = {
+          logger: entry.logger,
+          event: entry.event,
+          message: entry.message,
+          job_id: entry.job_id || null,
+          url: entry.url || null,
+          canonical_url: entry.canonical_url || null,
+          stage: entry.stage || null,
+          details: entry.details || {}
+        };
+        var pre = el("pre", "log-details-json", JSON.stringify(fullDetails, null, 2));
+        line.appendChild(pre);
         viewer.appendChild(line);
       });
     } catch (e) {
@@ -3295,7 +3750,7 @@
       approve(asset).catch(function (e) { toast(e.message); });
     } else if (event.key === "d" || event.key === "D") {
       event.preventDefault();
-      reject(asset, event.shiftKey).catch(function (e) { toast(e.message); });
+      reject(asset, true).catch(function (e) { toast(e.message); });
     } else if (event.key === "t" || event.key === "T") {
       event.preventDefault();
       tagsInput.focus();
@@ -3311,16 +3766,21 @@
     loadGallery: loadGallery,
     activateTab: activateTab,
     animateRemoveCard: animateRemoveCard,
+    exportLegacyTimeline: exportLegacyTimeline,
     state: state,
   };
 
   loadQueue().catch(function (e) { toast(e.message); });
   refreshWebSessionBadge();
   if (UI.loadWallpapers) {
-    UI.loadWallpapers().catch(function () {});
+    UI.loadWallpapers().then(function (library) {
+      renderPreferencesWallpapers(library);
+    }).catch(function () {});
   }
+  setupIngestMultiStyleControls();
   setupIngestLabelsPicker();
   loadIngestRecipes();
+  setupLogsLoggerFilter();
   refreshLabelsState(false).catch(function () {});
   loadGalleryTagSuggestions();
   loadTagsManager(false);

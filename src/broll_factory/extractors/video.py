@@ -6,6 +6,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -42,6 +43,20 @@ class DiscoveredVideo(BaseModel):
     title: str = ""
     duration_sec: float | None = None
     channel: str = ""
+    video_id: str = ""
+    thumbnail_url: str = ""
+    embed_url: str = ""
+
+
+_YOUTUBE_ID_RE = re.compile(
+    r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)"
+    r"([A-Za-z0-9_-]{6,})"
+)
+
+
+def _extract_video_id(url: str) -> str:
+    match = _YOUTUBE_ID_RE.search(url)
+    return match.group(1) if match is not None else ""
 
 
 def build_ytdlp_auth_args(
@@ -311,11 +326,32 @@ def _discovered_from_entry(entry: dict[str, object]) -> DiscoveredVideo:
         duration_sec = float(duration_obj)
     title_obj = entry.get("title")
     channel_obj = entry.get("channel") or entry.get("uploader")
+    video_id = entry_id.strip() if isinstance(entry_id, str) else ""
+    if not video_id:
+        video_id = _extract_video_id(url)
+    if not video_id and isinstance(raw_url, str) and not raw_url.startswith(
+        ("http://", "https://")
+    ):
+        video_id = raw_url.strip()
+    thumbnail_obj = entry.get("thumbnail")
+    thumbnail_url = ""
+    if isinstance(thumbnail_obj, str) and thumbnail_obj.strip():
+        thumbnail_url = thumbnail_obj.strip()
+    elif video_id:
+        thumbnail_url = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    embed_url = (
+        f"https://www.youtube-nocookie.com/embed/{video_id}"
+        if video_id
+        else ""
+    )
     return DiscoveredVideo(
         url=url,
         title=title_obj if isinstance(title_obj, str) else "",
         duration_sec=duration_sec,
         channel=channel_obj if isinstance(channel_obj, str) else "",
+        video_id=video_id,
+        thumbnail_url=thumbnail_url,
+        embed_url=embed_url,
     )
 
 

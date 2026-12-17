@@ -21,6 +21,25 @@
   var initPromise = null;
   var fieldEls = {};
   var previewObjectUrl = null;
+  var schemaCache = {};
+  var schemaSeq = 0;
+  var previewAbortController = null;
+  var previewSeq = 0;
+  var autoPreviewTimer = null;
+  var exampleBadgeEl = null;
+  var previewStatusEl = null;
+
+  var RANDOM_STYLE_CHOICES = {
+    theme: ["dark", "light", "midnight", "slate", "paper", "neon", "glass"],
+    accent_color: ["#1d9bf0", "#a855f7", "#22d3ee", "#f59e0b", "#ef4444", "#22c55e", "#e7e9ea"],
+    background_style: ["radial", "mesh", "grid", "dots", "solid", "transparent"],
+    font_family: ["sans", "serif", "mono", "editorial"],
+    entry_effect: ["pop_back", "slide_up", "slide_left", "slide_right", "fade_scale", "flip_in", "blur_reveal", "typewriter", "none"],
+    motion_effect: ["gentle_float", "zoom_in", "zoom_out", "pan_left", "pan_right", "tilt_3d", "breathe", "ken_burns_subtle", "static", "center"],
+    entry_easing: ["ease_out_back", "ease_out_cubic", "ease_out_expo", "spring_soft", "ease_in_out_cubic"],
+    motion_easing: ["ease_in_out_sine", "ease_in_out_cubic", "ease_in_out_quint", "slow_fast_slow", "linear"],
+    wallpaper_preset: ["studio_dark", "midnight_mesh", "ocean_deep", "sunset_warm", "emerald_dark", "slate_grid", "paper_clean", "cyber_purple", "minimal_black", "minimal_white"]
+  };
 
   var FALLBACK_KINDS = [
     ["tweet", "Tweet / X"],
@@ -205,6 +224,14 @@
         option.textContent = opt;
         input.appendChild(option);
       });
+      var selected = value === undefined
+        ? (def !== undefined
+          ? String(def)
+          : (options && options.length ? String(options[0]) : ""))
+        : String(value);
+      input.value = selected;
+      wrapper.appendChild(input);
+      return { wrapper: wrapper, input: input };
     } else if (type === "checkbox") {
       input = el("input", null);
       input.type = "checkbox";
@@ -230,6 +257,9 @@
       if (Array.isArray(initial)) { initial = initial.join("\n"); }
       var built = makeField(spec, initial);
       built.input.setAttribute("data-studio-field", spec[0]);
+      var baseTip = String(spec[1] || spec[0]) + " (" + String(spec[2] || "text") + ")";
+      built.input.setAttribute("data-tooltip", baseTip);
+      built.wrapper.setAttribute("data-tooltip", baseTip);
       fieldEls[spec[0]] = built.input;
       container.appendChild(built.wrapper);
     });
@@ -309,7 +339,10 @@
         return item;
       });
     }
-    payload.alpha = Boolean($("studio-gen-alpha") && $("studio-gen-alpha").checked);
+    payload.alpha = Boolean(
+      ($("studio-gen-alpha") && $("studio-gen-alpha").checked) ||
+      ($("studio-transparent") && $("studio-transparent").checked)
+    );
     payload.style = collectStyle();
     return payload;
   }
@@ -341,6 +374,9 @@
     var intensity = Number(val("studio-motion-intensity"));
     if (!Number.isFinite(intensity)) { intensity = 1.0; }
     intensity = Math.max(0, Math.min(2, intensity));
+    var kenBurns = checked("studio-ken-burns");
+    var motionEffect = val("studio-motion-effect") || "gentle_float";
+    if (kenBurns) { motionEffect = "ken_burns_subtle"; }
     return {
       theme: val("studio-style-theme") || "dark",
       accent_color: (val("studio-accent-color") || "#1d9bf0").toLowerCase(),
@@ -350,7 +386,8 @@
       shadow_intensity: val("studio-shadow-intensity") || "deep",
       entry_effect: val("studio-entry-effect") || "pop_back",
       exit_effect: val("studio-exit-effect") || "none",
-      motion_effect: val("studio-motion-effect") || "gentle_float",
+      motion_effect: motionEffect,
+      ken_burns: kenBurns,
       highlight_style: val("studio-highlight-style") || "marker",
       border_glow: checked("studio-border-glow"),
       badge_label: val("studio-badge-label") || "",
@@ -360,7 +397,7 @@
       exit_easing: val("studio-exit-easing") || "ease_in_cubic",
       motion_intensity: intensity,
       wallpaper: collectStudioWallpaper(),
-      alpha: checked("studio-gen-alpha")
+      alpha: checked("studio-gen-alpha") || checked("studio-transparent")
     };
   }
 
@@ -388,6 +425,11 @@
     setVal("studio-watermark-text", style.watermark_text);
     setChecked("studio-border-glow", style.border_glow);
     setChecked("studio-gen-alpha", style.alpha);
+    setChecked("studio-transparent", style.alpha);
+    setChecked(
+      "studio-ken-burns",
+      style.ken_burns === true || style.motion_effect === "ken_burns_subtle"
+    );
     setVal("studio-entry-easing", style.entry_easing);
     setVal("studio-motion-easing", style.motion_easing);
     setVal("studio-exit-easing", style.exit_easing);
@@ -415,6 +457,379 @@
     }
   }
 
+  function getCardExample(kind) {
+    var cards = catalog && Array.isArray(catalog.cards) ? catalog.cards : [];
+    for (var i = 0; i < cards.length; i += 1) {
+      if (cards[i] && cards[i].kind === kind) {
+        return cards[i].example || null;
+      }
+    }
+    return null;
+  }
+
+  function hasAnyFieldValue() {
+    var keys = Object.keys(fieldEls || {});
+    for (var i = 0; i < keys.length; i += 1) {
+      var input = fieldEls[keys[i]];
+      if (!input) { continue; }
+      if (input.type === "checkbox") {
+        if (input.checked) { return true; }
+      } else if (String(input.value || "").trim() !== "") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function setPreviewBadge(show) {
+    if (!exampleBadgeEl) {
+      exampleBadgeEl = $("studio-preview-example-badge");
+    }
+    if (!exampleBadgeEl) { return; }
+    exampleBadgeEl.hidden = !show;
+    exampleBadgeEl.style.display = show ? "inline-block" : "none";
+  }
+
+  function setPreviewStatus(message, isError) {
+    if (!previewStatusEl) {
+      previewStatusEl = $("studio-preview-status");
+    }
+    if (!previewStatusEl) { return; }
+    previewStatusEl.textContent = String(message || "");
+    previewStatusEl.classList.toggle("field-error", Boolean(isError));
+  }
+
+  function ensureExtraStudioControls() {
+    var dynamic = $("studio-dynamic-fields");
+    var host = dynamic && dynamic.parentNode ? dynamic.parentNode : null;
+    if (host && !$("studio-extra-controls")) {
+      var controls = el("div", "row studio-extra-controls");
+      controls.id = "studio-extra-controls";
+      var kbLabel = document.createElement("label");
+      kbLabel.className = "check";
+      kbLabel.setAttribute("data-tooltip", "Ativa movimento Ken Burns suave no preview e no render");
+      var kbInput = document.createElement("input");
+      kbInput.type = "checkbox";
+      kbInput.id = "studio-ken-burns";
+      kbLabel.appendChild(kbInput);
+      kbLabel.appendChild(document.createTextNode(" Ken Burns"));
+      controls.appendChild(kbLabel);
+      var transpLabel = document.createElement("label");
+      transpLabel.className = "check";
+      transpLabel.setAttribute("data-tooltip", "Ativa fundo transparente (alpha) no preview/render");
+      var transpInput = document.createElement("input");
+      transpInput.type = "checkbox";
+      transpInput.id = "studio-transparent";
+      transpLabel.appendChild(transpInput);
+      transpLabel.appendChild(document.createTextNode(" Transparência (alpha)"));
+      controls.appendChild(transpLabel);
+      host.insertBefore(controls, dynamic);
+    }
+
+    var previewBtn = $("studio-preview-btn");
+    if (previewBtn && previewBtn.parentNode && !$("studio-random-style-btn")) {
+      var randomBtn = document.createElement("button");
+      randomBtn.type = "button";
+      randomBtn.id = "studio-random-style-btn";
+      randomBtn.className = "secondary";
+      randomBtn.setAttribute(
+        "data-tooltip",
+        "Escolhe uma combinação aleatória de tema, cor, efeitos, easing e wallpaper"
+      );
+      if (window.__BrollIcons && typeof window.__BrollIcons.svg === "function") {
+        randomBtn.appendChild(window.__BrollIcons.svg("dice", 16));
+      }
+      randomBtn.appendChild(document.createTextNode(" Estilo Aleatório"));
+      randomBtn.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        randomizeStyleControls();
+      });
+      previewBtn.parentNode.insertBefore(randomBtn, previewBtn.nextSibling);
+    }
+
+    var stage = $("studio-preview-stage");
+    if (stage && stage.parentNode && !$("studio-preview-example-badge")) {
+      var badge = el("span", "badge preview-example-badge", "Preview com dados de exemplo");
+      badge.id = "studio-preview-example-badge";
+      badge.hidden = true;
+      badge.style.display = "none";
+      badge.style.marginTop = "8px";
+      exampleBadgeEl = badge;
+      stage.parentNode.insertBefore(badge, stage.nextSibling);
+      var status = el("div", "muted preview-status", "");
+      status.id = "studio-preview-status";
+      status.setAttribute("aria-live", "polite");
+      previewStatusEl = status;
+      stage.parentNode.insertBefore(status, badge.nextSibling);
+    }
+  }
+
+  function applySchemaTooltips(schema) {
+    var fields = schema && Array.isArray(schema.fields) ? schema.fields : [];
+    fields.forEach(function (field) {
+      if (!field || !field.name) { return; }
+      var input = fieldEls[field.name];
+      if (!input) { return; }
+      var bits = [
+        String(field.name) + " (" + String(field.type || "string") + ")"
+      ];
+      if (field.required) { bits.push("obrigatório"); }
+      if (Array.isArray(field.options) && field.options.length) {
+        bits.push("opções: " + field.options.join(", "));
+      }
+      if (field.default !== undefined && field.default !== null) {
+        bits.push("padrão: " + String(field.default));
+      }
+      var tip = bits.join(" · ");
+      input.setAttribute("data-tooltip", tip);
+      var label = input.closest ? input.closest("label") : null;
+      if (label) { label.setAttribute("data-tooltip", tip); }
+    });
+  }
+
+  function loadCardSchema(kind) {
+    if (schemaCache[kind]) {
+      applySchemaTooltips(schemaCache[kind]);
+      return;
+    }
+    var seq = ++schemaSeq;
+    apiFetch("/api/cards/" + encodeURIComponent(kind) + "/schema")
+      .then(function (response) { return response.json(); })
+      .then(function (schema) {
+        if (!schema) { return; }
+        schemaCache[kind] = schema;
+        if (seq === schemaSeq && kind === activeKind) {
+          applySchemaTooltips(schema);
+        }
+      })
+      .catch(function () {});
+  }
+
+  function buildExamplePayload(kind) {
+    var example = getCardExample(kind);
+    var payload = example ? JSON.parse(JSON.stringify(example)) : {};
+    payload.style = collectStyle();
+    payload.alpha = Boolean(
+      ($("studio-gen-alpha") && $("studio-gen-alpha").checked) ||
+      ($("studio-transparent") && $("studio-transparent").checked)
+    );
+    return payload;
+  }
+
+  function isAbortError(error) {
+    if (!error) { return false; }
+    if (error.name === "AbortError") { return true; }
+    return String(error.message || "").toLowerCase().indexOf("abort") !== -1;
+  }
+
+  function missingRequiredFields(payload) {
+    var schema = schemaCache[activeKind];
+    var fields = schema && Array.isArray(schema.fields) ? schema.fields : [];
+    var missing = [];
+    fields.forEach(function (field) {
+      if (!field || !field.required || !field.name) { return; }
+      var value = payload ? payload[field.name] : undefined;
+      if (value === undefined || value === null || String(value).trim() === "") {
+        missing.push(String(field.name));
+      }
+    });
+    return missing;
+  }
+
+  async function requestPreview(opts) {
+    var options = opts || {};
+    var seq = ++previewSeq;
+    if (previewAbortController) {
+      try { previewAbortController.abort(); } catch (abortError) {}
+    }
+    var controller = typeof AbortController !== "undefined"
+      ? new AbortController()
+      : null;
+    previewAbortController = controller;
+    var useExample = Boolean(options.useExample);
+    var payload;
+    try {
+      payload = useExample
+        ? buildExamplePayload(activeKind)
+        : collectPayload();
+    } catch (payloadError) {
+      setPreviewStatus(
+        "Preview: " + (payloadError && payloadError.message ? payloadError.message : String(payloadError)),
+        true
+      );
+      return null;
+    }
+    if (!useExample) {
+      var missing = missingRequiredFields(payload);
+      if (missing.length) {
+        setPreviewBadge(false);
+        var missingMessage = "Preview: preencha os campos obrigatórios: " + missing.join(", ");
+        setPreviewStatus(missingMessage, true);
+        if (options.manual) { toast(missingMessage, "error"); }
+        return null;
+      }
+    }
+    var slider = $("studio-sample-t");
+    var aspectSelect = $("studio-aspect");
+    var alphaCheck = $("studio-gen-alpha");
+    var transparentCheck = $("studio-transparent");
+    var body = {
+      kind: activeKind,
+      payload: payload,
+      sample_t: Number(slider ? slider.value : 50) / 100,
+      aspect_preset: aspectSelect ? aspectSelect.value : "landscape_16_9",
+      alpha: Boolean(
+        (alphaCheck && alphaCheck.checked) ||
+        (transparentCheck && transparentCheck.checked)
+      )
+    };
+    try {
+      var response = await apiFetch("/api/cards/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller ? controller.signal : undefined
+      });
+      var blob = await response.blob();
+      if (seq !== previewSeq) { return null; }
+      var img = $("studio-preview-img");
+      if (img) {
+        if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); }
+        previewObjectUrl = URL.createObjectURL(blob);
+        img.src = previewObjectUrl;
+        img.style.display = "block";
+      }
+      setPreviewBadge(useExample);
+      setPreviewStatus(
+        useExample
+          ? "Preview automático com dados de exemplo."
+          : "Preview automático atualizado.",
+        false
+      );
+      updatePreviewFrame();
+      return blob;
+    } catch (error) {
+      if (isAbortError(error)) { return null; }
+      if (seq !== previewSeq) { return null; }
+      var message = error && error.message ? error.message : String(error);
+      setPreviewStatus("Preview: " + message, true);
+      if (options.manual) { toast(message, "error"); }
+      return null;
+    }
+  }
+
+  function scheduleAutoPreview(delay, useExample) {
+    if (autoPreviewTimer) {
+      window.clearTimeout(autoPreviewTimer);
+      autoPreviewTimer = null;
+    }
+    autoPreviewTimer = window.setTimeout(function () {
+      autoPreviewTimer = null;
+      requestPreview({ useExample: Boolean(useExample), silent: true });
+    }, delay == null ? 300 : delay);
+  }
+
+  function pickDifferentValue(selectId, choices) {
+    var select = $(selectId);
+    if (!select) { return null; }
+    var current = String(select.value || "");
+    var candidates = (choices || []).filter(function (value) {
+      return String(value) !== current;
+    });
+    if (!candidates.length) { candidates = (choices || []).slice(); }
+    if (!candidates.length) { return null; }
+    var chosen = candidates[Math.floor(Math.random() * candidates.length)];
+    select.value = String(chosen);
+    return chosen;
+  }
+
+  function randomizeStyleControls() {
+    pickDifferentValue("studio-style-theme", RANDOM_STYLE_CHOICES.theme);
+    var accent = $("studio-accent-color");
+    if (accent) {
+      var currentAccent = String(accent.value || "").toLowerCase();
+      var accents = RANDOM_STYLE_CHOICES.accent_color.filter(function (value) {
+        return value.toLowerCase() !== currentAccent;
+      });
+      var chosenAccent = accents[Math.floor(Math.random() * accents.length)] || "#1d9bf0";
+      accent.value = chosenAccent;
+    }
+    pickDifferentValue("studio-bg-style", RANDOM_STYLE_CHOICES.background_style);
+    pickDifferentValue("studio-font-family", RANDOM_STYLE_CHOICES.font_family);
+    pickDifferentValue("studio-entry-effect", RANDOM_STYLE_CHOICES.entry_effect);
+    pickDifferentValue("studio-motion-effect", RANDOM_STYLE_CHOICES.motion_effect);
+    pickDifferentValue("studio-entry-easing", RANDOM_STYLE_CHOICES.entry_easing);
+    pickDifferentValue("studio-motion-easing", RANDOM_STYLE_CHOICES.motion_easing);
+    pickDifferentValue("studio-wallpaper-preset", RANDOM_STYLE_CHOICES.wallpaper_preset);
+    var wallpaperMode = $("studio-wallpaper-mode");
+    if (wallpaperMode && wallpaperMode.value !== "image" && wallpaperMode.value !== "transparent") {
+      wallpaperMode.value = "preset";
+    }
+    var kb = $("studio-ken-burns");
+    if (kb) {
+      kb.checked = String(($("studio-motion-effect") || {}).value || "") === "ken_burns_subtle";
+    }
+    setPreviewBadge(false);
+    setPreviewStatus("Estilo aleatório aplicado.", false);
+    updatePreviewFrame();
+    scheduleAutoPreview(300, false);
+    toast("Estilo aleatório aplicado.", "info");
+  }
+
+  function isVisualStudioControl(target) {
+    if (target.hasAttribute && (
+      target.hasAttribute("data-studio-field") ||
+      target.hasAttribute("data-row-field")
+    )) {
+      return true;
+    }
+    var id = String(target.id || "");
+    if (id === "studio-transparent" || id === "studio-gen-alpha" ||
+        id === "studio-ken-burns" || id === "studio-sample-t" ||
+        id === "studio-aspect") {
+      return true;
+    }
+    var prefixes = [
+      "studio-style-", "studio-accent-", "studio-bg-", "studio-font-",
+      "studio-corner-", "studio-shadow-", "studio-entry-", "studio-exit-",
+      "studio-motion-", "studio-highlight-", "studio-border-",
+      "studio-badge-", "studio-watermark-", "studio-wallpaper-"
+    ];
+    for (var i = 0; i < prefixes.length; i += 1) {
+      if (id.indexOf(prefixes[i]) === 0) { return true; }
+    }
+    return false;
+  }
+
+  function handleStudioControlEvent(event) {
+    var target = event && event.target ? event.target : null;
+    if (!target) { return; }
+    if (target.type === "file") { return; }
+    if (!isVisualStudioControl(target)) { return; }
+    if (target.id === "studio-transparent") {
+      var alpha = $("studio-gen-alpha");
+      if (alpha) { alpha.checked = Boolean(target.checked); }
+    } else if (target.id === "studio-gen-alpha") {
+      var transparent = $("studio-transparent");
+      if (transparent) { transparent.checked = Boolean(target.checked); }
+    } else if (target.id === "studio-ken-burns") {
+      if (target.checked) {
+        var motion = $("studio-motion-effect");
+        if (motion) { motion.value = "ken_burns_subtle"; }
+      }
+    } else if (target.id === "studio-motion-effect") {
+      var kb = $("studio-ken-burns");
+      if (kb) { kb.checked = target.value === "ken_burns_subtle"; }
+    }
+    if (target.id === "studio-gen-tags") { return; }
+    if (target.id === "studio-sample-t" || target.id === "studio-aspect") {
+      updatePreviewFrame();
+    }
+    setPreviewBadge(false);
+    scheduleAutoPreview(300, false);
+  }
+
   function setActiveKind(kind) {
     activeKind = kind;
     document.querySelectorAll("[data-card-kind]").forEach(function (btn) {
@@ -424,7 +839,18 @@
     if (newsBox) {
       newsBox.style.display = kind === "news_brief" ? "" : "none";
     }
-    buildFields(kind, null);
+    ensureExtraStudioControls();
+    var example = getCardExample(kind);
+    buildFields(kind, example || null);
+    loadCardSchema(kind);
+    if (example) {
+      setPreviewBadge(true);
+      setPreviewStatus("Carregando preview com dados de exemplo...", false);
+      requestPreview({ useExample: true, silent: true });
+    } else {
+      setPreviewBadge(false);
+      setPreviewStatus("", false);
+    }
   }
 
   function buildTypeGrid() {
@@ -506,6 +932,10 @@
     }
     buildFields(kind, example);
     if (example.style) { applyStyleToControls(example.style); }
+    loadCardSchema(kind);
+    setPreviewBadge(false);
+    setPreviewStatus("Preview com os dados do exemplo carregados.", false);
+    requestPreview({ useExample: false, silent: true });
   }
 
   async function refreshCatalog() {
@@ -527,6 +957,7 @@
         buildTypeGrid();
         var activeBtn = document.querySelector('[data-card-kind="' + activeKind + '"]');
         if (activeBtn) { activeBtn.classList.add("active"); }
+        if (!hasAnyFieldValue()) { setActiveKind(activeKind); }
         if (UI.loadWallpapers) {
           try { await UI.loadWallpapers(); } catch (wallpaperError) {}
         }
@@ -565,6 +996,12 @@
   }
 
   function bindStudio() {
+    ensureExtraStudioControls();
+    var studioPanel = $("subtab-studio");
+    if (studioPanel) {
+      studioPanel.addEventListener("input", handleStudioControlEvent);
+      studioPanel.addEventListener("change", handleStudioControlEvent);
+    }
     var presetSelect = $("studio-preset");
     if (presetSelect) {
       presetSelect.addEventListener("change", function () {
@@ -632,27 +1069,10 @@
     if (previewBtn) {
       previewBtn.addEventListener("click", function () {
         UI.withLoading(previewBtn, async function () {
-          var response = await apiFetch("/api/cards/preview", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              kind: activeKind,
-              payload: collectPayload(),
-              sample_t: Number(slider ? slider.value : 50) / 100,
-              aspect_preset: aspectSelect ? aspectSelect.value : "landscape_16_9",
-              alpha: Boolean(alphaCheck && alphaCheck.checked)
-            })
-          });
-          var blob = await response.blob();
-          var img = $("studio-preview-img");
-          if (img) {
-            if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); }
-            previewObjectUrl = URL.createObjectURL(blob);
-            img.src = previewObjectUrl;
-            img.style.display = "block";
-          }
-          updatePreviewFrame();
-        }).catch(function (e) { toast(e.message, "error"); });
+          var useExample = !hasAnyFieldValue() && Boolean(getCardExample(activeKind));
+          if (useExample) { setPreviewBadge(true); }
+          await requestPreview({ manual: true, useExample: useExample });
+        });
       });
     }
     var generateBtn = $("studio-generate-btn");
@@ -779,6 +1199,8 @@
     },
     setActiveKind: setActiveKind,
     collectPayload: collectPayload,
-    collectStyle: collectStyle
+    collectStyle: collectStyle,
+    requestPreview: requestPreview,
+    randomizeStyle: randomizeStyleControls
   };
 })();

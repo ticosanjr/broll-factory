@@ -1466,6 +1466,453 @@
 
   bindDrawerOnce();
 
+  /* ---------------- Ajuda universal, árvore de labels e painel rápido de tags (v0.13) ---------------- */
+
+  var helpPopoverBound = false;
+  var helpPopoverActiveTarget = null;
+  var helpPopoverHideTimer = null;
+
+  function ensureHelpPopover() {
+    var popover = document.getElementById("help-popover");
+    if (popover) { return popover; }
+    popover = el("div", "help-popover");
+    popover.id = "help-popover";
+    popover.setAttribute("role", "tooltip");
+    popover.setAttribute("aria-live", "polite");
+    popover.hidden = true;
+    document.body.appendChild(popover);
+    return popover;
+  }
+
+  function helpTextForTarget(target) {
+    if (!target) { return ""; }
+    var text = target.getAttribute("data-help")
+      || target.getAttribute("data-tooltip")
+      || target.getAttribute("title")
+      || "";
+    return String(text || "").trim();
+  }
+
+  function positionHelpPopover(popover, target) {
+    if (!popover || !target) { return; }
+    var rect = target.getBoundingClientRect();
+    var margin = 8;
+    var viewportWidth = window.innerWidth || document.documentElement.clientWidth || 1024;
+    var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 768;
+    var popRect = popover.getBoundingClientRect();
+    var width = popRect.width || Math.min(380, viewportWidth - 16);
+    var height = popRect.height || 80;
+    var left = rect.left;
+    if (left + width > viewportWidth - margin) { left = viewportWidth - width - margin; }
+    if (left < margin) { left = margin; }
+    var top = rect.bottom + 8;
+    if (top + height > viewportHeight - margin) {
+      var above = rect.top - height - 8;
+      top = above >= margin ? above : Math.max(margin, viewportHeight - height - margin);
+    }
+    if (top < margin) { top = margin; }
+    popover.style.left = Math.round(left) + "px";
+    popover.style.top = Math.round(top) + "px";
+  }
+
+  function showHelpPopover(target, sticky) {
+    var text = helpTextForTarget(target);
+    if (!text) { return; }
+    if (helpPopoverHideTimer) {
+      clearTimeout(helpPopoverHideTimer);
+      helpPopoverHideTimer = null;
+    }
+    var popover = ensureHelpPopover();
+    popover.replaceChildren();
+    popover.appendChild(el("div", "help-popover-title", "Ajuda"));
+    popover.appendChild(el("div", "help-popover-body", text));
+    popover.hidden = false;
+    popover.dataset.sticky = sticky === true ? "true" : "false";
+    helpPopoverActiveTarget = target;
+    if (target && typeof target.setAttribute === "function") {
+      target.setAttribute("aria-expanded", "true");
+    }
+    positionHelpPopover(popover, target);
+    positionHelpPopover(popover, target);
+  }
+
+  function hideHelpPopover() {
+    var popover = document.getElementById("help-popover");
+    if (!popover) { return; }
+    popover.hidden = true;
+    popover.dataset.sticky = "false";
+    if (helpPopoverActiveTarget && typeof helpPopoverActiveTarget.setAttribute === "function") {
+      helpPopoverActiveTarget.setAttribute("aria-expanded", "false");
+    }
+    helpPopoverActiveTarget = null;
+  }
+
+  function scheduleHideHelpPopover() {
+    if (helpPopoverHideTimer) { clearTimeout(helpPopoverHideTimer); }
+    helpPopoverHideTimer = setTimeout(function () {
+      helpPopoverHideTimer = null;
+      var popover = document.getElementById("help-popover");
+      if (!popover || popover.hidden) { return; }
+      if (popover.dataset.sticky === "true") { return; }
+      if (popover.matches && popover.matches(":hover")) { return; }
+      hideHelpPopover();
+    }, 120);
+  }
+
+  function bindHelpPopovers() {
+    if (helpPopoverBound) { return; }
+    helpPopoverBound = true;
+    var triggerSelector = ".help-tip, h2[data-tooltip], h3[data-tooltip], h4[data-tooltip]";
+
+    document.addEventListener("click", function (event) {
+      var target = event.target;
+      if (!target || typeof target.closest !== "function") { return; }
+      var tip = target.closest(".help-tip");
+      if (tip) {
+        event.preventDefault();
+        event.stopPropagation();
+        var popover = ensureHelpPopover();
+        if (!popover.hidden && helpPopoverActiveTarget === tip && popover.dataset.sticky === "true") {
+          hideHelpPopover();
+        } else {
+          showHelpPopover(tip, true);
+        }
+        return;
+      }
+      var heading = target.closest("h2[data-tooltip], h3[data-tooltip], h4[data-tooltip]");
+      if (heading) {
+        showHelpPopover(heading, true);
+        return;
+      }
+      if (!target.closest("#help-popover")) {
+        hideHelpPopover();
+      }
+    });
+
+    document.addEventListener("mouseover", function (event) {
+      var target = event.target;
+      if (!target || typeof target.closest !== "function") { return; }
+      var trigger = target.closest(triggerSelector);
+      if (trigger) {
+        if (helpPopoverActiveTarget !== trigger || ensureHelpPopover().hidden) {
+          showHelpPopover(trigger, false);
+        }
+        return;
+      }
+      if (target.closest("#help-popover") && helpPopoverHideTimer) {
+        clearTimeout(helpPopoverHideTimer);
+        helpPopoverHideTimer = null;
+      }
+    });
+
+    document.addEventListener("mouseout", function (event) {
+      var target = event.target;
+      if (!target || typeof target.closest !== "function") { return; }
+      var trigger = target.closest(triggerSelector);
+      if (!trigger) { return; }
+      var related = event.relatedTarget;
+      if (related && (related === trigger || (trigger.contains && trigger.contains(related)))) { return; }
+      if (related && typeof related.closest === "function"
+        && (related.closest("#help-popover") || related.closest(triggerSelector))) {
+        return;
+      }
+      scheduleHideHelpPopover();
+    });
+
+    document.addEventListener("focusin", function (event) {
+      var target = event.target;
+      if (!target || typeof target.closest !== "function") { return; }
+      var trigger = target.closest(triggerSelector);
+      if (trigger) { showHelpPopover(trigger, false); }
+    });
+    document.addEventListener("focusout", function (event) {
+      var target = event.target;
+      if (!target || typeof target.closest !== "function") { return; }
+      if (target.closest(triggerSelector)) { scheduleHideHelpPopover(); }
+    });
+
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") { hideHelpPopover(); }
+    });
+    window.addEventListener("resize", function () {
+      var popover = document.getElementById("help-popover");
+      if (popover && !popover.hidden && helpPopoverActiveTarget) {
+        positionHelpPopover(popover, helpPopoverActiveTarget);
+      }
+    });
+    window.addEventListener("scroll", function () {
+      var popover = document.getElementById("help-popover");
+      if (popover && !popover.hidden && helpPopoverActiveTarget) {
+        positionHelpPopover(popover, helpPopoverActiveTarget);
+      }
+    }, true);
+
+    var existingPopover = ensureHelpPopover();
+    existingPopover.addEventListener("mouseenter", function () {
+      if (helpPopoverHideTimer) {
+        clearTimeout(helpPopoverHideTimer);
+        helpPopoverHideTimer = null;
+      }
+    });
+    existingPopover.addEventListener("mouseleave", function () {
+      scheduleHideHelpPopover();
+    });
+  }
+
+  function renderLabelTree(labels, opts) {
+    var options = opts || {};
+    var list = Array.isArray(labels) ? labels.slice() : [];
+    var selected = options.selectedSlug || options.selected || "";
+    if (Array.isArray(selected)) { selected = selected[0] || ""; }
+    selected = String(selected || "");
+    var container = el("div", "label-tree");
+    var bySlug = {};
+    var order = [];
+    list.forEach(function (item) {
+      if (!item || !item.slug) { return; }
+      var slug = String(item.slug);
+      bySlug[slug] = { label: item, children: [] };
+      order.push(slug);
+    });
+    var roots = [];
+    order.forEach(function (slug) {
+      var node = bySlug[slug];
+      var parent = node.label.parent_slug ? String(node.label.parent_slug) : "";
+      if (parent && bySlug[parent] && parent !== slug) {
+        bySlug[parent].children.push(node);
+      } else {
+        roots.push(node);
+      }
+    });
+    function sortNodes(nodes) {
+      nodes.sort(function (a, b) {
+        var aName = String(a.label.name || a.label.slug || "");
+        var bName = String(b.label.name || b.label.slug || "");
+        return aName.localeCompare(bName, "pt-BR", { sensitivity: "base" });
+      });
+      nodes.forEach(function (node) { sortNodes(node.children); });
+    }
+    sortNodes(roots);
+    if (!order.length) {
+      container.appendChild(el("div", "label-tree-empty muted", "Nenhuma label cadastrada."));
+      return container;
+    }
+    if (!roots.length) {
+      order.forEach(function (slug) { roots.push(bySlug[slug]); });
+    }
+    var visited = {};
+    function renderNode(node, depth) {
+      var label = node.label;
+      var slug = String(label.slug || "");
+      var wrapper = el("div", "label-tree-node");
+      wrapper.dataset.labelSlug = slug;
+      wrapper.dataset.depth = String(depth);
+      if (visited[slug]) { return wrapper; }
+      visited[slug] = true;
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "label-tree-item" + (slug === selected ? " active" : "");
+      button.dataset.labelSlug = slug;
+      button.dataset.depth = String(depth);
+      if (label.full_path) { button.dataset.fullPath = String(label.full_path); }
+      button.setAttribute("aria-pressed", slug === selected ? "true" : "false");
+      button.setAttribute("title", String(label.description || label.name || slug));
+      var color = /^#[0-9a-fA-F]{6}$/.test(String(label.color || ""))
+        ? String(label.color)
+        : "#4f8cff";
+      button.style.borderColor = color;
+      if (slug === selected) { button.style.background = color; }
+      if (window.__BrollIcons && typeof window.__BrollIcons.svg === "function") {
+        button.appendChild(window.__BrollIcons.svg(depth > 0 ? "sub_folder" : "folder", 14));
+      }
+      button.appendChild(el("span", "label-tree-name", String(label.name || slug)));
+      var count = document.createElement("span");
+      count.className = "label-tree-count";
+      count.textContent = String(Number(label.asset_count || 0));
+      button.appendChild(count);
+      button.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof options.onSelect === "function") {
+          options.onSelect(slug, label);
+        }
+      });
+      wrapper.appendChild(button);
+      if (node.children.length) {
+        var childBox = el("div", "label-tree-children");
+        node.children.forEach(function (child) {
+          if (!visited[String(child.label.slug || "")]) {
+            childBox.appendChild(renderNode(child, depth + 1));
+          }
+        });
+        if (childBox.childNodes.length) { wrapper.appendChild(childBox); }
+      }
+      return wrapper;
+    }
+    roots.forEach(function (root) {
+      var slug = String(root.label.slug || "");
+      if (!visited[slug]) { container.appendChild(renderNode(root, 0)); }
+    });
+    order.forEach(function (slug) {
+      if (!visited[slug]) { container.appendChild(renderNode(bySlug[slug], 0)); }
+    });
+    return container;
+  }
+
+  function createQuickTagPanel(mediaType, currentTags, onToggle) {
+    var mt = String(mediaType || "video");
+    var tags = Array.isArray(currentTags) ? currentTags.map(String) : [];
+    var activeCategory = "all";
+    var catalog = [];
+    var revision = 0;
+    var panel = el("div", "tag-quick-panel");
+    var filtersBox = el("div", "tag-quick-filters");
+    var optionsBox = el("div", "tag-quick-options");
+    var statusEl = el("div", "muted", "Carregando tags...");
+    panel.appendChild(filtersBox);
+    panel.appendChild(optionsBox);
+    panel.appendChild(statusEl);
+
+    function tagPrefix(tag) {
+      var text = String(tag || "");
+      var index = text.indexOf(":");
+      return index > 0 ? text.slice(0, index) : "outros";
+    }
+
+    function render() {
+      filtersBox.replaceChildren();
+      filtersBox.hidden = false;
+      var categories = ["all"];
+      catalog.forEach(function (item) {
+        var prefix = tagPrefix(item.tag);
+        if (categories.indexOf(prefix) === -1) { categories.push(prefix); }
+      });
+      if (categories.length <= 2) {
+        filtersBox.hidden = true;
+      } else {
+        categories.forEach(function (category) {
+          var filterBtn = document.createElement("button");
+          filterBtn.type = "button";
+          filterBtn.className = "tag-quick-filter" + (category === activeCategory ? " active" : "");
+          filterBtn.textContent = category === "all" ? "Todos" : category;
+          filterBtn.dataset.category = category;
+          filterBtn.addEventListener("click", function (event) {
+            event.preventDefault();
+            event.stopPropagation();
+            activeCategory = category;
+            render();
+          });
+          filtersBox.appendChild(filterBtn);
+        });
+      }
+      optionsBox.replaceChildren();
+      var visible = catalog.filter(function (item) {
+        return activeCategory === "all" || tagPrefix(item.tag) === activeCategory;
+      });
+      if (!visible.length) {
+        optionsBox.appendChild(el("span", "muted", "Nenhuma tag disponível para este tipo."));
+        return;
+      }
+      visible.forEach(function (item) {
+        var isActive = tags.indexOf(item.tag) !== -1;
+        var optionBtn = document.createElement("button");
+        optionBtn.type = "button";
+        optionBtn.className = "tag-quick-option" + (isActive ? " active" : "");
+        optionBtn.dataset.tag = item.tag;
+        optionBtn.setAttribute("aria-pressed", isActive ? "true" : "false");
+        optionBtn.addEventListener("click", function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+          var wasActive = tags.indexOf(item.tag) !== -1;
+          var next = tags.slice();
+          if (wasActive) {
+            next = next.filter(function (tag) { return tag !== item.tag; });
+          } else {
+            next.push(item.tag);
+          }
+          var previous = tags.slice();
+          tags = next.slice();
+          render();
+          var currentRevision = ++revision;
+          var result;
+          try {
+            result = typeof onToggle === "function"
+              ? onToggle(item.tag, !wasActive)
+              : null;
+          } catch (error) {
+            tags = previous;
+            render();
+            toast(error && error.message ? error.message : String(error), "error");
+            return;
+          }
+          if (result && typeof result.then === "function") {
+            statusEl.textContent = "Salvando tag...";
+            result.then(function (updated) {
+              if (currentRevision !== revision) { return; }
+              if (Array.isArray(updated)) { tags = updated.map(String); }
+              statusEl.textContent = "";
+              render();
+            }).catch(function (error) {
+              if (currentRevision !== revision) { return; }
+              tags = previous;
+              statusEl.textContent = "";
+              render();
+              toast(error && error.message ? error.message : String(error), "error");
+            });
+          } else {
+            if (Array.isArray(result)) { tags = result.map(String); }
+            statusEl.textContent = "";
+            render();
+          }
+        });
+        optionBtn.appendChild(el("span", null, item.tag));
+        var count = document.createElement("span");
+        count.className = "tag-quick-count";
+        count.textContent = String(Number(item.count || 0));
+        optionBtn.appendChild(count);
+        optionsBox.appendChild(optionBtn);
+      });
+    }
+
+    function refresh(force) {
+      return loadTags(mt, force === true)
+        .then(function (rows) {
+          catalog = normalizeTagCatalog(rows);
+          statusEl.textContent = "";
+          render();
+          return catalog.slice();
+        })
+        .catch(function () {
+          catalog = [];
+          statusEl.textContent = "Não foi possível carregar as tags.";
+          render();
+          return [];
+        });
+    }
+
+    panel.setCurrentTags = function (nextTags) {
+      tags = Array.isArray(nextTags) ? nextTags.map(String) : [];
+      render();
+    };
+    panel.getTags = function () { return tags.slice(); };
+    panel.refresh = function (force) { return refresh(force); };
+    panel.tagQuickPanel = {
+      getTags: panel.getTags,
+      setCurrentTags: panel.setCurrentTags,
+      refresh: panel.refresh
+    };
+
+    render();
+    refresh(false);
+    return panel;
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bindHelpPopovers);
+  } else {
+    bindHelpPopovers();
+  }
+
   /* Paleta de comandos (Ctrl+K) */
   var cmdPaletteCommands = null;
 
@@ -1631,6 +2078,9 @@
     invalidateTags: invalidateTags,
     generateBrollFromAsset: generateBrollFromAsset,
     createGenerateBrollButton: createGenerateBrollButton,
+    bindHelpPopovers: bindHelpPopovers,
+    renderLabelTree: renderLabelTree,
+    createQuickTagPanel: createQuickTagPanel,
     CmdPalette: {
       open: cmdPaletteOpen,
       close: cmdPaletteClose,

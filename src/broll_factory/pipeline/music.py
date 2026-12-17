@@ -113,6 +113,17 @@ class MusicIngestPipeline:
             thumb_path = thumb_root / f"{stem}.png"
             generate_waveform_png(final_path, thumb_path)
             resolved_bpm = float(bpm) if bpm is not None else estimate_bpm(final_path)
+            existing_tags: list[str] = []
+            lister = getattr(self.repo, "list_tags_by_media_type", None)
+            if callable(lister):
+                for row in lister("music"):
+                    tag = (
+                        str(row.get("tag", "") or "").strip()
+                        if isinstance(row, dict)
+                        else str(getattr(row, "tag", "") or "").strip()
+                    )
+                    if tag and tag not in existing_tags:
+                        existing_tags.append(tag)
             inferred = infer_smart_tags(
                 media_type="music",
                 title=resolved_title,
@@ -122,6 +133,7 @@ class MusicIngestPipeline:
                 file_path=final_path,
                 duration_sec=float(info.duration_sec),
                 bpm=resolved_bpm,
+                existing_tags=existing_tags,
             )
             tags = _merged_music_tags([*mandatory, *inferred], list(extra_tags))
             payload = AssetCreate(

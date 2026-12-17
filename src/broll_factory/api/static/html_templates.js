@@ -23,6 +23,27 @@
   var tagsEditor = null;
   var labelsPicker = null;
   var initialized = false;
+  var templateSchemaCache = {};
+  var schemaFields = {};
+  var schemaSeq = 0;
+  var schemaAbortController = null;
+  var previewAbortController = null;
+  var previewSeq = 0;
+  var templateAutoPreviewTimer = null;
+  var templatePreviewStatusEl = null;
+
+  var TEMPLATE_WALLPAPER_PRESETS = [
+    ["studio_dark", "Studio Dark"],
+    ["midnight_mesh", "Midnight Mesh"],
+    ["ocean_deep", "Ocean Deep"],
+    ["sunset_warm", "Sunset Warm"],
+    ["emerald_dark", "Emerald Dark"],
+    ["slate_grid", "Slate Grid"],
+    ["paper_clean", "Paper Clean"],
+    ["cyber_purple", "Cyber Purple"],
+    ["minimal_black", "Minimal Black"],
+    ["minimal_white", "Minimal White"]
+  ];
 
   function getValue(id) {
     var node = $(id);
@@ -113,6 +134,391 @@
     return payload;
   }
 
+  function isAbortError(error) {
+    if (!error) { return false; }
+    if (error.name === "AbortError") { return true; }
+    return String(error.message || "").toLowerCase().indexOf("abort") !== -1;
+  }
+
+  function setTemplatePreviewStatus(message, isError) {
+    if (!templatePreviewStatusEl) {
+      templatePreviewStatusEl = $("tpl-preview-status");
+      if (!templatePreviewStatusEl) {
+        var img = $("tpl-preview-img");
+        var host = img && img.parentNode ? img.parentNode : null;
+        if (host) {
+          templatePreviewStatusEl = el("div", "muted", "");
+          templatePreviewStatusEl.id = "tpl-preview-status";
+          templatePreviewStatusEl.setAttribute("aria-live", "polite");
+          host.appendChild(templatePreviewStatusEl);
+        }
+      }
+    }
+    if (!templatePreviewStatusEl) { return; }
+    templatePreviewStatusEl.textContent = String(message || "");
+    templatePreviewStatusEl.classList.toggle("field-error", Boolean(isError));
+  }
+
+  function ensureTemplateExtraControls() {
+    var previewBtn = $("tpl-preview-btn");
+    var actionRow = previewBtn && previewBtn.parentNode ? previewBtn.parentNode : null;
+    if (actionRow && actionRow.parentNode && !$("tpl-extra-controls")) {
+      var controls = el("div", "row tpl-extra-controls");
+      controls.id = "tpl-extra-controls";
+      var wpLabel = document.createElement("label");
+      wpLabel.className = "field-label";
+      wpLabel.textContent = "Wallpaper";
+      wpLabel.setAttribute("data-tooltip", "Preset de wallpaper aplicado ao preview/render do template");
+      var wpSelect = document.createElement("select");
+      wpSelect.id = "tpl-wallpaper-preset";
+      wpSelect.setAttribute("data-tooltip", "Wallpaper preset offline para o template HTML");
+      var noneOption = document.createElement("option");
+      noneOption.value = "";
+      noneOption.textContent = "(usar style JSON)";
+      wpSelect.appendChild(noneOption);
+      TEMPLATE_WALLPAPER_PRESETS.forEach(function (pair) {
+        var option = document.createElement("option");
+        option.value = pair[0];
+        option.textContent = pair[1];
+        wpSelect.appendChild(option);
+      });
+      wpLabel.appendChild(wpSelect);
+      controls.appendChild(wpLabel);
+      var kbLabel = document.createElement("label");
+      kbLabel.className = "check";
+      kbLabel.setAttribute("data-tooltip", "Ativa Ken Burns suave no preview/render do template");
+      var kbInput = document.createElement("input");
+      kbInput.type = "checkbox";
+      kbInput.id = "tpl-ken-burns";
+      kbLabel.appendChild(kbInput);
+      kbLabel.appendChild(document.createTextNode(" Ken Burns"));
+      controls.appendChild(kbLabel);
+      var transpLabel = document.createElement("label");
+      transpLabel.className = "check";
+      transpLabel.setAttribute("data-tooltip", "Ativa transparência (alpha) no preview/render");
+      var transpInput = document.createElement("input");
+      transpInput.type = "checkbox";
+      transpInput.id = "tpl-transparent";
+      transpLabel.appendChild(transpInput);
+      transpLabel.appendChild(document.createTextNode(" Transparência (alpha)"));
+      controls.appendChild(transpLabel);
+      actionRow.parentNode.insertBefore(controls, actionRow);
+      wpSelect.addEventListener("change", function () {
+        scheduleTemplateAutoPreview(300);
+      });
+      kbInput.addEventListener("change", function () {
+        scheduleTemplateAutoPreview(300);
+      });
+      transpInput.addEventListener("change", function () {
+        scheduleTemplateAutoPreview(300);
+      });
+    }
+    var newBtnHost = actionRow && actionRow.parentNode ? actionRow.parentNode : null;
+    if (newBtnHost && !$("tpl-new-btn")) {
+      var newBtn = document.createElement("button");
+      newBtn.type = "button";
+      newBtn.id = "tpl-new-btn";
+      newBtn.className = "secondary";
+      newBtn.setAttribute("data-tooltip", "Limpa o formulário para criar um novo Template HTML");
+      if (window.__BrollIcons && typeof window.__BrollIcons.svg === "function") {
+        newBtn.appendChild(window.__BrollIcons.svg("template", 14));
+      }
+      newBtn.appendChild(document.createTextNode(" + Novo Template HTML"));
+      newBtn.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        clearTemplateForm();
+        setStatus("Novo Template HTML: preencha os dados e salve.");
+        var nameInput = $("tpl-name");
+        if (nameInput) { nameInput.focus(); }
+      });
+      var listHeading = null;
+      var headings = document.querySelectorAll("#subtab-templates h4");
+      if (headings && headings.length) { listHeading = headings[0]; }
+      if (listHeading && listHeading.parentNode) {
+        listHeading.parentNode.insertBefore(newBtn, listHeading);
+      } else {
+        newBtnHost.appendChild(newBtn);
+      }
+    }
+    if (!$("tpl-preview-status")) {
+      var previewImg = $("tpl-preview-img");
+      var host = previewImg && previewImg.parentNode ? previewImg.parentNode : null;
+      if (host) {
+        templatePreviewStatusEl = el("div", "muted", "");
+        templatePreviewStatusEl.id = "tpl-preview-status";
+        templatePreviewStatusEl.setAttribute("aria-live", "polite");
+        host.appendChild(templatePreviewStatusEl);
+      }
+    }
+  }
+
+  function ensureTemplateSchemaContainer() {
+    var container = $("tpl-schema-fields");
+    if (container) { return container; }
+    container = el("div", "tpl-schema-fields");
+    container.id = "tpl-schema-fields";
+    var payloadLabel = document.querySelector('label[for="tpl-payload"]');
+    if (payloadLabel && payloadLabel.parentNode) {
+      payloadLabel.parentNode.insertBefore(container, payloadLabel);
+    } else {
+      var previewStage = document.querySelector(".tpl-preview-stage");
+      var host = previewStage && previewStage.parentNode ? previewStage.parentNode : null;
+      if (host) { host.appendChild(container); }
+    }
+    return container;
+  }
+
+  function renderTemplateSchemaFields(schema) {
+    var container = ensureTemplateSchemaContainer();
+    if (!container) { return; }
+    container.replaceChildren();
+    schemaFields = {};
+    var fields = schema && Array.isArray(schema.fields) ? schema.fields : [];
+    if (!fields.length) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    container.appendChild(
+      el("div", "field-label", "Campos do schema (preenchimento rápido)")
+    );
+    fields.forEach(function (field) {
+      if (!field || !field.name) { return; }
+      var name = String(field.name);
+      var wrapper = document.createElement("label");
+      wrapper.setAttribute("for", "tpl-field-" + name);
+      var isBoolean = field.type === "boolean";
+      var input;
+      if (isBoolean) {
+        wrapper.className = "check";
+        input = document.createElement("input");
+        input.type = "checkbox";
+        input.checked = Boolean(field.default);
+        wrapper.appendChild(input);
+        wrapper.appendChild(
+          document.createTextNode(" " + name + (field.required ? " *" : ""))
+        );
+      } else {
+        wrapper.className = "field-label";
+        wrapper.textContent = name + (field.required ? " *" : "");
+        input = document.createElement("input");
+        input.type = field.type === "number" ? "number" : "text";
+        var defaultValue = field.default;
+        if (defaultValue !== undefined && defaultValue !== null && defaultValue !== "Lorem Ipsum") {
+          input.value = String(defaultValue);
+        }
+        input.placeholder = String(defaultValue || "Lorem Ipsum");
+        if (field.type === "number") { input.step = "any"; }
+        wrapper.appendChild(input);
+      }
+      input.id = "tpl-field-" + name;
+      input.name = name;
+      input.setAttribute("data-tpl-schema-field", name);
+      input.setAttribute("data-slot", name);
+      input.setAttribute("aria-label", name);
+      var tipBits = [name + " (" + String(field.type || "string") + ")"];
+      if (field.required) { tipBits.push("obrigatório"); }
+      if (Array.isArray(field.options) && field.options.length) {
+        tipBits.push("opções: " + field.options.join(", "));
+      }
+      if (field.default !== undefined && field.default !== null) {
+        tipBits.push("padrão: " + String(field.default));
+      }
+      var tip = tipBits.join(" · ");
+      input.setAttribute("data-tooltip", tip);
+      wrapper.setAttribute("data-tooltip", tip);
+      input.addEventListener("input", function () {
+        scheduleTemplateAutoPreview(300);
+      });
+      input.addEventListener("change", function () {
+        scheduleTemplateAutoPreview(300);
+      });
+      container.appendChild(wrapper);
+    });
+  }
+
+  function loadTemplateSchema(slug, seqGuard) {
+    if (templateSchemaCache[slug]) {
+      if (seqGuard === undefined || seqGuard === schemaSeq) {
+        renderTemplateSchemaFields(templateSchemaCache[slug]);
+      }
+      return Promise.resolve(templateSchemaCache[slug]);
+    }
+    var seq = ++schemaSeq;
+    if (schemaAbortController) {
+      try { schemaAbortController.abort(); } catch (e) {}
+    }
+    var controller = typeof AbortController !== "undefined"
+      ? new AbortController()
+      : null;
+    schemaAbortController = controller;
+    return apiFetch("/api/templates/" + encodeURIComponent(slug) + "/schema", {
+      signal: controller ? controller.signal : undefined
+    }).then(function (response) { return response.json(); }).then(function (schema) {
+      if (!schema) { return null; }
+      templateSchemaCache[slug] = schema;
+      if (seq === schemaSeq && (activeSlug === slug || editingSlug === slug)) {
+        renderTemplateSchemaFields(schema);
+      }
+      return schema;
+    }).catch(function (error) {
+      if (isAbortError(error)) { return null; }
+      setTemplatePreviewStatus(
+        "Schema: " + (error && error.message ? error.message : String(error)),
+        true
+      );
+      return null;
+    });
+  }
+
+  function collectSchemaValues() {
+    var values = {};
+    Object.keys(schemaFields).forEach(function (name) {
+      var input = schemaFields[name];
+      if (!input) { return; }
+      if (input.type === "checkbox") {
+        values[name] = Boolean(input.checked);
+        return;
+      }
+      var raw = String(input.value || "").trim();
+      if (!raw) { return; }
+      if (input.type === "number" && isFinite(Number(raw))) {
+        values[name] = Number(raw);
+      } else {
+        values[name] = raw;
+      }
+    });
+    return values;
+  }
+
+  function buildTemplatePreviewInputs() {
+    var sampleData = parseJsonField("tpl-payload", "Payload JSON");
+    var styleJson = parseJsonField("tpl-style", "Style JSON");
+    var schemaValues = collectSchemaValues();
+    var mergedSample = Object.assign({}, sampleData || {}, schemaValues);
+    var style = styleJson && typeof styleJson === "object"
+      ? Object.assign({}, styleJson)
+      : {};
+    var wallpaperPreset = getValue("tpl-wallpaper-preset");
+    if (wallpaperPreset) {
+      var existingWallpaper = style.wallpaper && typeof style.wallpaper === "object"
+        ? style.wallpaper
+        : {};
+      style.wallpaper = Object.assign({}, existingWallpaper, {
+        mode: "preset",
+        preset: wallpaperPreset
+      });
+    }
+    var kb = $("tpl-ken-burns");
+    if (kb && kb.checked) {
+      style.ken_burns = true;
+      style.motion_effect = "ken_burns_subtle";
+    }
+    var transparent = $("tpl-transparent");
+    if (transparent && transparent.checked) {
+      style.alpha = true;
+      mergedSample.alpha = true;
+    }
+    return { sampleData: mergedSample, style: style };
+  }
+
+  function scheduleTemplateAutoPreview(delay) {
+    if (templateAutoPreviewTimer) {
+      window.clearTimeout(templateAutoPreviewTimer);
+      templateAutoPreviewTimer = null;
+    }
+    templateAutoPreviewTimer = window.setTimeout(function () {
+      templateAutoPreviewTimer = null;
+      requestTemplatePreview({ silent: true });
+    }, delay == null ? 300 : delay);
+  }
+
+  async function requestTemplatePreview(opts) {
+    var options = opts || {};
+    var slug = activeSlug || editingSlug;
+    if (!slug) { return null; }
+    var seq = ++previewSeq;
+    if (previewAbortController) {
+      try { previewAbortController.abort(); } catch (abortError) {}
+    }
+    var controller = typeof AbortController !== "undefined"
+      ? new AbortController()
+      : null;
+    previewAbortController = controller;
+    var inputs;
+    try {
+      inputs = buildTemplatePreviewInputs();
+    } catch (error) {
+      setTemplatePreviewStatus(error.message, true);
+      if (options.manual) {
+        setRenderStatus("Erro no preview: " + error.message);
+        toast(error.message, "error");
+      }
+      return null;
+    }
+    var body = {
+      aspect_preset: getValue("tpl-aspect") || "landscape_16_9",
+      sample_t: 0.5
+    };
+    if (Object.keys(inputs.sampleData).length) {
+      body.sample_data = inputs.sampleData;
+    }
+    if (Object.keys(inputs.style).length) {
+      body.style = inputs.style;
+    }
+    setTemplatePreviewStatus("Gerando preview automático...", false);
+    try {
+      var response = await apiFetch(
+        "/api/templates/" + encodeURIComponent(slug) + "/preview",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: controller ? controller.signal : undefined
+        }
+      );
+      var blob = await response.blob();
+      if (seq !== previewSeq) { return null; }
+      revokePreviewUrl();
+      var nextUrl = URL.createObjectURL(blob);
+      previewObjectUrl = nextUrl;
+      var img = $("tpl-preview-img");
+      if (img) {
+        img.src = nextUrl;
+        img.style.display = "block";
+      }
+      setTemplatePreviewStatus("Preview automático atualizado para " + slug + ".", false);
+      return blob;
+    } catch (error) {
+      if (isAbortError(error)) { return null; }
+      if (seq !== previewSeq) { return null; }
+      var message = error && error.message ? error.message : String(error);
+      setTemplatePreviewStatus("Preview: " + message, true);
+      if (options.manual) {
+        setRenderStatus("Erro no preview: " + message);
+        toast(message, "error");
+      }
+      return null;
+    }
+  }
+
+  function selectTemplate(record) {
+    if (!record) { return; }
+    var slug = String(record.slug || "");
+    if (!slug) { return; }
+    var isBuiltin = Number(record.id) < 0;
+    activeSlug = slug;
+    editingSlug = isBuiltin ? null : slug;
+    updateSaveButtonLabel();
+    renderTemplateList();
+    setStatus("Template selecionado: " + slug);
+    setFormError("");
+    renderTemplateSchemaFields({ fields: [] });
+    loadTemplateSchema(slug);
+    requestTemplatePreview({ silent: true });
+  }
+
   function renderTemplateList() {
     var box = $("tpl-list");
     if (!box) { return; }
@@ -169,15 +575,19 @@
         activeSlug === slug ? "Selecionado" : "Selecionar"
       );
       selectBtn.type = "button";
-      selectBtn.addEventListener("click", function () {
-        activeSlug = slug;
-        editingSlug = isBuiltin ? null : slug;
-        updateSaveButtonLabel();
-        renderTemplateList();
-        setStatus("Template selecionado: " + slug);
+      selectBtn.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        selectTemplate(record);
       });
       actions.appendChild(selectBtn);
       card.appendChild(actions);
+      card.addEventListener("click", function (event) {
+        if (event.target && event.target.closest && event.target.closest("button")) {
+          return;
+        }
+        selectTemplate(record);
+      });
       box.appendChild(card);
     });
   }
@@ -225,6 +635,8 @@
           detail && typeof detail.html_content === "string" ? detail.html_content : ""
         );
         setStatus("Editando " + slug + ". Ajuste o HTML ou os metadados e salve.");
+        loadTemplateSchema(slug);
+        requestTemplatePreview({ silent: true });
       })
       .catch(function (error) {
         var message = error && error.message ? error.message : String(error);
@@ -234,6 +646,14 @@
   }
 
   function clearTemplateForm() {
+    if (previewAbortController) {
+      try { previewAbortController.abort(); } catch (e) {}
+    }
+    previewSeq += 1;
+    if (schemaAbortController) {
+      try { schemaAbortController.abort(); } catch (schemaError) {}
+    }
+    schemaSeq += 1;
     revokePreviewUrl();
     var previewImg = $("tpl-preview-img");
     if (previewImg) {
@@ -246,9 +666,16 @@
     setFormError("");
     setStatus("");
     setRenderStatus("");
+    setTemplatePreviewStatus("", false);
+    renderTemplateSchemaFields({ fields: [] });
     ["tpl-name", "tpl-description", "tpl-html", "tpl-payload", "tpl-style", "tpl-source-url"]
       .forEach(function (id) { setValue(id, ""); });
     setValue("tpl-duration", "5");
+    setValue("tpl-wallpaper-preset", "");
+    var kb = $("tpl-ken-burns");
+    if (kb) { kb.checked = false; }
+    var transp = $("tpl-transparent");
+    if (transp) { transp.checked = false; }
     if (tagsEditor && typeof tagsEditor.setTags === "function") {
       tagsEditor.setTags([]);
     }
@@ -410,6 +837,10 @@
           setStatus("Template salvo: " + editingSlug);
           toast(wasEditing ? "Template atualizado." : "Template criado.", "success");
           await loadTemplates();
+          if (activeSlug) {
+            loadTemplateSchema(activeSlug);
+            requestTemplatePreview({ silent: true });
+          }
         }
       });
     }
@@ -453,54 +884,12 @@
     var previewBtn = $("tpl-preview-btn");
     if (previewBtn) {
       previewBtn.addEventListener("click", function () {
-        revokePreviewUrl();
-        var previewImg = $("tpl-preview-img");
-        if (previewImg) {
-          previewImg.removeAttribute("src");
-          previewImg.style.display = "none";
-        }
         withLoading(previewBtn, async function () {
           var slug = await ensureActiveTemplateSlug();
           if (!slug) { return; }
-          var sampleData;
-          var styleJson;
-          try {
-            sampleData = parseJsonField("tpl-payload", "Payload JSON");
-            styleJson = parseJsonField("tpl-style", "Style JSON");
-          } catch (error) {
-            toast(error.message, "error");
-            return;
-          }
-          revokePreviewUrl();
-          setRenderStatus("Gerando preview com Lorem Ipsum...");
-          try {
-            var body = {
-              aspect_preset: getValue("tpl-aspect") || "landscape_16_9",
-              sample_t: 0.5,
-            };
-            if (sampleData !== null) { body.sample_data = sampleData; }
-            if (styleJson !== null) { body.style = styleJson; }
-            var response = await apiFetch(
-              "/api/templates/" + encodeURIComponent(slug) + "/preview",
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(body),
-              }
-            );
-            var blob = await response.blob();
-            revokePreviewUrl();
-            var nextUrl = URL.createObjectURL(blob);
-            previewObjectUrl = nextUrl;
-            var img = $("tpl-preview-img");
-            if (img) {
-              img.src = nextUrl;
-              img.style.display = "block";
-            }
+          var blob = await requestTemplatePreview({ manual: true });
+          if (blob) {
             setRenderStatus("Preview Lorem Ipsum gerado para " + slug + ".");
-          } catch (error) {
-            setRenderStatus("Erro no preview: " + (error && error.message ? error.message : String(error)));
-            toast(error && error.message ? error.message : String(error), "error");
           }
         });
       });
@@ -512,12 +901,11 @@
         withLoading(renderBtn, async function () {
           var slug = await ensureActiveTemplateSlug();
           if (!slug) { return; }
-          var payloadData;
-          var styleJson;
+          var previewInputs;
           try {
-            payloadData = parseJsonField("tpl-payload", "Payload JSON");
-            styleJson = parseJsonField("tpl-style", "Style JSON");
+            previewInputs = buildTemplatePreviewInputs();
           } catch (error) {
+            setRenderStatus("Erro no render: " + error.message);
             toast(error.message, "error");
             return;
           }
@@ -544,7 +932,9 @@
             }
           });
           var body = {
-            style: styleJson,
+            style: Object.keys(previewInputs.style).length
+              ? previewInputs.style
+              : null,
             duration_sec: duration,
             fps: Math.round(fps),
             aspect_preset: getValue("tpl-aspect") || "landscape_16_9",
@@ -553,7 +943,9 @@
             labels: subsetKnownLabels(selectedTemplateLabels),
             auto_approve: false,
           };
-          if (payloadData !== null) { body.payload = payloadData; }
+          if (Object.keys(previewInputs.sampleData).length) {
+            body.payload = previewInputs.sampleData;
+          }
           setRenderStatus("Renderizando B-roll animado...");
           try {
             var response = await apiFetch(
@@ -588,7 +980,18 @@
   function init() {
     if (initialized) { return; }
     initialized = true;
+    ensureTemplateExtraControls();
     bindTemplateForm();
+    ["tpl-style", "tpl-payload", "tpl-aspect"].forEach(function (id) {
+      var node = $(id);
+      if (!node) { return; }
+      node.addEventListener("input", function () {
+        scheduleTemplateAutoPreview(300);
+      });
+      node.addEventListener("change", function () {
+        scheduleTemplateAutoPreview(300);
+      });
+    });
     updateSaveButtonLabel();
     var subtabBtn = document.querySelector('[data-subtab="templates"]');
     if (subtabBtn) {

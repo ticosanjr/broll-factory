@@ -31,18 +31,19 @@ def client(tmp_path: Path) -> TestClient:
     return TestClient(app)
 
 
-def test_root_page_has_six_tabs(client: TestClient) -> None:
+def test_root_page_has_seven_tabs(client: TestClient) -> None:
     response = client.get("/")
     assert response.status_code == 200
     assert "text/html" in response.headers.get("content-type", "")
     body = response.text
     for label in [
-        "Inbox",
+        "Curadoria",
         "Collection",
-        "Ingestão &amp; Criação",
+        "Criação &amp; Ingestão",
         "Entidades &amp; YouTube",
-        "Roteiro &amp; FCPXML",
-        "Diagnóstico &amp; Sistema",
+        "Roteiro &amp; Sugestões",
+        "Preferências &amp; Taxonomia",
+        "Diagnóstico &amp; Logs",
     ]:
         assert label in body
     for panel_id in [
@@ -51,10 +52,13 @@ def test_root_page_has_six_tabs(client: TestClient) -> None:
         "tab-ingest",
         "tab-entities",
         "tab-script",
+        "tab-preferences",
         "tab-system",
     ]:
         assert panel_id in body
     assert "/static/styles.css" in body
+    assert "/static/icons.js" in body
+    assert "/static/curation_ui.js" in body
     assert "/static/app.js" in body
 
 
@@ -102,7 +106,8 @@ def test_ui_flow_markers_present(client: TestClient) -> None:
         "Gerar Pack Músicas Inicial (4 beds)",
         "Fatiar para Entidade",
         "Planejar B-rolls",
-        "Exportar FCPXML 1.9",
+        "Roteiro &amp; Sugestões",
+        "Kdenlive",
         "job-progress-bar",
         "batch-select",
         "Aprovar Selecionados",

@@ -4,18 +4,32 @@ Plataforma local, custo 0, para construir, buscar e montar uma biblioteca de
 B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 (RTX 3060 com fallback CPU; também roda em Linux/macOS):
 
+- **Versão atual: `v0.13.0`** — arquitetura realinhada por classes de asset
+  (`video`, `image`, `sfx`, `music` e templates/overlays HTML), com **Curadoria**
+  (antigo Inbox), **Collection** com Sublabels hierárquicas, conversão
+  bidirecional **Imagem ↔ Vídeo** (`generate-broll` e `extract-images`),
+  rejeição com deleção automática e logs verbosos de curadoria (`curation`)
 - Quatro tipos de recurso separados (`video`, `image`, `sfx`, `music`) com
-  auto-tagging determinístico (`infer_smart_tags`) e taxonomia `ent:`, `tipo:`,
-  `tema:`, `uso:`, `sfx:`, `music:`, `mood:`, `fmt:`, `orient:`, `src:`
-- WebUI v0.12 com **Collection** (somente aprovados, busca livre no topo com
-  debounce, abas Vídeos/Imagens/Efeitos/Músicas), Inbox com edição inline
-  (título, descrição, chips de tags e Labels por card), saída animada suave ao
-  aprovar/rejeitar, painel de gestão de Tags por tipo e Labels (pastas),
-  ícone/favicon SVG próprio e sub-aba **Templates HTML**
+  auto-tagging determinístico (`infer_smart_tags`), reutilização de tags já
+  existentes no banco por `media_type` (`match_existing_tags`) e taxonomia
+  `ent:`, `tipo:`, `tema:`, `uso:`, `sfx:`, `music:`, `mood:`, `fmt:`,
+  `orient:`, `src:`, `img:`, `vid:`
+- WebUI **v0.13.0** com 7 áreas (`Curadoria`, `Collection`, `Criação & Ingestão`,
+  `Entidades & YouTube`, `Roteiro & Sugestões`, `Preferências & Taxonomia` e
+  `Diagnóstico & Logs`), biblioteca offline de ícones SVG (`icons.js`),
+  componente unificado de card (`curation_ui.js`), tooltips/ajuda `?`
+  universais, acordeão de detalhes, painel clicável de tags, propagação de tags
+  (`Mesclar`/`Substituir`), árvore de Labels/Sublabels e logs expansíveis
+- **Criação & Ingestão multi-estilo/aleatória**: receitas 1-clique, seleção de
+  múltiplos estilos (`style_variants`), `randomize_styles` por URL com seed
+  determinística, Estúdio de Cards e Templates HTML com auto-preview imediato
+  (`AbortController` + debounce), `Estilo Aleatório`, schema dinâmico
+  (`/api/cards/{kind}/schema`, `/api/templates/{slug}/schema`) e controles de
+  wallpaper/Ken Burns/transparência
 - Templates HTML gerenciados como assets (`/api/templates/*`, `templates` na
   CLI, `list_html_templates`/`render_html_template_broll` no MCP): CRUD, preview
-  **"Lorem Ipsum"** em 1 clique e render animado de HTML livre ou completo
-  (`__initTemplate`/`__renderFrame`)
+  **"Lorem Ipsum"** automático em 1 clique, formulário dinâmico a partir de
+  `data-slot`/`{{mustache}}` e render animado de HTML livre ou completo
 - Receitas de ingestão 1-clique (11 built-in + customizadas) com barra de
   receitas na Ingestão, preview individual por link (`<select>` de receita por
   URL), `default_recipe`/`url_recipes` e `labels` no job de ingestão
@@ -93,7 +107,14 @@ broll-factory ingest "https://x.com/user/status/123" --tag ent:exemplo
 broll-factory ingest "https://example.com" --recipe site_elegant_3d --page-zoom 1.12 --window-distance far --label canal-a
 broll-factory ingest --urls-file links.txt --site-duration 12 --site-camera gentle_orbit --site-scroll down --dedup-mode per_anchor --slice-long
 broll-factory ingest "https://example.com" --scroll-easing slow_fast_slow --camera-easing ease_in_out_cubic --zoom-easing ease_in_out_sine --zoom-start 1.0 --zoom-end 1.06 --viewport-mode mobile --site-aspect portrait_9_16 --no-chrome --wallpaper-preset sunset_warm
+broll-factory ingest "https://example.com" --style-variant site_elegant_3d --style-variant site_distant_wallpaper --randomize-styles
 broll-factory ingest-image ./foto.png --label canal-a --source-url "https://example.com/foto" --generate-broll --approve --json
+broll-factory extract-images 42 --count 4 --label canal-a --tag tema:frame --auto-approve --json
+broll-factory inspect-template stat --json
+broll-factory inspect-template meu-template-html --json
+broll-factory suggest-script --file roteiro.txt --max-per-class 3 --min-score 0.15 --json
+broll-factory labels --create "Canal Paula" --slug canal-paula --json
+broll-factory labels --create "IA Notícias" --parent canal-paula --json
 broll-factory labels --json
 broll-factory recipes --json
 broll-factory templates --json
@@ -129,49 +150,55 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
 
 ## API, UI e MCP
 
-- `broll-factory serve` sobe a API FastAPI + WebUI v0.12 em 6 abas: Inbox em
-  2 colunas com preview de imagem, edição inline de título/descrição, chips de
-  tags e Labels por card, saída animada suave ao aprovar/rejeitar e navegação
-  `J`/`K`; **Collection** somente com itens aprovados, busca livre no topo com
-  debounce de 220ms, abas por tipo (Vídeos/Imagens/Efeitos/Músicas), barra de
-  Labels (pastas), gestão de Tags por tipo e botão **Gerar B-roll (Vídeo)** em
-  imagens; Ingestão & Criação com Receitas 1-Clique, preview individual por
-  link (`link-recipe-select`), controles `page_zoom`/`window_distance`, Upload
-  Local com **Upload de Imagem**, Estúdio Visual com 13 cards e sub-aba
-  **Templates HTML** com preview **Lorem Ipsum** e render animado; além de
-  Entidades & Descoberta YouTube, Roteiro & FCPXML com barra de cobertura, e
-  Diagnóstico & Sistema com manutenção do banco (reindex/GC/backup) e
-  configuração MCP — tudo com ícone/favicon SVG offline, tooltips, dock
-  global de jobs, toasts por severidade e confirmações.
+- `broll-factory serve` sobe a API FastAPI + WebUI **v0.13.0** em 7 abas:
+  **Curadoria** (antigo Inbox) com cards grandes, preview inline, edição rápida
+  de título/tags/Labels, acordeão de detalhes, propagação de tags e rejeição
+  com deleção automática; **Collection** somente com aprovados, busca livre,
+  árvore hierárquica de Labels/Sublabels e abas por classe preservando filtros;
+  **Criação & Ingestão** com receitas multi-estilo/aleatórias, upload local,
+  Estúdio Visual (auto-preview, `Estilo Aleatório`, schema tooltips) e Templates
+  HTML (auto-preview + schema dinâmico); **Entidades & YouTube** com thumbnail e
+  embed exclusivo; **Roteiro & Sugestões** com `POST /api/script/suggest-assets`
+  para Kdenlive/MCP; **Preferências & Taxonomia** com Tags por tipo,
+  Labels/Sublabels e biblioteca de Wallpapers; e **Diagnóstico & Logs** com logs
+  filtráveis por categoria e detalhes JSON expansíveis. Tudo offline com ícones
+  SVG (`icons.js`), `curation_ui.js`, favicon próprio e ajuda `?` universal.
 - Endpoints em destaque: `/api/assets` (paginado/ordenado com `X-Total-Count`,
-  filtros `labels` e `media_type`), `/api/assets/batch-status`,
-  `/api/assets/batch-tags`, `/api/assets/batch-labels`,
+  filtros `labels`, `include_sublabels`, `media_type` e `status`),
+  `/api/assets/batch-status`, `/api/assets/batch-tags`,
+  `/api/assets/batch-labels`, `/api/assets/copy-tags`,
   `/api/assets/{id}/tags`, `/api/assets/{id}/labels`,
-  `/api/assets/{id}/generate-broll`, `/api/assets/{id}/apply-wallpaper`,
-  `/api/labels` (`GET`/`POST`/`PATCH`/`DELETE`), `/api/tags`
-  (`GET`/`DELETE`) e `/api/tags/rename`, `/api/upload/image`, `/api/wallpapers`
-  (`GET`/`POST`/`DELETE`), `/wallpapers/{name}`, `/api/templates`
-  (`GET`/`POST`/`PUT`/`DELETE`, `/preview`, `/render`), `/api/recipes`
-  (`GET`/`POST`/`DELETE`), `/api/ingest/preview-urls`,
-  `/api/cards/extract-news-meta`, `/api/cards/*`, `/api/jobs/ingest`
-  (`default_recipe`/`url_recipes`/`labels`), `/api/jobs/slice-entity`,
-  `/api/sfx/*`, `/api/music/*`, `/api/upload/*`, `/api/discover`, `/api/stats`,
-  `/api/match-script`, `/api/export/fcpxml`, `/api/doctor`,
-  `/api/search/batch` (busca em lote sem repetição entre slots, com
-  `exclude_ids`/`orientation`/duração).
-- Servidor MCP (stdio) com as tools `search_broll`, `search_broll_batch`,
-  `search_images`, `search_all_resources`, `health_check`, `mark_broll_used`,
-  `ingest_urls` (`recipe`/`url_recipes`/`labels`), `list_entities`,
-  `search_sfx`, `mark_sfx_used`, `ingest_sfx`, `search_music`,
-  `mark_music_used`, `ingest_music`, `ingest_image`,
-  `generate_broll_from_image`, `get_library_stats`, `list_labels`,
-  `assign_labels`, `list_recipes`, `list_html_templates`,
+  `/api/assets/{id}/generate-broll`, `/api/assets/{id}/extract-images`,
+  `/api/assets/{id}/apply-wallpaper`, `/api/assets/{id}/approve`,
+  `/api/assets/{id}/reject` (deleção automática por padrão),
+  `/api/labels` (`GET`/`POST`/`PATCH`/`DELETE`, com `parent_slug`),
+  `/api/tags` (`GET`/`DELETE`) e `/api/tags/rename`, `/api/upload/image`,
+  `/api/wallpapers` (`GET`/`POST`/`DELETE`), `/wallpapers/{name}`,
+  `/api/templates` (`GET`/`POST`/`PUT`/`DELETE`, `/preview`, `/render`),
+  `/api/templates/catalog`, `/api/templates/{slug}/schema`,
+  `/api/cards/{kind}/schema`, `/api/cards/extract-news-meta`, `/api/cards/*`,
+  `/api/recipes` (`GET`/`POST`/`DELETE`), `/api/ingest/preview-urls`,
+  `/api/jobs/ingest` (`default_recipe`/`url_recipes`/`labels`/
+  `style_variants`/`randomize_styles`), `/api/jobs/slice-entity`,
+  `/api/script/suggest-assets`, `/api/sfx/*`, `/api/music/*`,
+  `/api/upload/*`, `/api/discover`, `/api/stats`, `/api/match-script`,
+  `/api/export/fcpxml`, `/api/doctor`, `/api/logs`, `/api/search/batch`.
+- Servidor MCP (stdio) com separação estrita por classe nas buscas:
+  `search_broll` (só `video`), `search_images` (só `image`), `search_sfx`
+  (só `sfx`) e `search_music` (só `music`), todas com `status="approved"` e
+  filtro `labels` com `include_sublabels=True`; além de `search_broll_batch`,
+  `search_all_resources`, `health_check`, `mark_broll_used`, `list_entities`,
+  `mark_sfx_used`, `ingest_sfx`, `mark_music_used`, `ingest_music`,
+  `ingest_image`, `generate_broll_from_image`, `extract_images_from_video`,
+  `get_library_stats`, `list_labels`, `create_label` (com `parent_slug`),
+  `assign_labels`, `copy_tags_between_assets`, `list_recipes`,
+  `list_html_templates`, `list_available_templates`, `inspect_template_schema`,
   `render_html_template_broll`, `match_script_brolls`,
-  `export_timeline_fcpxml`, `list_card_types_and_effects`,
-  `preview_card_broll`, `generate_card_broll`, `apply_wallpaper_to_broll` e
-  `extract_news_brief_metadata` (busca com filtro `labels`, ingestões com
-  auto-tagging inteligente e registradas com `@tool_guard`: erros viram
-  envelope `ok`/`error_code`/`message`/`fix_hint` sem derrubar o servidor).
+  `suggest_assets_for_script`, `export_timeline_fcpxml`,
+  `list_card_types_and_effects`, `preview_card_broll`, `generate_card_broll`,
+  `apply_wallpaper_to_broll`, `extract_news_brief_metadata` e `ingest_urls`
+  (`recipe`/`url_recipes`/`labels`/`style_variants`/`randomize_styles`). Todas
+  registradas com `@tool_guard` (`ok`/`error_code`/`message`/`fix_hint`).
   Gere a configuração com `broll-factory mcp-config` (aponta para
   `broll-factory.bat mcp`) ou `broll-factory.bat mcp-config`.
 
@@ -182,7 +209,30 @@ ruff check . && mypy src tests && pytest -q
 python scripts/pack_repomix.py   # gera repomix-broll-factory-v<versão>.md
 ```
 
-Release atual: `v0.12.1` (correções P0 e otimizações sobre a `v0.12.0`:
+Release atual: `v0.13.0` (arquitetura realinhada por classes de asset e
+evolução completa da WebUI/API/CLI/MCP: Labels com `parent_slug`/`full_path`,
+árvore recursiva com filtro `include_sublabels` e proteção anti-ciclo;
+extração de frames **Vídeo → Imagens** (`extract_frames_from_video`/
+`extract_images_from_video`/`extract-images`) preservando o original; conversão
+**Imagem → Vídeo** já existente integrada ao fluxo bidirecional; rejeição com
+deleção automática e logs `curation`; propagação de tags (`copy-tags`); schemas
+inteligentes para os 13 cards e templates HTML (`/api/cards/{kind}/schema`,
+`/api/templates/{slug}/schema`, `list_available_templates`,
+`inspect_template_schema`); estilos aleatórios determinísticos e multi-estilo
+(`style_variants`/`randomize_styles` com seed SHA-256 por URL); sugestões de
+roteiro separadas por classe (`POST /api/script/suggest-assets`,
+`suggest-script`, `suggest_assets_for_script`) para Kdenlive/MCP; auto-tagging
+com reaproveitamento de tags existentes por `media_type`; WebUI v0.13.0 com 7
+áreas, biblioteca offline `icons.js`, `curation_ui.js`, `card_studio.js` com
+auto-preview/`Estilo Aleatório`, `html_templates.js` com schema dinâmico, logs
+expansíveis e ajuda `?` universal; MCP com isolamento estrito de `media_type`
+nas buscas e novas tools `create_label`, `copy_tags_between_assets`,
+`extract_images_from_video`, `list_available_templates`,
+`inspect_template_schema` e `suggest_assets_for_script`; CLI com
+`extract-images`, `inspect-template`, `suggest-script`, `labels --parent`,
+`--style-variant`/`--randomize-styles`; Repomix versionado
+`repomix-broll-factory-v0.13.0.md`).
+Antes (`v0.12.1`): correções P0 e otimizações sobre a `v0.12.0`:
 canonização de `youtube-nocookie.com` e roteamento de embeds para `yt-dlp`,
 validação fail-closed de vídeos embutidos/imagem principal em `work_dir`
 com `Content-Type`/`probe_media`/PIL sem arquivos HTML órfãos em `data/media`,
@@ -192,7 +242,7 @@ templates/matcher, `GET /api/templates/{slug}` com `html_content`, coerção de
 tags nos 12 prefixos no Drawer/Estúdio/Templates, reutilização de um único
 Chromium por thread com `reuse_render_browser()` nos jobs e GC de temporários
 expirados `> 1h` em `data/tmp/`; Repomix versionado
-`repomix-broll-factory-v<versão>.md`).
+`repomix-broll-factory-v<versão>.md`.
 Antes (`v0.12.0`): separação dos 4 tipos de recurso `video`/`image`/`sfx`/
 `music` + Collection aprovada com busca live e Labels (pastas), auto-tagging
 inteligente `infer_smart_tags` em todas as ingestões, extração social/FetchV

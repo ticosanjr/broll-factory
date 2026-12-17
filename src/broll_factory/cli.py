@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import inspect
 import json
 import mimetypes
 import shutil
@@ -47,6 +49,7 @@ from broll_factory.logging_utils import (
 from broll_factory.media.ffmpeg import compose_video_over_wallpaper
 from broll_factory.pipeline.export import export_match_plan_fcpxml
 from broll_factory.pipeline.ingest import (
+    BatchIngestReport,
     IngestPipeline,
     classify_url,
     group_urls_for_ingest,
@@ -64,8 +67,15 @@ from broll_factory.pipeline.matcher import (
     match_cues,
     parse_srt,
 )
+from broll_factory.pipeline.matcher import (
+    suggest_assets_for_script as suggest_assets_for_script_service,
+)
 from broll_factory.pipeline.music import MusicIngestPipeline
-from broll_factory.pipeline.recipes import list_all_recipes
+from broll_factory.pipeline.recipes import (
+    list_all_recipes,
+    randomize_site_config,
+    resolve_recipe,
+)
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.cards import (
     CARD_REGISTRY,
@@ -90,6 +100,7 @@ from broll_factory.render.styles_config import (
     CardStyleConfig,
     EasingCurve,
 )
+from broll_factory.render.templates_manager import inspect_any_template_schema
 from broll_factory.render.wallpapers import (
     WALLPAPER_PRESETS,
     WallpaperConfig,
@@ -135,6 +146,19 @@ def _err(message: str) -> int:
 
 def _validate_tags(tags: Sequence[str]) -> list[str]:
     return [normalize_tag(tag) for tag in tags]
+
+
+def _accepts_keyword(fn: object, keyword: str) -> bool:
+    try:
+        signature = inspect.signature(cast(Any, fn))
+    except (TypeError, ValueError):
+        return False
+    if keyword in signature.parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
 
 
 # -- comandos ----------------------------------------------------------------
@@ -354,22 +378,108 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
                         f"duplicado_lote={bucket.dedup_in_batch}"
                     )
         return 0
-    pipeline = _build_pipeline(settings, repo, no_embed=bool(args.no_embed))
+    style_variants = [
+        str(slug).strip()
+        for slug in (getattr(args, "style_variant", []) or [])
+        if str(slug).strip()
+    ]
+    style_variants = list(dict.fromkeys(style_variants))
+    randomize_styles = bool(getattr(args, "randomize_styles", False))
+    custom_recipes = repo.list_custom_recipes()
     try:
-        report = pipeline.ingest_urls_batch(
-            urls,
-            extra_tags=tags,
-            alpha=bool(args.alpha),
-            include_ken_burns=bool(args.ken_burns),
-            fit_mode=getattr(args, "fit_mode", "auto") or "auto",
-            site_config=site_config,
-            slice_long_videos=bool(getattr(args, "slice_long", False)),
-            clips_per_video=int(getattr(args, "clips_per_video", 5) or 5),
-            look_effect=getattr(args, "look_effect", "none") or "none",
-            transition_effect=getattr(args, "transition_effect", "none") or "none",
-            labels=labels,
-            recipe=getattr(args, "recipe", None),
-        )
+        for slug in style_variants:
+            resolve_recipe(slug, custom_recipes)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    pipeline = _build_pipeline(settings, repo, no_embed=bool(args.no_embed))
+    batch_kwargs: dict[str, object] = {
+        "extra_tags": tags,
+        "alpha": bool(args.alpha),
+        "include_ken_burns": bool(args.ken_burns),
+        "fit_mode": getattr(args, "fit_mode", "auto") or "auto",
+        "site_config": site_config,
+        "slice_long_videos": bool(getattr(args, "slice_long", False)),
+        "clips_per_video": int(getattr(args, "clips_per_video", 5) or 5),
+        "look_effect": getattr(args, "look_effect", "none") or "none",
+        "transition_effect": getattr(args, "transition_effect", "none") or "none",
+        "labels": labels,
+        "recipe": getattr(args, "recipe", None),
+    }
+    try:
+        batch_fn = cast(Any, pipeline.ingest_urls_batch)
+        style_requested = bool(style_variants) or randomize_styles
+        style_kwargs: dict[str, object] = {}
+        if style_requested:
+            if _accepts_keyword(batch_fn, "style_variants"):
+                style_kwargs["style_variants"] = list(style_variants)
+            if _accepts_keyword(batch_fn, "randomize_styles"):
+                style_kwargs["randomize_styles"] = randomize_styles
+        if style_requested and not style_kwargs:
+            report = BatchIngestReport()
+            if randomize_styles or not style_variants:
+                ingest_one = getattr(pipeline, "ingest_url", None)
+                if not callable(ingest_one):
+                    raise ValueError(
+                        "pipeline não suporta randomize_styles por URL"
+                    )
+                targets_cli: list[tuple[str | None, int, str]]
+                if style_variants:
+                    targets_cli = [
+                        (variant_slug, variant_index, raw_url)
+                        for variant_index, variant_slug in enumerate(
+                            style_variants
+                        )
+                        for raw_url in urls
+                    ]
+                else:
+                    base_recipe_value = batch_kwargs.get("recipe")
+                    base_recipe = (
+                        str(base_recipe_value)
+                        if base_recipe_value is not None
+                        else None
+                    )
+                    targets_cli = [
+                        (base_recipe, 0, raw_url)
+                        for raw_url in urls
+                    ]
+                for variant_slug, variant_index, raw_url in targets_cli:
+                    url = str(raw_url)
+                    effective_config = site_config
+                    if randomize_styles:
+                        seed_text = (
+                            f"{url}|{variant_slug}|{variant_index}"
+                            if style_variants
+                            else url
+                        )
+                        seed = int.from_bytes(
+                            hashlib.sha256(
+                                seed_text.encode("utf-8")
+                            ).digest()[:8],
+                            "big",
+                        )
+                        effective_config = randomize_site_config(
+                            site_config, seed=seed
+                        )
+                    call_kwargs = dict(batch_kwargs)
+                    call_kwargs.pop("include_ken_burns", None)
+                    call_kwargs["site_config"] = effective_config
+                    call_kwargs["recipe"] = variant_slug
+                    records = cast(
+                        list[Any],
+                        ingest_one(url, **call_kwargs),
+                    )
+                    report.created.extend(records)
+            else:
+                for variant_slug in style_variants:
+                    part_kwargs = dict(batch_kwargs)
+                    part_kwargs["recipe"] = variant_slug
+                    part = batch_fn(urls, **part_kwargs)
+                    report.created.extend(part.created)
+                    report.errors.extend(part.errors)
+        else:
+            batch_kwargs.update(style_kwargs)
+            report = batch_fn(urls, **batch_kwargs)
     except Exception as exc:
         print(f"erro ao ingerir URLs: {exc}", file=sys.stderr)
         return 2
@@ -1830,6 +1940,159 @@ def _cmd_ingest_image(args: argparse.Namespace) -> int:
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def _cmd_extract_images(args: argparse.Namespace) -> int:
+    try:
+        tags = _validate_tags(list(getattr(args, "tag", []) or []))
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    labels = list(
+        dict.fromkeys(
+            str(label).strip()
+            for label in (getattr(args, "label", []) or [])
+            if str(label).strip()
+        )
+    )
+    timestamps: list[float] = []
+    for value in getattr(args, "timestamp", []) or []:
+        timestamps.append(float(value))
+    for value in getattr(args, "timestamps_list", None) or []:
+        timestamps.append(float(value))
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    pipeline = _build_pipeline(
+        settings, repo, no_embed=bool(getattr(args, "no_embed", False))
+    )
+    try:
+        records = pipeline.extract_images_from_video(
+            int(args.asset_id),
+            count=int(getattr(args, "count", 4)),
+            timestamps=timestamps or None,
+            extra_tags=tags,
+            labels=labels,
+            auto_approve=bool(getattr(args, "auto_approve", False)),
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except (OSError, RuntimeError) as exc:
+        print(f"erro ao extrair imagens: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                [record.model_dump(mode="json") for record in records],
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(f"frames extraídos: {len(records)}")
+        for record in records:
+            print(f"#{record.id} {record.file_path}")
+    return 0
+
+
+def _cmd_inspect_template(args: argparse.Namespace) -> int:
+    target = (
+        getattr(args, "slug_or_kind", None)
+        or getattr(args, "slug", None)
+        or getattr(args, "kind", None)
+    )
+    target_text = str(target or "").strip()
+    if not target_text:
+        print("informe o slug ou kind do template/card", file=sys.stderr)
+        return 2
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    try:
+        schema = inspect_any_template_schema(target_text, repo=repo)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps(schema, ensure_ascii=False))
+        return 0
+    print(
+        f"{schema.get('id')}: {schema.get('label') or schema.get('name') or ''} "
+        f"[{schema.get('category')}]"
+    )
+    if schema.get("description"):
+        print(str(schema["description"]))
+    fields = schema.get("fields") or []
+    if isinstance(fields, list):
+        for field in fields:
+            if isinstance(field, dict):
+                print(
+                    f"  - {field.get('name')}: {field.get('type')} "
+                    f"(required={bool(field.get('required'))})"
+                )
+    return 0
+
+
+def _cmd_suggest_script(args: argparse.Namespace) -> int:
+    content = (
+        getattr(args, "script_text_pos", None)
+        or getattr(args, "script_text_opt", None)
+    )
+    file_arg = getattr(args, "script_file", None)
+    if not content and file_arg:
+        file_path = Path(str(file_arg))
+        if not file_path.exists():
+            print(
+                f"arquivo de roteiro não encontrado: {file_path}",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            content = read_text_utf8(file_path)
+        except OSError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+    if not isinstance(content, str) or not content.strip():
+        print("roteiro vazio (informe texto ou --file)", file=sys.stderr)
+        return 2
+    labels = list(
+        dict.fromkeys(
+            str(label).strip()
+            for label in (getattr(args, "label", []) or [])
+            if str(label).strip()
+        )
+    )
+    settings = _settings_from_args(args)
+    repo = _build_repo(settings)
+    engine = _build_engine(settings, repo)
+    try:
+        report = suggest_assets_for_script_service(
+            content,
+            repo,
+            engine,
+            max_per_class=int(getattr(args, "max_per_class", 3)),
+            min_score=float(getattr(args, "min_score", 0.15)),
+            labels=labels or None,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError) as exc:
+        print(f"erro ao sugerir assets: {exc}", file=sys.stderr)
+        return 1
+    payload = report.model_dump(mode="json")
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"trechos: {report.total_cues}")
+        for cue in report.cues:
+            print(
+                f"#{cue.cue_index} [{cue.start_sec:.1f}-{cue.end_sec:.1f}s] "
+                f"{cue.query}: vídeos={len(cue.videos)} imagens={len(cue.images)} "
+                f"sfx={len(cue.sfx)} músicas={len(cue.music)}"
+            )
+    return 0
+
+
 def _cmd_labels(args: argparse.Namespace) -> int:
     settings = _settings_from_args(args)
     repo = _build_repo(settings)
@@ -1842,6 +2105,7 @@ def _cmd_labels(args: argparse.Namespace) -> int:
                 color=str(getattr(args, "color", "#4f8cff") or "#4f8cff"),
                 description=str(getattr(args, "description", "") or ""),
                 slug=getattr(args, "slug", None),
+                parent_slug=getattr(args, "parent", None),
             )
             if as_json:
                 print(label_record.model_dump_json())
@@ -2068,6 +2332,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ingest.add_argument("--recipe", default=None)
     p_ingest.add_argument("--label", action="append", default=[])
+    p_ingest.add_argument("--style-variant", action="append", default=[])
+    p_ingest.add_argument("--randomize-styles", action="store_true")
     p_ingest.add_argument("--site-static", action="store_true")
     p_ingest.add_argument("--site-flat", action="store_true")
     p_ingest.add_argument("--no-site-scroll", action="store_true")
@@ -2444,10 +2710,66 @@ def build_parser() -> argparse.ArgumentParser:
     p_labels.add_argument("--color", default="#4f8cff")
     p_labels.add_argument("--description", default="")
     p_labels.add_argument("--slug", default=None)
+    p_labels.add_argument("--parent", default=None)
     p_labels.add_argument("--delete", default=None)
     p_labels.add_argument("--asset-id", type=int, default=None)
     p_labels.add_argument("--assign", action="append", default=[])
     p_labels.set_defaults(handler=_cmd_labels)
+
+    p_extract_images = subparsers.add_parser(
+        "extract-images",
+        parents=[common],
+        help="extrair frames de um asset vídeo como assets image",
+    )
+    p_extract_images.add_argument("asset_id", type=int)
+    p_extract_images.add_argument("--count", type=int, default=4)
+    p_extract_images.add_argument(
+        "--timestamp", action="append", type=float, default=[]
+    )
+    p_extract_images.add_argument(
+        "--timestamps",
+        dest="timestamps_list",
+        nargs="*",
+        type=float,
+        default=None,
+    )
+    p_extract_images.add_argument("--tag", action="append", default=[])
+    p_extract_images.add_argument("--label", action="append", default=[])
+    p_extract_images.add_argument(
+        "--auto-approve", "--approve", dest="auto_approve", action="store_true"
+    )
+    p_extract_images.add_argument("--no-embed", action="store_true")
+    p_extract_images.add_argument("--json", action="store_true")
+    p_extract_images.set_defaults(handler=_cmd_extract_images)
+
+    p_inspect_template = subparsers.add_parser(
+        "inspect-template",
+        parents=[common],
+        help="inspecionar schema completo de card ou template HTML",
+    )
+    p_inspect_template.add_argument("slug_or_kind", nargs="?")
+    p_inspect_template.add_argument("--slug", default=None)
+    p_inspect_template.add_argument("--kind", default=None)
+    p_inspect_template.add_argument("--json", action="store_true")
+    p_inspect_template.set_defaults(handler=_cmd_inspect_template)
+
+    p_suggest_script = subparsers.add_parser(
+        "suggest-script",
+        parents=[common],
+        help="sugerir assets separados por classe para roteiro/Kdenlive",
+    )
+    p_suggest_script.add_argument("script_text_pos", nargs="?")
+    p_suggest_script.add_argument(
+        "--script", "--text", dest="script_text_opt", default=None
+    )
+    p_suggest_script.add_argument(
+        "--file", "--srt", dest="script_file", default=None
+    )
+    p_suggest_script.add_argument("--max-per-class", type=int, default=3)
+    p_suggest_script.add_argument("--min-score", type=float, default=0.15)
+    p_suggest_script.add_argument("--label", action="append", default=[])
+    p_suggest_script.add_argument("--json", action="store_true")
+    p_suggest_script.set_defaults(handler=_cmd_suggest_script)
 
     p_recipes = subparsers.add_parser(
         "recipes", parents=[common], help="listar receitas de ingestão"

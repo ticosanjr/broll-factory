@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS labels (
     name TEXT NOT NULL,
     color TEXT NOT NULL DEFAULT '#4f8cff',
     description TEXT NOT NULL DEFAULT '',
+    parent_slug TEXT NULL,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS asset_labels (
@@ -403,6 +404,9 @@ class CardPresetRecord(BaseModel):
     updated_at: datetime | None = None
 
 
+_UNSET = object()
+
+
 class LabelRecord(BaseModel):
     """Label (pasta) persistida para agrupar assets pré-aprovados."""
 
@@ -411,6 +415,8 @@ class LabelRecord(BaseModel):
     name: str
     color: str = "#4f8cff"
     description: str = ""
+    parent_slug: str | None = None
+    full_path: str = ""
     created_at: datetime
     asset_count: int = 0
 
@@ -526,6 +532,16 @@ class AssetRepository:
             for column, ddl in migrations.items():
                 if column not in columns:
                     conn.execute(f"ALTER TABLE assets ADD COLUMN {column} {ddl}")
+            label_columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(labels)").fetchall()
+            }
+            if "parent_slug" not in label_columns:
+                conn.execute("ALTER TABLE labels ADD COLUMN parent_slug TEXT NULL")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_labels_parent "
+                "ON labels(parent_slug)"
+            )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_assets_parent "
                 "ON assets(parent_asset_id)"
@@ -862,8 +878,8 @@ class AssetRepository:
                 return None
             return self._record_from_row(conn, row)
 
-    @staticmethod
     def _asset_where(
+        self,
         status: AssetStatus | None,
         normalized_tags: list[str],
         media_type: MediaType | None,
@@ -875,6 +891,7 @@ class AssetRepository:
         max_duration_sec: float | None = None,
         exclude_ids: Sequence[int] | None = None,
         labels: Sequence[str] | None = None,
+        include_sublabels: bool = True,
     ) -> tuple[str, list[object]]:
         if orientation not in ("landscape", "portrait", "any"):
             raise ValueError(f"orientation inválida: {orientation!r}")
@@ -902,12 +919,19 @@ class AssetRepository:
             label_slug = str(raw_label).strip()
             if not label_slug:
                 continue
+            slug_group = (
+                self._label_descendant_slugs(label_slug)
+                if include_sublabels
+                else [label_slug]
+            )
+            placeholders = ",".join("?" for _ in slug_group)
             clauses.append(
                 "EXISTS (SELECT 1 FROM asset_labels al "
                 "JOIN labels l ON l.id = al.label_id "
-                "WHERE al.asset_id = a.id AND l.slug = ?)"
+                "WHERE al.asset_id = a.id "
+                f"AND l.slug IN ({placeholders}))"
             )
-            params.append(label_slug)
+            params.extend(slug_group)
         if search_text:
             terms = [term for term in re.findall(r"[a-z0-9]+", search_text.lower()) if term]
             if terms:
@@ -962,6 +986,7 @@ class AssetRepository:
         max_duration_sec: float | None = None,
         exclude_ids: Sequence[int] | None = None,
         labels: Sequence[str] | None = None,
+        include_sublabels: bool = True,
     ) -> list[AssetRecord]:
         normalized_tags = _normalize_tags(list(tags)) if tags else []
         if limit < 0 or offset < 0:
@@ -984,6 +1009,7 @@ class AssetRepository:
             max_duration_sec=max_duration_sec,
             exclude_ids=exclude_ids,
             labels=labels,
+            include_sublabels=include_sublabels,
         )
         query = (
             "SELECT a.* FROM assets a "
@@ -1017,6 +1043,7 @@ class AssetRepository:
         max_duration_sec: float | None = None,
         exclude_ids: Sequence[int] | None = None,
         labels: Sequence[str] | None = None,
+        include_sublabels: bool = True,
     ) -> int:
         if media_type is not None and media_type not in _MEDIA_TYPES:
             raise ValueError(f"media_type inválido: {media_type!r}")
@@ -1033,6 +1060,7 @@ class AssetRepository:
             max_duration_sec=max_duration_sec,
             exclude_ids=exclude_ids,
             labels=labels,
+            include_sublabels=include_sublabels,
         )
         with closing(self._connect()) as conn:
             row = conn.execute(
@@ -1180,6 +1208,66 @@ class AssetRepository:
         if record is None:
             raise AssetNotFoundError(f"asset não encontrado: {asset_id}")
         return record
+
+    def copy_tags_between_assets(
+        self,
+        source_asset_id: int,
+        target_asset_ids: Sequence[int],
+        *,
+        mode: Literal["merge", "replace"] = "merge",
+        include_labels: bool = False,
+    ) -> list[AssetRecord]:
+        """Propaga tags (e opcionalmente labels) sem alterar metadados dos alvos."""
+        if mode not in ("merge", "replace"):
+            raise ValueError(f"mode inválido: {mode!r}")
+        source_id = int(source_asset_id)
+        ordered_targets = [
+            int(item)
+            for item in dict.fromkeys(int(value) for value in target_asset_ids)
+            if int(item) != source_id
+        ]
+        with closing(self._connect()) as conn, conn:
+            source_row = conn.execute(
+                "SELECT id FROM assets WHERE id = ?", (source_id,)
+            ).fetchone()
+            if source_row is None:
+                raise ValueError(
+                    f"asset de origem não encontrado: {source_asset_id}"
+                )
+            source_tags = self._tags_for(conn, [source_id])[source_id]
+            source_labels = self._labels_for(conn, [source_id])[source_id]
+            label_links = (
+                self._label_ids_for_slugs(conn, source_labels)
+                if include_labels and source_labels
+                else []
+            )
+            for target_id in ordered_targets:
+                self._require(conn, target_id)
+                if mode == "replace":
+                    conn.execute(
+                        "DELETE FROM asset_tags WHERE asset_id = ?",
+                        (target_id,),
+                    )
+                if source_tags:
+                    self._insert_tags(conn, target_id, source_tags)
+                if include_labels:
+                    if mode == "replace":
+                        conn.execute(
+                            "DELETE FROM asset_labels WHERE asset_id = ?",
+                            (target_id,),
+                        )
+                    for _slug, label_id in label_links:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO asset_labels "
+                            "(asset_id, label_id) VALUES (?, ?)",
+                            (target_id, label_id),
+                        )
+        records = self.get_assets_by_ids(ordered_targets)
+        return [
+            records[target_id]
+            for target_id in ordered_targets
+            if target_id in records
+        ]
 
     def mark_used(
         self, asset_id: int, used_at: datetime | None = None
@@ -1351,17 +1439,102 @@ class AssetRepository:
 
     @staticmethod
     def _label_record(
-        row: sqlite3.Row, asset_count: int = 0
+        row: sqlite3.Row,
+        asset_count: int = 0,
+        full_path: str = "",
     ) -> LabelRecord:
+        keys = set(row.keys())
+        parent_value = row["parent_slug"] if "parent_slug" in keys else None
+        slug = str(row["slug"])
+        parent_slug = str(parent_value) if parent_value else None
         return LabelRecord(
             id=int(row["id"]),
-            slug=str(row["slug"]),
+            slug=slug,
             name=str(row["name"]),
             color=str(row["color"]),
             description=str(row["description"] or ""),
+            parent_slug=parent_slug,
+            full_path=full_path or slug,
             created_at=_parse_dt(str(row["created_at"])) or _now_utc(),
             asset_count=int(asset_count),
         )
+
+    @staticmethod
+    def _labels_parent_map(conn: sqlite3.Connection) -> dict[str, str | None]:
+        rows = conn.execute("SELECT slug, parent_slug FROM labels").fetchall()
+        return {
+            str(row["slug"]): (
+                str(row["parent_slug"]) if row["parent_slug"] else None
+            )
+            for row in rows
+        }
+
+    @staticmethod
+    def _build_label_path(
+        slug: str, parent_map: Mapping[str, str | None]
+    ) -> str:
+        chain: list[str] = []
+        current: str | None = slug
+        seen: set[str] = set()
+        while current and current not in seen:
+            seen.add(current)
+            chain.append(current)
+            current = parent_map.get(current)
+        chain.reverse()
+        return "/".join(chain)
+
+    def _validate_label_parent(
+        self,
+        conn: sqlite3.Connection,
+        slug: str,
+        parent_slug: str | None,
+    ) -> str | None:
+        if parent_slug is None:
+            return None
+        clean_parent = str(parent_slug).strip()
+        if not clean_parent:
+            return None
+        if clean_parent == slug:
+            raise ValueError("ciclo detectado em sublabels")
+        row = conn.execute(
+            "SELECT slug FROM labels WHERE slug = ?", (clean_parent,)
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"label pai não encontrada: {parent_slug!r}")
+        current: str | None = clean_parent
+        seen: set[str] = set()
+        while current:
+            if current == slug or current in seen:
+                raise ValueError("ciclo detectado em sublabels")
+            seen.add(current)
+            parent_row = conn.execute(
+                "SELECT parent_slug FROM labels WHERE slug = ?", (current,)
+            ).fetchone()
+            if parent_row is None:
+                break
+            parent_value = parent_row["parent_slug"]
+            current = str(parent_value).strip() if parent_value else None
+        return clean_parent
+
+    def _label_descendant_slugs(self, root_slug: str) -> list[str]:
+        with closing(self._connect()) as conn:
+            rows = self._labels_parent_map(conn)
+        children: dict[str, list[str]] = {}
+        for slug, parent in rows.items():
+            if parent:
+                children.setdefault(parent, []).append(slug)
+        result: list[str] = [root_slug]
+        seen: set[str] = {root_slug}
+        queue: list[str] = [root_slug]
+        while queue:
+            current = queue.pop(0)
+            for child in sorted(children.get(current, [])):
+                if child in seen:
+                    continue
+                seen.add(child)
+                result.append(child)
+                queue.append(child)
+        return result
 
     def create_label(
         self,
@@ -1369,6 +1542,7 @@ class AssetRepository:
         color: str = "#4f8cff",
         description: str = "",
         slug: str | None = None,
+        parent_slug: str | None = None,
     ) -> LabelRecord:
         """Cria uma label (pasta); slug duplicado/inválido → ``ValueError``."""
         clean_name = str(name or "").strip()
@@ -1390,10 +1564,21 @@ class AssetRepository:
             ).fetchone()
             if existing is not None:
                 raise ValueError(f"label já existe: {clean_slug!r}")
+            clean_parent = self._validate_label_parent(
+                conn, clean_slug, parent_slug
+            )
             cursor = conn.execute(
-                "INSERT INTO labels (slug, name, color, description, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (clean_slug, clean_name, clean_color, str(description or ""), now),
+                "INSERT INTO labels "
+                "(slug, name, color, description, parent_slug, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    clean_slug,
+                    clean_name,
+                    clean_color,
+                    str(description or ""),
+                    clean_parent,
+                    now,
+                ),
             )
             if cursor.lastrowid is None:
                 raise RuntimeError("falha ao obter id da label inserida")
@@ -1402,7 +1587,12 @@ class AssetRepository:
             ).fetchone()
             if row is None:
                 raise RuntimeError("falha ao carregar label inserida")
-            return self._label_record(row, 0)
+            parent_map = self._labels_parent_map(conn)
+            return self._label_record(
+                row,
+                0,
+                self._build_label_path(clean_slug, parent_map),
+            )
 
     def list_labels(self) -> list[LabelRecord]:
         """Lista labels com ``asset_count``, ordenadas por slug."""
@@ -1412,8 +1602,13 @@ class AssetRepository:
                 "FROM labels l LEFT JOIN asset_labels al ON al.label_id = l.id "
                 "GROUP BY l.id ORDER BY l.slug ASC"
             ).fetchall()
+            parent_map = self._labels_parent_map(conn)
         return [
-            self._label_record(row, int(row["asset_count"] or 0))
+            self._label_record(
+                row,
+                int(row["asset_count"] or 0),
+                self._build_label_path(str(row["slug"]), parent_map),
+            )
             for row in rows
         ]
 
@@ -1423,6 +1618,7 @@ class AssetRepository:
         name: str | None = None,
         color: str | None = None,
         description: str | None = None,
+        parent_slug: str | None | object = _UNSET,
     ) -> LabelRecord:
         clean_slug = str(slug or "").strip()
         updates: dict[str, object] = {}
@@ -1446,6 +1642,15 @@ class AssetRepository:
             ).fetchone()
             if row is None:
                 raise ValueError(f"label não encontrada: {slug!r}")
+            if parent_slug is not _UNSET:
+                raw_parent = (
+                    str(parent_slug)
+                    if isinstance(parent_slug, str)
+                    else None
+                )
+                updates["parent_slug"] = self._validate_label_parent(
+                    conn, clean_slug, raw_parent
+                )
             if updates:
                 assignments = ", ".join(f"{column} = ?" for column in updates)
                 conn.execute(
@@ -1462,12 +1667,28 @@ class AssetRepository:
             if updated_row is None:
                 raise ValueError(f"label não encontrada: {slug!r}")
             count = int(count_row["total"]) if count_row is not None else 0
-            return self._label_record(updated_row, count)
+            parent_map = self._labels_parent_map(conn)
+            return self._label_record(
+                updated_row,
+                count,
+                self._build_label_path(clean_slug, parent_map),
+            )
 
     def delete_label(self, slug: str) -> bool:
+        clean_slug = str(slug or "").strip()
         with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT parent_slug FROM labels WHERE slug = ?", (clean_slug,)
+            ).fetchone()
+            if row is None:
+                return False
+            parent = row["parent_slug"]
+            conn.execute(
+                "UPDATE labels SET parent_slug = ? WHERE parent_slug = ?",
+                (parent if parent else None, clean_slug),
+            )
             cursor = conn.execute(
-                "DELETE FROM labels WHERE slug = ?", (str(slug or "").strip(),)
+                "DELETE FROM labels WHERE slug = ?", (clean_slug,)
             )
             deleted = cursor.rowcount
         return deleted > 0

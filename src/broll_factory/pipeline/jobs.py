@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import shutil
 import tempfile
@@ -9,6 +10,7 @@ import threading
 import uuid
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -31,6 +33,7 @@ from broll_factory.pipeline.ingest import (
 from broll_factory.pipeline.recipes import (
     IngestRecipe,
     apply_recipe_to_ingest_kwargs,
+    randomize_site_config,
     resolve_recipe,
 )
 from broll_factory.pipeline.sfx import SfxIngestPipeline
@@ -113,6 +116,21 @@ def _item_dedup_key(
         item.canonical_url,
         item.anchor_key if anchored else "",
     )
+
+
+@dataclass(frozen=True)
+class _IngestEntry:
+    """Unidade executável do job: URL + variante de estilo resolvida."""
+
+    url: str
+    recipe_slug: str | None = None
+    variant_slug: str | None = None
+    variant_index: int = 0
+
+
+def _deterministic_style_seed(seed_text: str) -> int:
+    digest = hashlib.sha256(seed_text.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big")
 
 
 class JobManager:
@@ -429,6 +447,8 @@ class JobManager:
         transition_effect: VideoTransitionEffect = "none",
         default_recipe: str | None = None,
         url_recipes: dict[str, str] | None = None,
+        style_variants: Sequence[str] = (),
+        randomize_styles: bool = False,
     ) -> JobRecord:
         url_list = [str(url) for url in urls]
         if not url_list:
@@ -449,7 +469,15 @@ class JobManager:
                 continue
             resolve_recipe(slug, custom_recipes)
             cleaned_url_recipes[str(raw_url)] = slug
-        record = self._new_job("ingest_urls", len(url_list))
+        cleaned_variants: list[str] = []
+        for raw_variant in style_variants or ():
+            variant_slug = str(raw_variant or "").strip()
+            if not variant_slug or variant_slug in cleaned_variants:
+                continue
+            resolve_recipe(variant_slug, custom_recipes)
+            cleaned_variants.append(variant_slug)
+        total_items = len(url_list) * (len(cleaned_variants) or 1)
+        record = self._new_job("ingest_urls", total_items)
         self._executor.submit(
             self._run_ingest_urls,
             record.job_id,
@@ -465,6 +493,8 @@ class JobManager:
             transition_effect,
             resolved_default,
             cleaned_url_recipes or None,
+            cleaned_variants or None,
+            bool(randomize_styles),
         )
         return self._snapshot(record)
 
@@ -483,6 +513,8 @@ class JobManager:
         transition_effect: VideoTransitionEffect = "none",
         default_recipe: str | None = None,
         url_recipes: dict[str, str] | None = None,
+        style_variants: Sequence[str] | None = None,
+        randomize_styles: bool = False,
     ) -> None:
         cancel_event = self._cancel_event_for(job_id)
         try:
@@ -494,6 +526,33 @@ class JobManager:
         running_snapshot = self.get_job(job_id)
         if running_snapshot is not None and running_snapshot.status == "cancelled":
             return
+        variant_slugs = [
+            str(item).strip()
+            for item in (style_variants or ())
+            if str(item).strip()
+        ]
+        entries: list[_IngestEntry] = []
+        if variant_slugs:
+            for variant_index, variant_slug in enumerate(variant_slugs):
+                for url_value in urls:
+                    entries.append(
+                        _IngestEntry(
+                            url=url_value,
+                            recipe_slug=variant_slug,
+                            variant_slug=variant_slug,
+                            variant_index=variant_index,
+                        )
+                    )
+        else:
+            for url_value in urls:
+                entries.append(
+                    _IngestEntry(
+                        url=url_value,
+                        recipe_slug=self._recipe_slug_for_url(
+                            url_value, default_recipe, url_recipes
+                        ),
+                    )
+                )
         log_event(
             "INFO",
             "jobs",
@@ -501,7 +560,12 @@ class JobManager:
             f"job de ingestão iniciado ({len(urls)} urls)",
             job_id=job_id,
             stage="processando",
-            details={"kind": "ingest_urls", "total": int(len(urls))},
+            details={
+                "kind": "ingest_urls",
+                "total": int(len(entries)),
+                "style_variants": variant_slugs,
+                "randomize_styles": bool(randomize_styles),
+            },
         )
         resolved_site_config: SiteRenderConfig = (
             site_config
@@ -524,14 +588,11 @@ class JobManager:
         )
         custom_recipes = self._custom_recipes()
 
-        def _should_precapture_website(url_value: str) -> bool:
-            slug = self._recipe_slug_for_url(
-                url_value, default_recipe, url_recipes
-            )
-            if not slug:
+        def _should_precapture_recipe(recipe_slug: str | None) -> bool:
+            if not recipe_slug:
                 return True
-            recipe = resolve_recipe(slug, custom_recipes)
-            if recipe.config.get("news_card") or slug == "site_news_card":
+            recipe = resolve_recipe(recipe_slug, custom_recipes)
+            if recipe.config.get("news_card") or recipe_slug == "site_news_card":
                 return False
             recipe_viewport = recipe.config.get("viewport_mode")
             return not (
@@ -539,42 +600,74 @@ class JobManager:
                 and str(recipe_viewport) != resolved_site_config.viewport_mode
             )
 
-        plan = None
         items_by_index: dict[int, UrlGroupItem] = {}
         try:
-            plan = group_urls_for_ingest(
-                urls,
-                repo=getattr(self.pipeline, "repo", None),
-                site_config=resolved_site_config,
-            )
-            items_by_index = {
-                item.index: item
-                for bucket in plan.groups
-                for item in bucket.items
-            }
-            self._set_group_counts(
-                job_id,
-                {
-                    bucket.kind: int(bucket.total)
+            if variant_slugs:
+                combined_counts: dict[str, int] = {}
+                combined_items: dict[int, UrlGroupItem] = {}
+                offset = 0
+                for _variant in variant_slugs:
+                    variant_plan = group_urls_for_ingest(
+                        urls,
+                        repo=getattr(self.pipeline, "repo", None),
+                        site_config=resolved_site_config,
+                    )
+                    for bucket in variant_plan.groups:
+                        if bucket.total > 0:
+                            combined_counts[bucket.kind] = (
+                                combined_counts.get(bucket.kind, 0)
+                                + int(bucket.total)
+                            )
+                        for plan_item in bucket.items:
+                            combined_items[
+                                offset + int(plan_item.index)
+                            ] = plan_item
+                    offset += len(urls)
+                items_by_index = combined_items
+                self._set_group_counts(job_id, combined_counts)
+            else:
+                plan = group_urls_for_ingest(
+                    urls,
+                    repo=getattr(self.pipeline, "repo", None),
+                    site_config=resolved_site_config,
+                )
+                items_by_index = {
+                    plan_item.index: plan_item
                     for bucket in plan.groups
-                    if bucket.total > 0
-                },
-            )
+                    for plan_item in bucket.items
+                }
+                self._set_group_counts(
+                    job_id,
+                    {
+                        bucket.kind: int(bucket.total)
+                        for bucket in plan.groups
+                        if bucket.total > 0
+                    },
+                )
         except Exception:
-            plan = None
             items_by_index = {}
-        if plan is not None:
-            precapture_urls = [
-                urls[item.index]
-                for item in items_by_index.values()
-                if item.action == "create"
-                and item.kind == "website"
-                and _should_precapture_website(urls[item.index])
-            ]
-        else:
-            precapture_urls = [
-                url for url in urls if _should_precapture_website(url)
-            ]
+        precapture_urls: list[str] = []
+        seen_precapture_urls: set[str] = set()
+        for index, entry in enumerate(entries):
+            planned_item = items_by_index.get(index)
+            if planned_item is not None:
+                if not (
+                    planned_item.action == "create"
+                    and planned_item.kind == "website"
+                ):
+                    continue
+            else:
+                try:
+                    if classify_url(entry.url) != "website":
+                        continue
+                except ValueError:
+                    continue
+            if not _should_precapture_recipe(entry.recipe_slug):
+                continue
+            if entry.url in seen_precapture_urls:
+                continue
+            seen_precapture_urls.add(entry.url)
+            precapture_urls.append(entry.url)
         precapture_dir: Path | None = None
         precaptured: dict[str, WebCaptureResult | Exception] = {}
         try:
@@ -610,8 +703,9 @@ class JobManager:
         cancelled = False
         try:
             with reuse_render_browser():
-                for index, url in enumerate(urls):
-                    item = items_by_index.get(index)
+                for index, entry in enumerate(entries):
+                    url = entry.url
+                    item: UrlGroupItem | None = items_by_index.get(index)
                     try:
                         check_cancelled(cancel_event, "job_item")
                         if (
@@ -633,6 +727,7 @@ class JobManager:
                                     "reason": "reuse_db",
                                     "kind": item.kind,
                                     "dedup_mode": resolved_site_config.dedup_mode,
+                                    "style_variant": entry.variant_slug or "",
                                 },
                             )
                             self._advance(
@@ -663,6 +758,7 @@ class JobManager:
                                     "reason": "dedup_batch",
                                     "dedup_mode": resolved_site_config.dedup_mode,
                                     "kind": item.kind,
+                                    "style_variant": entry.variant_slug or "",
                                 },
                             )
                             self._advance(
@@ -680,9 +776,18 @@ class JobManager:
                                 precaptured_for_url = precaptured.get(url)
                         except ValueError:
                             precaptured_for_url = None
-                        recipe_slug = self._recipe_slug_for_url(
-                            url, default_recipe, url_recipes
-                        )
+                        entry_site_config = resolved_site_config
+                        if randomize_styles:
+                            seed_text = (
+                                f"{url}|{entry.variant_slug}|{entry.variant_index}"
+                                if entry.variant_slug
+                                else url
+                            )
+                            entry_site_config = randomize_site_config(
+                                resolved_site_config,
+                                seed=_deterministic_style_seed(seed_text),
+                            )
+                        recipe_slug = entry.recipe_slug
                         recipe_obj = (
                             resolve_recipe(recipe_slug, custom_recipes)
                             if recipe_slug
@@ -701,7 +806,7 @@ class JobManager:
                                 "alpha": alpha,
                                 "include_ken_burns": include_ken_burns,
                                 "fit_mode": fit_mode,
-                                "site_config": resolved_site_config,
+                                "site_config": entry_site_config,
                                 "web_session": resolved_session,
                                 "slice_long_videos": bool(slice_long_videos),
                                 "clips_per_video": int(clips_per_video),
@@ -713,7 +818,7 @@ class JobManager:
                             applied = apply_recipe_to_ingest_kwargs(
                                 recipe_obj,
                                 base_kwargs,
-                                resolved_site_config,
+                                entry_site_config,
                                 custom_recipes=custom_recipes,
                             )
                             if accepts_extracted_pages:
@@ -729,7 +834,7 @@ class JobManager:
                                 "alpha": alpha,
                                 "include_ken_burns": include_ken_burns,
                                 "fit_mode": fit_mode,
-                                "site_config": resolved_site_config,
+                                "site_config": entry_site_config,
                                 "web_session": resolved_session,
                                 "slice_long_videos": bool(slice_long_videos),
                                 "clips_per_video": int(clips_per_video),
@@ -780,6 +885,14 @@ class JobManager:
                                 "reused_ids": reused_ids,
                                 "kind": item.kind if item is not None else "",
                                 "dedup_mode": resolved_site_config.dedup_mode,
+                                "style_variant": entry.variant_slug or "",
+                                "randomized_style": bool(randomize_styles),
+                                "camera_preset": entry_site_config.camera_preset,
+                                "wallpaper_preset": (
+                                    entry_site_config.wallpaper.preset
+                                    if entry_site_config.wallpaper is not None
+                                    else ""
+                                ),
                             },
                         )
                         self._advance(
@@ -806,6 +919,7 @@ class JobManager:
                             details={
                                 "error_type": type(exc).__name__,
                                 "error": str(exc),
+                                "style_variant": entry.variant_slug or "",
                             },
                         )
                         self._advance(
@@ -829,6 +943,10 @@ class JobManager:
         finish_details: dict[str, object] = {
             "dedup_mode": resolved_site_config.dedup_mode,
         }
+        if variant_slugs:
+            finish_details["style_variants"] = variant_slugs
+        if randomize_styles:
+            finish_details["randomize_styles"] = True
         if completed_snapshot is not None:
             finish_details.update(
                 {

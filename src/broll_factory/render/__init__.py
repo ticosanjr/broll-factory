@@ -20,6 +20,7 @@ from broll_factory.render.cards import (
     SocialCommentCardPayload,
     StatCardPayload,
     get_card_catalog,
+    get_card_schema,
     preview_card_png,
     render_card,
 )
@@ -69,6 +70,8 @@ from broll_factory.render.styles_config import (
 )
 from broll_factory.render.templates_manager import (
     LOREM_IPSUM_SAMPLE,
+    inspect_any_template_schema,
+    inspect_html_template_schema,
     prepare_animatable_html,
     preview_managed_template_lorem,
     render_managed_template,
@@ -136,6 +139,9 @@ __all__ = [
     "WallpaperMode",
     "WallpaperPreset",
     "get_card_catalog",
+    "get_card_schema",
+    "inspect_any_template_schema",
+    "inspect_html_template_schema",
     "prepare_animatable_html",
     "preview_card_png",
     "preview_managed_template_lorem",

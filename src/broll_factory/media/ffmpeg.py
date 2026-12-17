@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from functools import cache
 from io import BufferedIOBase
 from pathlib import Path
@@ -610,6 +610,66 @@ def extract_middle_frame(
     finally:
         remove_partial(tmp_path)
     return destination
+
+
+def extract_frames_from_video(
+    video_path: Path,
+    output_dir: Path,
+    *,
+    count: int = 4,
+    timestamps: Sequence[float] | None = None,
+) -> list[Path]:
+    """Extrai ``count`` frames PNG em timestamps uniformes (ou explícitos)."""
+    source = Path(video_path)
+    destination_dir = Path(output_dir)
+    if not source.exists():
+        raise FileNotFoundError(f"vídeo não encontrado: {source}")
+    if isinstance(count, bool) or not (1 <= int(count) <= 20):
+        raise ValueError("count deve estar entre 1 e 20")
+    points: list[float]
+    if timestamps is not None:
+        points = [float(value) for value in timestamps]
+        if any(value < 0.0 for value in points):
+            raise ValueError("timestamps deve ser >= 0.0")
+    else:
+        info = probe_media(source)
+        duration = float(info.duration_sec)
+        fps = float(info.fps) if float(info.fps) > 0.0 else 30.0
+        last_frame_ts = max(0.0, duration - 1.0 / fps)
+        if duration < 0.2:
+            points = [0.0]
+        elif int(count) == 1:
+            points = [min(duration * 0.5, last_frame_ts)]
+        else:
+            start = min(duration * 0.1, last_frame_ts)
+            end = min(duration * 0.9, last_frame_ts)
+            step = (end - start) / float(int(count) - 1)
+            points = [start + step * index for index in range(int(count))]
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    ffmpeg = require_binary("ffmpeg")
+    results: list[Path] = []
+    for index, timestamp in enumerate(points, start=1):
+        destination = destination_dir / f"frame_{index:02d}.png"
+        tmp_path = _tmp_output_path(destination)
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-ss",
+            f"{timestamp:.6f}",
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            str(tmp_path),
+        ]
+        try:
+            run_ffmpeg(cmd, cleanup=tmp_path)
+            os.replace(tmp_path, destination)
+        finally:
+            remove_partial(tmp_path)
+        results.append(destination)
+    return results
 
 
 def _ken_burns_zoompan(

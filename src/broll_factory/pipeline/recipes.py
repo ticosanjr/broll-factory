@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
+import random
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, Field
 
 from broll_factory.db import RecipeRecord
-from broll_factory.render.renderer import SiteRenderConfig
+from broll_factory.render.renderer import (
+    ELEGANT_SITE_PRESETS,
+    SiteRenderConfig,
+)
+from broll_factory.render.styles_config import (
+    CARD_STYLE_PRESETS,
+    CardEntryEffect,
+    CardMotionEffect,
+    CardStyleConfig,
+    CardTheme,
+    EasingCurve,
+)
+from broll_factory.render.wallpapers import (
+    WallpaperConfig,
+    WallpaperPreset,
+)
 
 _RECIPE_SITE_FIELDS: frozenset[str] = frozenset(SiteRenderConfig.model_fields)
 _SPECIAL_RECIPE_KEYS: frozenset[str] = frozenset(
@@ -386,11 +402,179 @@ def recipe_extra_options(recipe: IngestRecipe) -> dict[str, object]:
     }
 
 
+_CARD_THEME_ACCENTS: dict[CardTheme, tuple[str, ...]] = {
+    "dark": ("#1d9bf0", "#38bdf8", "#22c55e", "#f97316"),
+    "light": ("#b45309", "#2563eb", "#0f766e", "#7c3aed"),
+    "midnight": ("#a855f7", "#6366f1", "#ec4899", "#22d3ee"),
+    "slate": ("#38bdf8", "#14b8a6", "#f97316", "#a3e635"),
+    "paper": ("#111827", "#9f1239", "#1d4ed8", "#166534"),
+    "neon": ("#22d3ee", "#a3e635", "#f472b6", "#facc15"),
+    "glass": ("#22d3ee", "#818cf8", "#34d399", "#f0abfc"),
+}
+_CARD_ENTRY_EFFECTS: tuple[CardEntryEffect, ...] = (
+    "pop_back",
+    "slide_up",
+    "slide_left",
+    "slide_right",
+    "fade_scale",
+    "flip_in",
+    "blur_reveal",
+    "typewriter",
+    "none",
+)
+_CARD_MOTION_EFFECTS: tuple[CardMotionEffect, ...] = (
+    "gentle_float",
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "tilt_3d",
+    "breathe",
+    "ken_burns_subtle",
+    "static",
+    "center",
+)
+_CARD_ENTRY_EASINGS: tuple[EasingCurve, ...] = (
+    "ease_out_back",
+    "ease_out_cubic",
+    "ease_out_expo",
+    "spring_soft",
+    "ease_in_out_cubic",
+)
+_CARD_MOTION_EASINGS: tuple[EasingCurve, ...] = (
+    "ease_in_out_sine",
+    "ease_in_out_cubic",
+    "ease_in_out_quint",
+    "slow_fast_slow",
+    "linear",
+)
+_SITE_SCROLL_EASINGS: tuple[EasingCurve, ...] = (
+    "slow_fast_slow",
+    "ease_in_out_cubic",
+    "ease_in_out_quint",
+    "ease_in_out_sine",
+)
+_SITE_CAMERA_EASINGS: tuple[EasingCurve, ...] = (
+    "ease_in_out_cubic",
+    "ease_in_out_quint",
+    "ease_in_out_sine",
+    "ease_out_cubic",
+)
+_SITE_WINDOW_DISTANCES: tuple[Literal["close", "medium"], ...] = (
+    "close",
+    "medium",
+)
+_WALLPAPER_PRESET_NAMES: tuple[WallpaperPreset, ...] = (
+    "studio_dark",
+    "midnight_mesh",
+    "ocean_deep",
+    "sunset_warm",
+    "emerald_dark",
+    "slate_grid",
+    "paper_clean",
+    "cyber_purple",
+    "minimal_black",
+    "minimal_white",
+)
+
+
+def randomize_card_style(seed: int | None = None) -> CardStyleConfig:
+    """Gera combinação harmônica e reproduzível de estilo visual de card."""
+    rng = random.Random(seed)
+    preset_names = sorted(CARD_STYLE_PRESETS)
+    base = CARD_STYLE_PRESETS[rng.choice(preset_names)]
+    accents = _CARD_THEME_ACCENTS[base.theme]
+    wallpaper_preset = rng.choice(_WALLPAPER_PRESET_NAMES)
+    return base.model_copy(
+        update={
+            "accent_color": rng.choice(accents),
+            "entry_effect": rng.choice(_CARD_ENTRY_EFFECTS),
+            "motion_effect": rng.choice(_CARD_MOTION_EFFECTS),
+            "entry_easing": rng.choice(_CARD_ENTRY_EASINGS),
+            "motion_easing": rng.choice(_CARD_MOTION_EASINGS),
+            "wallpaper": WallpaperConfig(
+                mode="preset", preset=wallpaper_preset
+            ),
+        },
+        deep=True,
+    )
+
+
+def randomize_site_config(
+    base: SiteRenderConfig | None = None,
+    seed: int | None = None,
+) -> SiteRenderConfig:
+    """Varia câmera/easing/zoom/wallpaper preservando o núcleo da base."""
+    base_config = (
+        base.model_copy(deep=True) if base is not None else SiteRenderConfig()
+    )
+    rng = random.Random(seed)
+    return base_config.model_copy(
+        update={
+            "camera_preset": rng.choice(ELEGANT_SITE_PRESETS),
+            "scroll_easing": rng.choice(_SITE_SCROLL_EASINGS),
+            "camera_easing": rng.choice(_SITE_CAMERA_EASINGS),
+            "window_distance": rng.choice(_SITE_WINDOW_DISTANCES),
+            "zoom_end": round(rng.uniform(1.04, 1.10), 3),
+            "wallpaper": WallpaperConfig(
+                mode="preset",
+                preset=rng.choice(_WALLPAPER_PRESET_NAMES),
+            ),
+        }
+    )
+
+
+def _style_preset_recipe(name: str) -> IngestRecipe:
+    preset = CARD_STYLE_PRESETS[name]
+    label = name.replace("_", " ").title()
+    return IngestRecipe(
+        slug=f"card_style_{name}",
+        name=label,
+        description=f"Estilo de card {label}.",
+        target_kind="any",
+        config={"card_style": preset.model_dump(mode="json")},
+    )
+
+
+def expand_style_variants(
+    recipes_or_styles: (
+        IngestRecipe
+        | RecipeRecord
+        | Mapping[str, object]
+        | str
+        | Sequence[IngestRecipe | RecipeRecord | Mapping[str, object] | str]
+    ),
+    *,
+    custom_recipes: Sequence[RecipeRecord] | None = None,
+) -> list[IngestRecipe]:
+    """Normaliza receitas/slugs/estilos selecionados em variantes executáveis."""
+    if isinstance(recipes_or_styles, (str, IngestRecipe, RecipeRecord, Mapping)):
+        items: list[IngestRecipe | RecipeRecord | Mapping[str, object] | str] = [
+            recipes_or_styles
+        ]
+    else:
+        items = list(recipes_or_styles)
+    variants: list[IngestRecipe] = []
+    for item in items:
+        if isinstance(item, str):
+            clean = item.strip()
+            if clean in CARD_STYLE_PRESETS:
+                variants.append(_style_preset_recipe(clean))
+            else:
+                variants.append(resolve_recipe(clean, custom_recipes))
+            continue
+        variants.append(_coerce_recipe(item, custom_recipes))
+    return variants
+
+
 __all__ = [
     "BUILTIN_RECIPES",
     "IngestRecipe",
     "apply_recipe_to_ingest_kwargs",
+    "expand_style_variants",
     "list_all_recipes",
+    "randomize_card_style",
+    "randomize_site_config",
     "recipe_extra_options",
     "resolve_recipe",
     "suggest_recipe_for_url",

@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL.PngImagePlugin import PngInfo
 from pydantic import BaseModel, Field
 
 from broll_factory.cancellation import OperationCancelledError, check_cancelled
@@ -61,6 +62,7 @@ from broll_factory.media.ffmpeg import (
     VideoLookEffect,
     VideoTransitionEffect,
     compute_sha256,
+    extract_frames_from_video,
     extract_middle_frame,
     image_to_ken_burns,
     normalize_video,
@@ -544,6 +546,21 @@ class IngestPipeline:
         )
         return [record]
 
+    def _existing_tags_for(self, media_type: MediaType) -> list[str]:
+        lister = getattr(self.repo, "list_tags_by_media_type", None)
+        if not callable(lister):
+            return []
+        rows = lister(media_type)
+        tags: list[str] = []
+        for row in rows:
+            if isinstance(row, dict):
+                tag = str(row.get("tag", "") or "").strip()
+            else:
+                tag = str(getattr(row, "tag", "") or "").strip()
+            if tag and tag not in tags:
+                tags.append(tag)
+        return tags
+
     # -- registro ----------------------------------------------------------
 
     def _find_visual_duplicate(
@@ -669,6 +686,7 @@ class IngestPipeline:
             height=int(info.height),
             has_alpha=bool(info.has_alpha),
             duration_sec=float(info.duration_sec),
+            existing_tags=self._existing_tags_for(media_type),
         )
         merged_tags = _merged_tags([*list(tags), *inferred_tags], [])
         payload = AssetCreate(
@@ -694,6 +712,29 @@ class IngestPipeline:
             dhash=candidate_dhash_hex,
         )
         record = self.repo.create_asset(payload, tags=list(merged_tags))
+        log_event(
+            "INFO",
+            "ingest",
+            "asset_created",
+            f"asset criado #{record.id} ({record.media_type})",
+            url=record.source_url,
+            canonical_url=record.canonical_url or None,
+            stage="register",
+            details={
+                "asset_id": int(record.id),
+                "media_type": record.media_type,
+                "title": record.title,
+                "source_type": record.source_type,
+                "source_url": record.source_url,
+                "tags": list(record.tags),
+                "labels": list(record.labels),
+                "parent_asset_id": record.parent_asset_id,
+                "duration_sec": float(record.duration_sec),
+                "width": int(record.width),
+                "height": int(record.height),
+                "has_alpha": bool(record.has_alpha),
+            },
+        )
         if self.embedder is not None:
             SemanticSearchEngine(self.repo, self.embedder).index_asset(record.id)
         return record
@@ -713,6 +754,7 @@ class IngestPipeline:
         duration_sec: float = 5.0,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        parent_asset_id: int | None = None,
     ) -> list[AssetRecord]:
         """Registra imagem real como ``media_type='image'`` (opcionalmente gera B-roll)."""
         source = Path(image_path)
@@ -765,6 +807,7 @@ class IngestPipeline:
             file_path=final_path,
             width=width,
             height=height,
+            existing_tags=self._existing_tags_for("image"),
         )
         merged_tags = _merged_tags(inferred_tags, validated_extra)
         payload = AssetCreate(
@@ -782,6 +825,7 @@ class IngestPipeline:
             media_type="image",
             description=description,
             labels=list(labels),
+            parent_asset_id=parent_asset_id,
             dhash=candidate_dhash_hex,
         )
         try:
@@ -792,6 +836,27 @@ class IngestPipeline:
             with contextlib.suppress(OSError):
                 thumb_path.unlink(missing_ok=True)
             raise
+        log_event(
+            "INFO",
+            "ingest",
+            "asset_created",
+            f"asset criado #{record.id} (image)",
+            url=record.source_url,
+            stage="register",
+            details={
+                "asset_id": int(record.id),
+                "media_type": record.media_type,
+                "title": record.title,
+                "source_type": record.source_type,
+                "source_url": record.source_url,
+                "tags": list(record.tags),
+                "labels": list(record.labels),
+                "parent_asset_id": record.parent_asset_id,
+                "width": int(record.width),
+                "height": int(record.height),
+                "duration_sec": float(record.duration_sec),
+            },
+        )
         if self.embedder is not None:
             SemanticSearchEngine(self.repo, self.embedder).index_asset(record.id)
         if not generate_broll:
@@ -859,7 +924,94 @@ class IngestPipeline:
             )
             if auto_approve and record.status != "approved":
                 record = self.repo.set_status(record.id, "approved")
+            log_event(
+                "INFO",
+                "ingest",
+                "image_converted_to_broll",
+                f"imagem #{int(image_record.id)} convertida em B-roll #{int(record.id)}",
+                url=record.source_url,
+                stage="convert",
+                details={
+                    "image_asset_id": int(image_record.id),
+                    "video_asset_id": int(record.id),
+                    "parent_asset_id": record.parent_asset_id,
+                    "source_url": record.source_url,
+                    "title": record.title,
+                    "tags": list(record.tags),
+                    "duration_sec": float(record.duration_sec),
+                },
+            )
             return record
+        finally:
+            self._cleanup_dir(work_dir)
+
+    def extract_images_from_video(
+        self,
+        video_asset_id: int,
+        *,
+        count: int = 4,
+        timestamps: Sequence[float] | None = None,
+        extra_tags: Sequence[str] = (),
+        labels: Sequence[str] = (),
+        auto_approve: bool = False,
+    ) -> list[AssetRecord]:
+        """Extrai frames de um asset vídeo como novos assets ``image`` filhos."""
+        video_record = self.repo.get_asset(int(video_asset_id))
+        if video_record is None:
+            raise ValueError(f"asset não encontrado: {video_asset_id}")
+        if video_record.media_type != "video":
+            raise ValueError("asset não é vídeo")
+        video_path = Path(video_record.file_path)
+        if not video_path.exists():
+            raise FileNotFoundError(f"arquivo de vídeo ausente: {video_path}")
+        work_dir = self._work_dir()
+        try:
+            frames = extract_frames_from_video(
+                video_path,
+                work_dir / "frames",
+                count=count,
+                timestamps=timestamps,
+            )
+            records: list[AssetRecord] = []
+            for index, frame_path in enumerate(frames, start=1):
+                with Image.open(frame_path) as frame_image:
+                    frame_image.load()
+                    pnginfo = PngInfo()
+                    pnginfo.add_text(
+                        "broll-frame", f"{int(video_record.id)}-{index}"
+                    )
+                    frame_image.save(frame_path, format="PNG", pnginfo=pnginfo)
+                base_title = video_record.title or video_path.stem
+                records.extend(
+                    self.ingest_image_file(
+                        frame_path,
+                        title=f"{base_title} (frame {index})",
+                        source_url=video_record.source_url,
+                        extra_tags=extra_tags,
+                        labels=labels,
+                        auto_approve=auto_approve,
+                        parent_asset_id=int(video_record.id),
+                    )
+                )
+            log_event(
+                "INFO",
+                "ingest",
+                "video_frames_extracted",
+                f"{len(records)} frame(s) extraído(s) do vídeo #{int(video_record.id)}",
+                url=video_record.source_url,
+                stage="extract_images",
+                details={
+                    "video_asset_id": int(video_record.id),
+                    "parent_asset_id": int(video_record.id),
+                    "frame_asset_ids": [int(record.id) for record in records],
+                    "count": len(records),
+                    "labels": list(labels),
+                    "extra_tags": list(extra_tags),
+                    "source_url": video_record.source_url,
+                    "auto_approve": bool(auto_approve),
+                },
+            )
+            return records
         finally:
             self._cleanup_dir(work_dir)
 

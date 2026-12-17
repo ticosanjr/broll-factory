@@ -112,6 +112,17 @@ class SfxIngestPipeline:
             )
             thumb_path = thumb_root / f"{stem}.png"
             generate_waveform_png(final_path, thumb_path)
+            existing_tags: list[str] = []
+            lister = getattr(self.repo, "list_tags_by_media_type", None)
+            if callable(lister):
+                for row in lister("sfx"):
+                    tag = (
+                        str(row.get("tag", "") or "").strip()
+                        if isinstance(row, dict)
+                        else str(getattr(row, "tag", "") or "").strip()
+                    )
+                    if tag and tag not in existing_tags:
+                        existing_tags.append(tag)
             inferred = infer_smart_tags(
                 media_type="sfx",
                 title=resolved_title,
@@ -120,6 +131,7 @@ class SfxIngestPipeline:
                 source_type="sfx",
                 file_path=final_path,
                 duration_sec=float(info.duration_sec),
+                existing_tags=existing_tags,
             )
             tags = _merged_sfx_tags([*mandatory, *inferred], list(extra_tags))
             payload = AssetCreate(

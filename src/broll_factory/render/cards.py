@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import threading
+import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any, Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel, Field
 
@@ -544,6 +545,95 @@ def _info_for_kind(kind: CardKind) -> CardTemplateInfo:
     if info is None:
         raise ValueError(f"kind de card desconhecido: {kind!r}")
     return info
+
+
+def _unwrap_optional_annotation(annotation: Any) -> Any:
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        non_none = [
+            arg for arg in get_args(annotation) if arg is not type(None)
+        ]
+        if len(non_none) == 1:
+            return _unwrap_optional_annotation(non_none[0])
+    return annotation
+
+
+def _schema_type_for_annotation(annotation: Any) -> str:
+    resolved = _unwrap_optional_annotation(annotation)
+    origin = get_origin(resolved)
+    if origin is Literal:
+        values = get_args(resolved)
+        if values and all(isinstance(value, bool) for value in values):
+            return "boolean"
+        if values and all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            for value in values
+        ):
+            return "number"
+        return "string"
+    if resolved is bool:
+        return "boolean"
+    if resolved in (int, float):
+        return "number"
+    if resolved is str:
+        return "string"
+    if origin in (list, tuple, set, frozenset):
+        return "array"
+    if origin is dict:
+        return "object"
+    if isinstance(resolved, type) and issubclass(resolved, BaseModel):
+        return "object"
+    return "string"
+
+
+def _schema_options_for_annotation(annotation: Any) -> list[str] | None:
+    resolved = _unwrap_optional_annotation(annotation)
+    if get_origin(resolved) is Literal:
+        return [str(value) for value in get_args(resolved)]
+    return None
+
+
+def _schema_default_for_field(field_info: Any, required: bool) -> object:
+    if required:
+        return None
+    value = field_info.get_default(call_default_factory=True)
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    if isinstance(value, list):
+        return list(value)
+    if isinstance(value, dict):
+        return dict(value)
+    return value
+
+
+def get_card_schema(kind: CardKind) -> dict[str, object]:
+    """Retorna schema introspectável dos campos/opções de um card."""
+    info = _info_for_kind(kind)
+    fields: list[dict[str, object]] = []
+    for name, field_info in info.payload_model.model_fields.items():
+        required = bool(field_info.is_required())
+        fields.append(
+            {
+                "name": name,
+                "type": _schema_type_for_annotation(field_info.annotation),
+                "required": required,
+                "default": _schema_default_for_field(field_info, required),
+                "options": _schema_options_for_annotation(
+                    field_info.annotation
+                ),
+            }
+        )
+    return {
+        "id": info.kind,
+        "category": "card",
+        "label": info.label,
+        "description": info.description,
+        "default_tag": info.default_tag,
+        "fields": fields,
+        "example": dict(info.example),
+        "supports": {"wallpaper": True, "alpha": True, "ken_burns": True},
+    }
 
 
 def _apply_card_wallpaper(

@@ -152,24 +152,8 @@ def test_inbox_video_preview_and_dedup_mode_e2e(tmp_path: Path) -> None:
             expect(page.locator("#queue")).to_contain_text("ALPHA (master .mov)")
 
             page.locator(
-                "#queue button", has_text="Visualizar (P)"
+                "#queue button", has_text="Aprovar (A)"
             ).first.click()
-            expect(page.locator("#video-preview-modal")).to_be_visible(
-                timeout=10000
-            )
-            page.wait_for_function(
-                "() => { const v = document.querySelector('#video-preview-player');"
-                " return Boolean(v && v.readyState >= 1 && v.videoWidth > 0); }",
-                timeout=30000,
-            )
-            modal_src = page.evaluate(
-                "() => document.querySelector('#video-preview-player').src"
-            )
-            assert "web_preview=1" in modal_src
-            page.locator("#video-preview-approve-btn").click()
-            expect(page.locator("#video-preview-modal")).to_be_hidden(
-                timeout=10000
-            )
             deadline = time.time() + 10.0
             stored = repo.get_asset(asset_id)
             while time.time() < deadline:

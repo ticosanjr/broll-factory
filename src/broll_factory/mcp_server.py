@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
 import json
 import math
@@ -11,6 +12,7 @@ import shutil
 import tempfile
 from array import array
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -31,6 +33,7 @@ from broll_factory.db import (
     AssetRecord,
     AssetRepository,
     DuplicateAssetError,
+    HtmlTemplateRecord,
     normalize_tag,
 )
 from broll_factory.doctor import run_doctor
@@ -60,14 +63,22 @@ from broll_factory.pipeline.matcher import (
     match_cues,
     parse_srt,
 )
+from broll_factory.pipeline.matcher import (
+    suggest_assets_for_script as _suggest_assets_for_script_impl,
+)
 from broll_factory.pipeline.music import MusicIngestPipeline
-from broll_factory.pipeline.recipes import list_all_recipes
+from broll_factory.pipeline.recipes import (
+    list_all_recipes,
+    randomize_site_config,
+    resolve_recipe,
+)
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.pipeline.tagging import infer_smart_tags
 from broll_factory.render.cards import (
     CARD_REGISTRY,
     CardKind,
     get_card_catalog,
+    get_card_schema,
     render_card,
 )
 from broll_factory.render.cards import preview_card_png as preview_card_png_unified
@@ -77,7 +88,11 @@ from broll_factory.render.styles_config import (
     AspectPreset,
     CardStyleConfig,
 )
-from broll_factory.render.templates_manager import render_managed_template
+from broll_factory.render.templates_manager import (
+    inspect_any_template_schema,
+    inspect_html_template_schema,
+    render_managed_template,
+)
 from broll_factory.render.wallpapers import (
     WallpaperConfig,
     render_wallpaper_png,
@@ -375,6 +390,9 @@ _FIX_HINTS: dict[str, str] = {
     "validation_error": (
         "corrija os parâmetros (query vazia, min_score ou faixa de duração inválida)"
     ),
+    "not_found": (
+        "confira os slugs/kinds disponíveis com list_available_templates"
+    ),
     "file_not_found": "verifique se o caminho existe e se o diretório de dados está correto",
     "media_error": "verifique o ffmpeg/ffprobe e a integridade do arquivo de mídia",
     "embedder_unavailable": (
@@ -395,9 +413,17 @@ def _error_code(exc: BaseException) -> str:
         return "media_error"
     if isinstance(exc, ValueError):
         message = str(exc).casefold()
-        if "não é sfx" in message or "não é música" in message or "media_type" in message:
+        if (
+            "não é sfx" in message
+            or "não é música" in message
+            or "não é vídeo" in message
+            or "não é imagem" in message
+            or "media_type" in message
+        ):
             return "invalid_media_type"
         return "validation_error"
+    if isinstance(exc, LookupError):
+        return "not_found"
     if isinstance(exc, RuntimeError):
         message = str(exc).casefold()
         if any(term in message for term in ("siglip", "embedder", "transformers", "torch")):
@@ -414,13 +440,45 @@ def _clean_labels(labels: Sequence[str] | None) -> list[str]:
     return cleaned
 
 
-def _labels_satisfied(
-    asset_labels: Sequence[str], required: Sequence[str]
+def _label_match_groups(
+    repo_obj: AssetRepository,
+    labels: Sequence[str] | None,
+    include_sublabels: bool = True,
+) -> list[list[str]]:
+    cleaned = _clean_labels(labels)
+    if not cleaned:
+        return []
+    if not include_sublabels:
+        return [[label] for label in cleaned]
+    labels_payload = repo_obj.list_labels()
+    children: dict[str, list[str]] = {}
+    for item in labels_payload:
+        parent = item.parent_slug
+        if parent:
+            children.setdefault(str(parent), []).append(str(item.slug))
+    groups: list[list[str]] = []
+    for root in cleaned:
+        group = [root]
+        queue = [root]
+        while queue:
+            current = queue.pop(0)
+            for child in children.get(current, []):
+                if child not in group:
+                    group.append(child)
+                    queue.append(child)
+        groups.append(group)
+    return groups
+
+
+def _labels_satisfied_groups(
+    asset_labels: Sequence[str], groups: Sequence[Sequence[str]]
 ) -> bool:
-    if not required:
+    if not groups:
         return True
     present = {str(label) for label in asset_labels}
-    return all(label in present for label in required)
+    return all(
+        any(label in present for label in group) for group in groups
+    )
 
 
 def _hit_asset_labels(
@@ -454,8 +512,10 @@ def _map_hits(
     limit: int,
     labels: Sequence[str] | None,
     repo_obj: AssetRepository,
+    expected_media_type: str | None = None,
+    include_sublabels: bool = True,
 ) -> list[dict[str, object]]:
-    required = _clean_labels(labels)
+    groups = _label_match_groups(repo_obj, labels, include_sublabels)
     if int(limit) <= 0:
         return []
     results: list[dict[str, object]] = []
@@ -463,8 +523,16 @@ def _map_hits(
         mapped = _hit_to_dict(hit)
         if mapped is None:
             continue
-        if required and not _labels_satisfied(
-            _hit_asset_labels(hit, mapped, repo_obj), required
+        if (
+            expected_media_type is not None
+            and str(mapped.get("media_type") or "") != expected_media_type
+        ):
+            continue
+        status = mapped.get("status")
+        if status is not None and str(status) != "approved":
+            continue
+        if groups and not _labels_satisfied_groups(
+            _hit_asset_labels(hit, mapped, repo_obj), groups
         ):
             continue
         results.append(mapped)
@@ -492,6 +560,19 @@ def _effective_query_limit(limit: int, labels: Sequence[str] | None) -> int:
     if _clean_labels(labels) and int(limit) > 0:
         return max(int(limit) * 5, 50)
     return int(limit)
+
+
+def _accepts_keyword(fn: object, keyword: str) -> bool:
+    try:
+        signature = inspect.signature(cast(Any, fn))
+    except (TypeError, ValueError):
+        return False
+    if keyword in signature.parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
 
 
 def tool_guard(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -544,8 +625,9 @@ def search_broll(
     min_duration_sec: float | None = None,
     max_duration_sec: float | None = None,
     labels: list[str] | None = None,
+    include_sublabels: bool = True,
 ) -> list[dict[str, object]]:
-    """Busca B-rolls aprovados; lista vazia quando nada atinge ``min_score``."""
+    """Busca B-rolls aprovados (sempre ``media_type='video'``)."""
     context = _resolve_context()
     effective_limit = _effective_query_limit(int(limit), labels)
     resolved_min_score = (
@@ -563,12 +645,15 @@ def search_broll(
         orientation=orientation,
         min_duration_sec=min_duration_sec,
         max_duration_sec=max_duration_sec,
+        media_type="video",
     )
     return _map_hits(
         list(hits),
         limit=int(limit),
         labels=labels,
         repo_obj=context.repo,
+        expected_media_type="video",
+        include_sublabels=include_sublabels,
     )
 
 
@@ -612,6 +697,25 @@ def match_script_brolls(
     return plan.model_dump(mode="json")
 
 
+def suggest_assets_for_script(
+    script_or_srt: str,
+    max_per_class: int = 3,
+    min_score: float = 0.15,
+    labels: list[str] | None = None,
+) -> dict[str, object]:
+    """Sugere múltiplos assets aprovados separados por classe para o roteiro."""
+    context = _resolve_context()
+    report = _suggest_assets_for_script_impl(
+        script_or_srt,
+        context.repo,
+        context.search_engine,
+        max_per_class=int(max_per_class),
+        min_score=float(min_score),
+        labels=_clean_labels(labels),
+    )
+    return report.model_dump(mode="json")
+
+
 def search_sfx(
     query: str,
     tags: list[str] | None = None,
@@ -621,8 +725,9 @@ def search_sfx(
     min_duration_sec: float | None = None,
     max_duration_sec: float | None = None,
     labels: list[str] | None = None,
+    include_sublabels: bool = True,
 ) -> list[dict[str, object]]:
-    """Busca efeitos sonoros aprovados no banco local."""
+    """Busca efeitos sonoros aprovados (sempre ``media_type='sfx'``)."""
     context = _resolve_context()
     effective_limit = _effective_query_limit(int(limit), labels)
     hits = context.search_engine.search_sfx(
@@ -639,6 +744,8 @@ def search_sfx(
         limit=int(limit),
         labels=labels,
         repo_obj=context.repo,
+        expected_media_type="sfx",
+        include_sublabels=include_sublabels,
     )
 
 
@@ -661,6 +768,7 @@ def search_images(
     labels: list[str] | None = None,
     limit: int = 5,
     exclude_ids: list[int] | None = None,
+    include_sublabels: bool = True,
 ) -> list[dict[str, object]]:
     """Busca exclusivamente imagens aprovadas (``media_type='image'``)."""
     context = _resolve_context()
@@ -670,7 +778,9 @@ def search_images(
         raise ValueError("limit deve ser >= 0")
     if int(limit) == 0:
         return []
-    required_labels = _clean_labels(labels)
+    groups = _label_match_groups(
+        context.repo, labels, include_sublabels
+    )
     excluded = {int(item) for item in (exclude_ids or [])}
     tag_filter = [str(tag) for tag in tags] if tags else None
     rows = context.repo.load_embeddings(
@@ -711,7 +821,7 @@ def search_images(
                     or asset.status != "approved"
                 ):
                     continue
-                if not _labels_satisfied(asset.labels, required_labels):
+                if not _labels_satisfied_groups(asset.labels, groups):
                     continue
                 raw_vector = _decode_vector(row.vector)
                 if len(raw_vector) != len(query_vector):
@@ -760,7 +870,7 @@ def search_images(
             continue
         if int(asset.id) in excluded:
             continue
-        if not _labels_satisfied(asset.labels, required_labels):
+        if not _labels_satisfied_groups(asset.labels, groups):
             continue
         searchable = (
             f"{asset.title} {asset.description} {' '.join(asset.tags)}"
@@ -779,6 +889,7 @@ def search_all_resources(
     query: str,
     labels: list[str] | None = None,
     limit_per_type: int = 5,
+    include_sublabels: bool = True,
 ) -> dict[str, object]:
     """Busca separadamente vídeos, imagens, SFX e músicas aprovados."""
     if not isinstance(query, str) or not query.strip():
@@ -788,13 +899,29 @@ def search_all_resources(
     limit = int(limit_per_type)
     return {
         "videos": search_broll(
-            query, labels=labels, limit=limit
+            query,
+            labels=labels,
+            limit=limit,
+            include_sublabels=include_sublabels,
         ),
         "images": search_images(
-            query, labels=labels, limit=limit
+            query,
+            labels=labels,
+            limit=limit,
+            include_sublabels=include_sublabels,
         ),
-        "sfx": search_sfx(query, labels=labels, limit=limit),
-        "music": search_music(query, labels=labels, limit=limit),
+        "sfx": search_sfx(
+            query,
+            labels=labels,
+            limit=limit,
+            include_sublabels=include_sublabels,
+        ),
+        "music": search_music(
+            query,
+            labels=labels,
+            limit=limit,
+            include_sublabels=include_sublabels,
+        ),
     }
 
 
@@ -915,8 +1042,9 @@ def search_music(
     min_duration_sec: float | None = None,
     max_duration_sec: float | None = None,
     labels: list[str] | None = None,
+    include_sublabels: bool = True,
 ) -> list[dict[str, object]]:
-    """Busca músicas de fundo aprovadas (com filtro opcional de BPM)."""
+    """Busca músicas de fundo aprovadas (sempre ``media_type='music'``)."""
     context = _resolve_context()
     effective_limit = _effective_query_limit(int(limit), labels)
     hits = context.search_engine.search_music(
@@ -935,6 +1063,8 @@ def search_music(
         limit=int(limit),
         labels=labels,
         repo_obj=context.repo,
+        expected_media_type="music",
+        include_sublabels=include_sublabels,
     )
 
 
@@ -1139,6 +1269,43 @@ def generate_broll_from_image(
     return _asset_to_dict(record)
 
 
+def extract_images_from_video(
+    video_asset_id: int,
+    count: int = 4,
+    timestamps: list[float] | None = None,
+    extra_tags: list[str] | None = None,
+    labels: list[str] | None = None,
+    auto_approve: bool = False,
+) -> list[dict[str, object]]:
+    """Extrai frames de um asset ``video`` como novos assets ``image``."""
+    context = _resolve_context()
+    video_id = int(video_asset_id)
+    video_record = context.repo.get_asset(video_id)
+    if video_record is None:
+        raise AssetNotFoundError(f"asset não encontrado: {video_id}")
+    if video_record.media_type != "video":
+        raise ValueError(
+            f"asset {video_id} não é vídeo "
+            f"(media_type={video_record.media_type})"
+        )
+    validated_extra = [normalize_tag(tag) for tag in (extra_tags or [])]
+    cleaned_labels = _clean_labels(labels)
+    parsed_timestamps = (
+        [float(value) for value in timestamps]
+        if timestamps is not None
+        else None
+    )
+    records = context.pipeline.extract_images_from_video(
+        video_id,
+        count=int(count),
+        timestamps=parsed_timestamps,
+        extra_tags=validated_extra,
+        labels=cleaned_labels,
+        auto_approve=bool(auto_approve),
+    )
+    return [_asset_to_dict(record) for record in records]
+
+
 def list_labels() -> list[dict[str, object]]:
     """Lista Labels (pastas) cadastradas com contagem de assets."""
     context = _resolve_context()
@@ -1148,6 +1315,23 @@ def list_labels() -> list[dict[str, object]]:
     ]
 
 
+def create_label(
+    name: str,
+    parent_slug: str | None = None,
+    color: str = "#4f8cff",
+    description: str = "",
+) -> dict[str, object]:
+    """Cria uma Label (ou Sublabel hierárquica) e retorna seus metadados."""
+    context = _resolve_context()
+    label = context.repo.create_label(
+        str(name),
+        color=str(color),
+        description=str(description),
+        parent_slug=parent_slug,
+    )
+    return label.model_dump(mode="json")
+
+
 def assign_labels(asset_id: int, labels: list[str]) -> dict[str, object]:
     """Atribui Labels (pastas) ao asset informado."""
     context = _resolve_context()
@@ -1155,6 +1339,32 @@ def assign_labels(asset_id: int, labels: list[str]) -> dict[str, object]:
         int(asset_id), _clean_labels(labels)
     )
     return _asset_to_dict(record)
+
+
+def copy_tags_between_assets(
+    source_asset_id: int,
+    target_asset_ids: list[int],
+    mode: Literal["merge", "replace"] = "merge",
+    include_labels: bool = False,
+) -> dict[str, object]:
+    """Propaga tags (e opcionalmente labels) preservando metadados dos alvos."""
+    context = _resolve_context()
+    source_id = int(source_asset_id)
+    if context.repo.get_asset(source_id) is None:
+        raise AssetNotFoundError(f"asset não encontrado: {source_id}")
+    cleaned_targets = [int(item) for item in target_asset_ids]
+    if not cleaned_targets:
+        raise ValueError("target_asset_ids não pode ser vazio")
+    updated = context.repo.copy_tags_between_assets(
+        source_id,
+        cleaned_targets,
+        mode=mode,
+        include_labels=bool(include_labels),
+    )
+    return {
+        "updated": [_asset_to_dict(record) for record in updated],
+        "mode": mode,
+    }
 
 
 def list_recipes() -> list[dict[str, object]]:
@@ -1173,6 +1383,123 @@ def list_html_templates() -> list[dict[str, object]]:
         record.model_dump(mode="json")
         for record in context.repo.list_html_templates()
     ]
+
+
+def _builtin_html_template_records() -> list[HtmlTemplateRecord]:
+    templates_dir = (
+        Path(__file__).resolve().parent / "render" / "templates"
+    )
+    card_by_file = {
+        info.template_name: info for info in CARD_REGISTRY.values()
+    }
+    created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    records: list[HtmlTemplateRecord] = []
+    for index, path in enumerate(
+        sorted(templates_dir.glob("*.html"), key=lambda item: item.name),
+        start=1,
+    ):
+        info = card_by_file.get(path.name)
+        if info is not None:
+            slug = str(info.kind)
+            name = info.label
+            description = info.description
+            tags = [info.default_tag]
+            sample_data = dict(info.example)
+        elif path.name == "site_3d.html":
+            slug = "site_3d"
+            name = "Site 3D"
+            description = "Página web em perspectiva 3D com scroll suave."
+            tags = ["tipo:template"]
+            sample_data = {}
+        else:
+            slug = path.stem
+            name = path.stem.replace("_", " ").title()
+            description = "Template HTML built-in."
+            tags = ["tipo:template"]
+            sample_data = {}
+        records.append(
+            HtmlTemplateRecord(
+                id=-index,
+                slug=slug,
+                name=name,
+                description=description,
+                file_path=path,
+                sample_data=sample_data,
+                default_duration_sec=5.0,
+                tags=tags,
+                labels=[],
+                created_at=created_at,
+                updated_at=created_at,
+            )
+        )
+    return records
+
+
+def list_available_templates() -> dict[str, object]:
+    """Lista cards e templates HTML disponíveis com campos resumidos."""
+    context = _resolve_context()
+    cards: list[dict[str, object]] = []
+    for kind, info in CARD_REGISTRY.items():
+        schema = get_card_schema(kind)
+        schema_fields = cast(list[dict[str, object]], schema["fields"])
+        cards.append(
+            {
+                "id": kind,
+                "kind": kind,
+                "slug": kind,
+                "label": info.label,
+                "name": info.label,
+                "description": info.description,
+                "default_tag": info.default_tag,
+                "fields": [
+                    str(field["name"]) for field in schema_fields
+                ],
+                "supports": schema["supports"],
+            }
+        )
+    html_templates: list[dict[str, object]] = []
+    seen_slugs: set[str] = set()
+    records = [
+        *_builtin_html_template_records(),
+        *context.repo.list_html_templates(),
+    ]
+    for record in records:
+        if record.slug in seen_slugs:
+            continue
+        seen_slugs.add(record.slug)
+        schema = inspect_html_template_schema(record)
+        schema_fields = cast(list[dict[str, object]], schema["fields"])
+        html_templates.append(
+            {
+                "id": record.slug,
+                "slug": record.slug,
+                "label": record.name,
+                "name": record.name,
+                "description": record.description,
+                "fields": [
+                    str(field["name"]) for field in schema_fields
+                ],
+                "supports": schema["supports"],
+            }
+        )
+    return {"cards": cards, "html_templates": html_templates}
+
+
+def inspect_template_schema(
+    slug_or_kind: str,
+) -> dict[str, object]:
+    """Retorna o schema completo de um card ou template HTML."""
+    context = _resolve_context()
+    clean = str(slug_or_kind or "").strip()
+    if not clean:
+        raise LookupError("slug_or_kind não pode ser vazio")
+    try:
+        return inspect_any_template_schema(clean, repo=context.repo)
+    except ValueError as exc:
+        message = str(exc).casefold()
+        if "não encontrado" in message or "desconhecido" in message:
+            raise LookupError(str(exc)) from exc
+        raise
 
 
 def _managed_template_payload_alpha(
@@ -1390,6 +1717,8 @@ def ingest_urls(
     recipe: str | None = None,
     url_recipes: dict[str, str] | None = None,
     labels: list[str] | None = None,
+    style_variants: list[str] | None = None,
+    randomize_styles: bool = False,
 ) -> dict[str, object]:
     """Ingere URLs (X, YouTube/Facebook, sites) para o inbox via pipeline."""
     context = _resolve_context()
@@ -1399,6 +1728,26 @@ def ingest_urls(
         else None
     )
     cleaned_labels = _clean_labels(labels)
+    custom_recipes = context.repo.list_custom_recipes()
+    cleaned_variants: list[str] = []
+    for raw_variant in style_variants or []:
+        slug = str(raw_variant or "").strip()
+        if not slug or slug in cleaned_variants:
+            continue
+        resolve_recipe(slug, custom_recipes)
+        cleaned_variants.append(slug)
+    style_requested = bool(cleaned_variants) or bool(randomize_styles)
+
+    def _style_kwargs_for(fn: object) -> dict[str, object]:
+        if not style_requested:
+            return {}
+        extra: dict[str, object] = {}
+        if _accepts_keyword(fn, "style_variants"):
+            extra["style_variants"] = list(cleaned_variants)
+        if _accepts_keyword(fn, "randomize_styles"):
+            extra["randomize_styles"] = bool(randomize_styles)
+        return extra
+
     if url_recipes:
         ingest_one = getattr(context.pipeline, "ingest_url", None)
         if callable(ingest_one):
@@ -1406,19 +1755,20 @@ def ingest_urls(
             for raw_url in list(urls):
                 url = str(raw_url)
                 effective_recipe = url_recipes.get(url) or recipe
+                call_kwargs: dict[str, object] = {
+                    "extra_tags": list(extra_tags or []),
+                    "alpha": bool(alpha),
+                    "site_config": resolved_site_config,
+                    "slice_long_videos": bool(slice_long_videos),
+                    "clips_per_video": int(clips_per_video),
+                    "labels": cleaned_labels,
+                    "recipe": effective_recipe,
+                }
+                call_kwargs.update(_style_kwargs_for(ingest_one))
                 try:
                     records = cast(
                         list[Any],
-                        ingest_one(
-                            url,
-                            extra_tags=list(extra_tags or []),
-                            alpha=bool(alpha),
-                            site_config=resolved_site_config,
-                            slice_long_videos=bool(slice_long_videos),
-                            clips_per_video=int(clips_per_video),
-                            labels=cleaned_labels,
-                            recipe=effective_recipe,
-                        ),
+                        ingest_one(url, **call_kwargs),
                     )
                     report.created.extend(records)
                 except Exception as exc:
@@ -1427,28 +1777,113 @@ def ingest_urls(
                     )
             return _report_to_dict(report)
         batch_fn = cast(Any, context.pipeline.ingest_urls_batch)
-        report = batch_fn(
-            list(urls),
-            extra_tags=list(extra_tags or []),
-            alpha=bool(alpha),
-            site_config=resolved_site_config,
-            slice_long_videos=bool(slice_long_videos),
-            clips_per_video=int(clips_per_video),
-            labels=cleaned_labels,
-            recipe=recipe,
-            url_recipes=url_recipes,
-        )
+        batch_kwargs: dict[str, object] = {
+            "extra_tags": list(extra_tags or []),
+            "alpha": bool(alpha),
+            "site_config": resolved_site_config,
+            "slice_long_videos": bool(slice_long_videos),
+            "clips_per_video": int(clips_per_video),
+            "labels": cleaned_labels,
+            "recipe": recipe,
+            "url_recipes": url_recipes,
+        }
+        batch_kwargs.update(_style_kwargs_for(batch_fn))
+        report = batch_fn(list(urls), **batch_kwargs)
         return _report_to_dict(report)
-    report = context.pipeline.ingest_urls_batch(
-        list(urls),
-        extra_tags=list(extra_tags or []),
-        alpha=bool(alpha),
-        site_config=resolved_site_config,
-        slice_long_videos=bool(slice_long_videos),
-        clips_per_video=int(clips_per_video),
-        labels=cleaned_labels,
-        recipe=recipe,
-    )
+    batch_fn = cast(Any, context.pipeline.ingest_urls_batch)
+    batch_kwargs = {
+        "extra_tags": list(extra_tags or []),
+        "alpha": bool(alpha),
+        "site_config": resolved_site_config,
+        "slice_long_videos": bool(slice_long_videos),
+        "clips_per_video": int(clips_per_video),
+        "labels": cleaned_labels,
+        "recipe": recipe,
+    }
+    style_kwargs = _style_kwargs_for(batch_fn)
+    if style_requested and not style_kwargs:
+        base_config = resolved_site_config or SiteRenderConfig()
+        ingest_one = getattr(context.pipeline, "ingest_url", None)
+        if randomize_styles or not cleaned_variants:
+            if not callable(ingest_one):
+                raise ValueError(
+                    "pipeline não suporta randomize_styles por URL"
+                )
+            combined = BatchIngestReport()
+            targets: list[tuple[str | None, int, str]]
+            if cleaned_variants:
+                targets = [
+                    (variant_slug, variant_index, str(raw_url))
+                    for variant_index, variant_slug in enumerate(
+                        cleaned_variants
+                    )
+                    for raw_url in urls
+                ]
+            else:
+                targets = [
+                    (recipe, 0, str(raw_url)) for raw_url in urls
+                ]
+            for variant_slug, variant_index, url in targets:
+                effective_config = base_config
+                if randomize_styles:
+                    seed_text = (
+                        f"{url}|{variant_slug}|{variant_index}"
+                        if cleaned_variants
+                        else url
+                    )
+                    seed = int.from_bytes(
+                        hashlib.sha256(
+                            seed_text.encode("utf-8")
+                        ).digest()[:8],
+                        "big",
+                    )
+                    effective_config = randomize_site_config(
+                        base_config, seed=seed
+                    )
+                try:
+                    records = cast(
+                        list[Any],
+                        ingest_one(
+                            url,
+                            extra_tags=list(extra_tags or []),
+                            alpha=bool(alpha),
+                            site_config=effective_config,
+                            slice_long_videos=bool(slice_long_videos),
+                            clips_per_video=int(clips_per_video),
+                            labels=cleaned_labels,
+                            recipe=variant_slug,
+                        ),
+                    )
+                    combined.created.extend(records)
+                except Exception as exc:
+                    combined.errors.append(
+                        (url, type(exc).__name__, str(exc))
+                    )
+            return _report_to_dict(combined)
+        combined = BatchIngestReport()
+        for variant_slug in cleaned_variants:
+            try:
+                part = context.pipeline.ingest_urls_batch(
+                    list(urls),
+                    extra_tags=list(extra_tags or []),
+                    alpha=bool(alpha),
+                    site_config=base_config,
+                    slice_long_videos=bool(slice_long_videos),
+                    clips_per_video=int(clips_per_video),
+                    labels=cleaned_labels,
+                    recipe=variant_slug,
+                )
+                combined.created.extend(part.created)
+                combined.errors.extend(part.errors)
+            except Exception as exc:
+                combined.errors.extend(
+                    (str(url), type(exc).__name__, str(exc))
+                    for url in urls
+                )
+        return _report_to_dict(combined)
+    batch_kwargs.update(style_kwargs)
+    run_batch = cast(Any, context.pipeline.ingest_urls_batch)
+    report = run_batch(list(urls), **batch_kwargs)
     return _report_to_dict(report)
 
 
@@ -1785,6 +2220,7 @@ for _tool_fn in (
     search_broll,
     search_broll_batch,
     match_script_brolls,
+    suggest_assets_for_script,
     search_sfx,
     search_images,
     search_all_resources,
@@ -1799,10 +2235,15 @@ for _tool_fn in (
     ingest_music,
     ingest_image,
     generate_broll_from_image,
+    extract_images_from_video,
     list_labels,
+    create_label,
     assign_labels,
+    copy_tags_between_assets,
     list_recipes,
     list_html_templates,
+    list_available_templates,
+    inspect_template_schema,
     render_html_template_broll,
     get_library_stats,
     health_check,
@@ -1834,8 +2275,11 @@ __all__ = [
     "call_guarded",
     "cancel_job",
     "configure_mcp",
+    "copy_tags_between_assets",
+    "create_label",
     "export_debug_logs",
     "export_timeline_fcpxml",
+    "extract_images_from_video",
     "extract_news_brief_metadata",
     "generate_broll_from_image",
     "generate_card_broll",
@@ -1846,7 +2290,9 @@ __all__ = [
     "ingest_music",
     "ingest_sfx",
     "ingest_urls",
+    "inspect_template_schema",
     "job_manager",
+    "list_available_templates",
     "list_card_types_and_effects",
     "list_entities",
     "list_html_templates",
@@ -1871,5 +2317,6 @@ __all__ = [
     "search_sfx",
     "settings",
     "sfx_pipeline",
+    "suggest_assets_for_script",
     "tool_guard",
 ]

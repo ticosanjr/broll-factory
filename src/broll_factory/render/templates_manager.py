@@ -8,7 +8,7 @@ import tempfile
 import threading
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
@@ -32,8 +32,13 @@ if TYPE_CHECKING:
 
 _COMMON_JS_PATH = (Path(__file__).parent / "templates" / "_common.js").resolve()
 _COMMON_JS_URI = _COMMON_JS_PATH.as_uri()
+_TEMPLATES_DIR = _COMMON_JS_PATH.parent
 _COMMON_SCRIPT_RE = re.compile(
     r"""src\s*=\s*(["'])(?:\.?/?)?(?:static/)?(?:templates/)?_common\.js\1"""
+)
+_HTML_SLOT_RE = re.compile(
+    r"""data-slot\s*=\s*["']([a-zA-Z0-9_-]+)["']"""
+    r"""|\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}"""
 )
 
 LOREM_IPSUM_SAMPLE: dict[str, object] = {
@@ -92,32 +97,165 @@ def _style_payload(style: object) -> dict[str, object] | None:
     raise ValueError(f"style inválido: {type(style).__name__}")
 
 
+def _requests_ken_burns(
+    data: Mapping[str, object], style_data: Mapping[str, object] | None
+) -> bool:
+    if bool(data.get("ken_burns")):
+        return True
+    if style_data is not None and bool(style_data.get("ken_burns")):
+        return True
+    for source in (data, style_data or {}):
+        if str(source.get("motion_effect", "")) == "ken_burns_subtle":
+            return True
+    return False
+
+
 def _build_template_payload(
     base_payload: Mapping[str, object],
     style: object,
     wallpapers_dir: Path | None,
+    ken_burns: bool = False,
 ) -> tuple[dict[str, object], bool, bool]:
     data = dict(base_payload)
+    if ken_burns:
+        data["ken_burns"] = True
     style_data = _style_payload(style)
     transparent = False
     style_alpha = False
     if style_data is None:
         existing_style = data.get("style")
-        if not isinstance(existing_style, Mapping):
-            return data, transparent, style_alpha
-        style_data = dict(existing_style)
-    raw_wallpaper = style_data.get("wallpaper")
-    if isinstance(raw_wallpaper, Mapping):
-        wallpaper = WallpaperConfig.model_validate(dict(raw_wallpaper))
-        resolved_wallpaper, transparent = resolve_wallpaper_for_render(
-            wallpaper, wallpapers_dir
-        )
-        style_data["wallpaper"] = resolved_wallpaper.model_dump(mode="json")
-        if transparent:
-            style_data["alpha"] = True
-    data["style"] = style_data
-    style_alpha = bool(style_data.get("alpha", False))
+        if isinstance(existing_style, Mapping):
+            style_data = dict(existing_style)
+    if style_data is not None:
+        raw_wallpaper = style_data.get("wallpaper")
+        if isinstance(raw_wallpaper, Mapping):
+            wallpaper = WallpaperConfig.model_validate(dict(raw_wallpaper))
+            resolved_wallpaper, transparent = resolve_wallpaper_for_render(
+                wallpaper, wallpapers_dir
+            )
+            style_data["wallpaper"] = resolved_wallpaper.model_dump(mode="json")
+            if transparent:
+                style_data["alpha"] = True
+        if _requests_ken_burns(data, style_data):
+            style_data["motion_effect"] = "ken_burns_subtle"
+        data["style"] = style_data
+        style_alpha = bool(style_data.get("alpha", False))
+    elif _requests_ken_burns(data, None):
+        data["style"] = {"motion_effect": "ken_burns_subtle"}
     return data, transparent, style_alpha
+
+
+def _schema_type_for_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "string"
+
+
+def inspect_html_template_schema(
+    template_record: HtmlTemplateRecord,
+) -> dict[str, object]:
+    """Introspecção dos slots/placeholders e do sample de um template HTML."""
+    raw_html = Path(template_record.file_path).read_text(encoding="utf-8-sig")
+    field_names: list[str] = []
+    for match in _HTML_SLOT_RE.finditer(raw_html):
+        name = str(match.group(1) or match.group(2) or "").strip()
+        if name and name not in field_names:
+            field_names.append(name)
+    sample_data = dict(template_record.sample_data or {})
+    for key in sample_data:
+        name = str(key).strip()
+        if name and name not in field_names:
+            field_names.append(name)
+    lorem_sample: dict[str, object] = dict(LOREM_IPSUM_SAMPLE)
+    lorem_sample.update(sample_data)
+    fields: list[dict[str, object]] = []
+    for name in field_names:
+        value = lorem_sample.get(name)
+        if name not in lorem_sample or value is None or value == "":
+            value = "Lorem Ipsum"
+            lorem_sample[name] = value
+        fields.append(
+            {
+                "name": name,
+                "type": _schema_type_for_value(
+                    sample_data.get(name, value)
+                ),
+                "required": False,
+                "default": value,
+                "options": None,
+            }
+        )
+    return {
+        "id": template_record.slug,
+        "slug": template_record.slug,
+        "category": "html_template",
+        "label": template_record.name,
+        "name": template_record.name,
+        "description": template_record.description,
+        "default_duration_sec": float(template_record.default_duration_sec),
+        "tags": list(template_record.tags),
+        "labels": list(template_record.labels),
+        "fields": fields,
+        "example": dict(lorem_sample),
+        "lorem_sample": lorem_sample,
+        "supports": {"wallpaper": True, "alpha": True, "ken_burns": True},
+    }
+
+
+def inspect_any_template_schema(
+    slug_or_kind: str, repo: object | None = None
+) -> dict[str, object]:
+    """Resolve schema de um card (kind) ou de um template HTML (slug)."""
+    from datetime import UTC, datetime
+
+    from broll_factory.db import HtmlTemplateRecord as DbTemplateRecord
+    from broll_factory.render.cards import CARD_REGISTRY, get_card_schema
+
+    clean = str(slug_or_kind or "").strip()
+    if not clean:
+        raise ValueError("slug_or_kind não pode ser vazio")
+    if clean in CARD_REGISTRY:
+        return get_card_schema(clean)
+    record: DbTemplateRecord | None = None
+    if repo is not None:
+        getter = getattr(repo, "get_html_template", None)
+        if callable(getter):
+            found = getter(clean)
+            if found is not None:
+                record = cast(DbTemplateRecord, found)
+        if record is None:
+            lister = getattr(repo, "list_html_templates", None)
+            if callable(lister):
+                for item in cast(list[DbTemplateRecord], lister()):
+                    if str(item.slug) == clean:
+                        record = item
+                        break
+    if record is None:
+        package_path = _TEMPLATES_DIR / f"{clean}.html"
+        if package_path.exists():
+            now = datetime.now(UTC)
+            record = DbTemplateRecord(
+                id=-1,
+                slug=clean,
+                name=clean.replace("_", " ").title(),
+                description="Template HTML built-in.",
+                file_path=package_path,
+                sample_data={},
+                default_duration_sec=5.0,
+                tags=["tipo:template"],
+                labels=[],
+                created_at=now,
+                updated_at=now,
+            )
+    if record is None:
+        raise ValueError(f"template não encontrado: {clean!r}")
+    return inspect_html_template_schema(record)
 
 
 def _free_html_harness(raw_html: str) -> str:
@@ -288,6 +426,7 @@ def preview_managed_template_lorem(
     aspect_preset: AspectPreset = "landscape_16_9",
     sample_t: float = 0.5,
     wallpapers_dir: Path | None = None,
+    ken_burns: bool = False,
 ) -> Path:
     """Gera preview PNG usando dados "Lorem Ipsum" (ou ``sample_data``)."""
     raw_html = Path(template_record.file_path).read_text(encoding="utf-8-sig")
@@ -298,7 +437,7 @@ def preview_managed_template_lorem(
     else:
         base_payload = LOREM_IPSUM_SAMPLE
     data, transparent, style_alpha = _build_template_payload(
-        base_payload, style, wallpapers_dir
+        base_payload, style, wallpapers_dir, ken_burns=ken_burns
     )
     alpha = bool(transparent or style_alpha or data.get("alpha", False))
     width, height = resolve_aspect_dimensions(aspect_preset)
@@ -330,6 +469,7 @@ def render_managed_template(
     aspect_preset: AspectPreset = "landscape_16_9",
     wallpapers_dir: Path | None = None,
     cancel_event: threading.Event | None = None,
+    ken_burns: bool = False,
 ) -> MediaInfo:
     """Renderiza vídeo de um template HTML gerenciado (completo ou HTML livre)."""
     raw_html = Path(template_record.file_path).read_text(encoding="utf-8-sig")
@@ -340,7 +480,7 @@ def render_managed_template(
     else:
         base_payload = LOREM_IPSUM_SAMPLE
     data, transparent, style_alpha = _build_template_payload(
-        base_payload, style, wallpapers_dir
+        base_payload, style, wallpapers_dir, ken_burns=ken_burns
     )
     width, height = resolve_aspect_dimensions(aspect_preset)
     if options is None:
@@ -380,6 +520,8 @@ def render_managed_template(
 
 __all__ = [
     "LOREM_IPSUM_SAMPLE",
+    "inspect_any_template_schema",
+    "inspect_html_template_schema",
     "prepare_animatable_html",
     "preview_managed_template_lorem",
     "render_managed_template",

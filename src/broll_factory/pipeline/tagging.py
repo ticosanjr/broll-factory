@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import unicodedata
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -272,6 +273,23 @@ _VIDEO_TIPO_BY_SOURCE_TYPE: dict[str, str] = {
     "html_template": "tipo:template",
     "template": "tipo:template",
 }
+_EXISTING_TAG_TECHNICAL_PREFIXES: frozenset[str] = frozenset(
+    {"fmt", "orient", "tipo", "uso"}
+)
+_EXISTING_TAG_PRIORITY: dict[str, int] = {
+    "ent": 0,
+    "tema": 1,
+    "src": 2,
+    "sfx": 3,
+    "music": 4,
+    "mood": 5,
+}
+_EXISTING_TAG_ALLOWED_PREFIXES: dict[str, frozenset[str]] = {
+    "video": frozenset({"ent", "tema", "src", "img", "vid"}),
+    "image": frozenset({"ent", "tema", "src", "img", "vid"}),
+    "sfx": frozenset({"sfx", "src"}),
+    "music": frozenset({"music", "mood", "src"}),
+}
 
 
 def _ascii_normalize(text: object) -> str:
@@ -388,6 +406,47 @@ def _keyword_text(title: str, description: str, extra_text: str) -> str:
     return f" {spaced} "
 
 
+def _normalize_match_text(value: object) -> str:
+    normalized = re.sub(r"[^a-z0-9]+", " ", _ascii_normalize(value))
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def match_existing_tags(
+    text: str,
+    existing_tags: Sequence[str],
+    *,
+    max_matches: int = 8,
+) -> list[str]:
+    """Encontra tags existentes cujo slug aparece como palavra no texto."""
+    limit = int(max_matches)
+    if limit <= 0:
+        return []
+    normalized_text = _normalize_match_text(text)
+    if not normalized_text:
+        return []
+    candidates: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    for index, raw_tag in enumerate(existing_tags or ()):
+        tag = str(raw_tag or "").strip()
+        if not tag or ":" not in tag or tag in seen:
+            continue
+        raw_prefix, raw_slug = tag.split(":", 1)
+        prefix = raw_prefix.strip().casefold()
+        if not prefix or prefix in _EXISTING_TAG_TECHNICAL_PREFIXES:
+            continue
+        phrase = _normalize_match_text(raw_slug)
+        if len(phrase) < 3:
+            continue
+        pattern = rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])"
+        if re.search(pattern, normalized_text):
+            seen.add(tag)
+            candidates.append(
+                (_EXISTING_TAG_PRIORITY.get(prefix, 6), index, tag)
+            )
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [tag for _priority, _index, tag in candidates[:limit]]
+
+
 def infer_sfx_tags_from_text(text: str) -> list[str]:
     """Infere tags ``sfx:`` determinísticas de um texto/nome de efeito."""
     padded = _keyword_text(str(text or ""), "", "")
@@ -424,6 +483,7 @@ def infer_smart_tags(
     duration_sec: float = 0.0,
     bpm: float | None = None,
     extra_text: str = "",
+    existing_tags: Sequence[str] = (),
 ) -> list[str]:
     """Infere tags determinísticas com namespaces estritamente separados por tipo."""
     _ = duration_sec
@@ -465,6 +525,22 @@ def infer_smart_tags(
     source_tag = domain_to_source_tag(source_url)
     if source_tag:
         add(source_tag)
+    if existing_tags:
+        allowed_prefixes = _EXISTING_TAG_ALLOWED_PREFIXES.get(
+            media_type, frozenset()
+        )
+        filtered_existing = [
+            str(tag).strip()
+            for tag in existing_tags
+            if ":" in str(tag)
+            and str(tag).split(":", 1)[0].strip().casefold()
+            in allowed_prefixes
+        ]
+        match_text = " ".join(
+            [title, description, extra_text, source_url or ""]
+        )
+        for tag in match_existing_tags(match_text, filtered_existing):
+            add(tag)
 
     if media_type in ("video", "image"):
         for tag in extract_content_tags(
@@ -501,4 +577,5 @@ __all__ = [
     "infer_music_tags_from_text",
     "infer_sfx_tags_from_text",
     "infer_smart_tags",
+    "match_existing_tags",
 ]

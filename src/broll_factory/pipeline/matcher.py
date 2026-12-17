@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from broll_factory.db import AssetRecord, AssetRepository
+from broll_factory.db import AssetRecord, AssetRepository, MediaType
 from broll_factory.search.embedder import (
     SearchHit,
     SemanticSearchEngine,
@@ -113,6 +114,41 @@ class MatchPlan(BaseModel):
     gaps: list[GapSlot] = Field(default_factory=list)
 
 
+class ScriptAssetSuggestion(BaseModel):
+    """Um candidato de asset sugerido para um cue de roteiro."""
+
+    asset_id: int
+    media_type: MediaType
+    title: str = ""
+    file_path: str = ""
+    duration_sec: float = 0.0
+    source_url: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
+    score: float = 0.0
+    reason: str = ""
+
+
+class CueSuggestions(BaseModel):
+    """Sugestões de um cue, estritamente separadas por classe de mídia."""
+
+    cue_index: int
+    start_sec: float
+    end_sec: float
+    query: str
+    videos: list[ScriptAssetSuggestion] = Field(default_factory=list)
+    images: list[ScriptAssetSuggestion] = Field(default_factory=list)
+    sfx: list[ScriptAssetSuggestion] = Field(default_factory=list)
+    music: list[ScriptAssetSuggestion] = Field(default_factory=list)
+
+
+class ScriptSuggestionReport(BaseModel):
+    """Relatório de sugestões multi-classe para roteiro texto livre ou SRT."""
+
+    total_cues: int
+    cues: list[CueSuggestions] = Field(default_factory=list)
+
+
 def _timestamp_to_sec(hours: str, minutes: str, seconds: str, millis: str) -> float:
     return (
         int(hours) * 3600.0
@@ -190,6 +226,42 @@ def build_cues_from_srt(content_or_path: str | Path) -> list[ScriptCue]:
         if candidate.exists():
             return parse_srt(candidate.read_text(encoding="utf-8-sig"))
     return parse_srt(text)
+
+
+def parse_script_or_srt(
+    content: str, *, default_cue_sec: float = 6.0
+) -> list[ScriptCue]:
+    """Parseia SRT (se houver ``-->``) ou roteiro livre em cues sequenciais."""
+    if not isinstance(content, str):
+        raise ValueError("roteiro deve ser str")
+    if float(default_cue_sec) <= 0:
+        raise ValueError("default_cue_sec deve ser > 0")
+    if "-->" in content:
+        return parse_srt(content)
+    cleaned = content.lstrip("\ufeff")
+    if not cleaned.strip():
+        raise ValueError("roteiro vazio: nenhum cue encontrado")
+    normalized = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    texts = [
+        text
+        for line in normalized.split("\n")
+        if (text := _clean_cue_text(line))
+    ]
+    if not texts:
+        raise ValueError("roteiro vazio: nenhum cue encontrado")
+    cue_duration = float(default_cue_sec)
+    cues: list[ScriptCue] = []
+    for position, text in enumerate(texts):
+        start_sec = position * cue_duration
+        cues.append(
+            ScriptCue(
+                index=position + 1,
+                start_sec=start_sec,
+                end_sec=start_sec + cue_duration,
+                text=text,
+            )
+        )
+    return cues
 
 
 def _merged_tag_lists(first: list[str], second: list[str]) -> list[str]:
@@ -637,17 +709,221 @@ def attach_music_tracks(
     return plan
 
 
+_SUGGESTION_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_SUGGESTION_MEDIA_TYPES: tuple[MediaType, ...] = (
+    "video",
+    "image",
+    "sfx",
+    "music",
+)
+
+
+def _suggestion_tokens(text: str) -> set[str]:
+    decomposed = unicodedata.normalize("NFKD", text)
+    ascii_only = "".join(
+        char for char in decomposed if not unicodedata.combining(char)
+    )
+    return set(_SUGGESTION_TOKEN_RE.findall(ascii_only.lower()))
+
+
+def _approved_suggestion_pool(
+    repo: AssetRepository,
+    media_type: MediaType,
+    labels: Sequence[str] | None,
+) -> dict[int, AssetRecord]:
+    records = repo.list_assets(
+        status="approved",
+        media_type=media_type,
+        labels=list(labels) if labels else None,
+        limit=100000,
+    )
+    return {int(record.id): record for record in records}
+
+
+def _semantic_hits_for_class(
+    search_engine: SemanticSearchEngine | None,
+    query: str,
+    media_type: MediaType,
+    limit: int = 1000,
+) -> list[SearchHit]:
+    if search_engine is None:
+        return []
+    dedicated = getattr(search_engine, f"search_{media_type}", None)
+    if callable(dedicated):
+        try:
+            return list(dedicated(query, status="approved", limit=limit))
+        except (AttributeError, TypeError, ValueError):
+            pass
+    fallback = getattr(search_engine, "search", None)
+    if not callable(fallback):
+        return []
+    try:
+        return list(
+            fallback(
+                query,
+                media_type=media_type,
+                status="approved",
+                limit=limit,
+            )
+        )
+    except (AttributeError, TypeError, ValueError):
+        return []
+
+
+def _suggestion_from_asset(
+    asset: AssetRecord, score: float, reason: str
+) -> ScriptAssetSuggestion:
+    return ScriptAssetSuggestion(
+        asset_id=int(asset.id),
+        media_type=asset.media_type,
+        title=str(asset.title),
+        file_path=str(asset.file_path),
+        duration_sec=float(asset.duration_sec),
+        source_url=asset.source_url,
+        tags=list(asset.tags),
+        labels=list(asset.labels),
+        score=float(score),
+        reason=reason,
+    )
+
+
+def _suggestions_for_class(
+    query: str,
+    media_type: MediaType,
+    pool: dict[int, AssetRecord],
+    search_engine: SemanticSearchEngine | None,
+    max_per_class: int,
+    min_score: float,
+) -> list[ScriptAssetSuggestion]:
+    if not pool or max_per_class <= 0:
+        return []
+    semantic: dict[int, ScriptAssetSuggestion] = {}
+    for hit in _semantic_hits_for_class(search_engine, query, media_type):
+        asset = pool.get(int(hit.asset_id))
+        if asset is None:
+            continue
+        score = float(hit.score)
+        if score < min_score or int(asset.id) in semantic:
+            continue
+        semantic[int(asset.id)] = _suggestion_from_asset(
+            asset, score, f"busca semântica ({media_type})"
+        )
+    if semantic:
+        ordered_semantic = sorted(
+            semantic.values(), key=lambda item: (-item.score, item.asset_id)
+        )
+        return ordered_semantic[:max_per_class]
+    collected: dict[int, ScriptAssetSuggestion] = {}
+    query_tokens = _suggestion_tokens(query)
+    if not query_tokens:
+        return []
+    for asset in pool.values():
+        if int(asset.id) in collected:
+            continue
+        haystack = " ".join([asset.title, asset.description, *asset.tags])
+        overlap = query_tokens & _suggestion_tokens(haystack)
+        if not overlap:
+            continue
+        score = len(overlap) / len(query_tokens)
+        if score < min_score:
+            continue
+        matched = ", ".join(sorted(overlap))
+        collected[int(asset.id)] = _suggestion_from_asset(
+            asset, score, f"match textual: {matched}"
+        )
+    ordered = sorted(
+        collected.values(), key=lambda item: (-item.score, item.asset_id)
+    )
+    return ordered[:max_per_class]
+
+
+def suggest_assets_for_script(
+    script_or_srt: str,
+    repo: AssetRepository,
+    search_engine: SemanticSearchEngine | None = None,
+    *,
+    max_per_class: int = 3,
+    min_score: float = 0.15,
+    labels: Sequence[str] | None = None,
+) -> ScriptSuggestionReport:
+    """Sugere até ``max_per_class`` assets aprovados por classe para cada cue."""
+    if not isinstance(script_or_srt, str) or not script_or_srt.strip():
+        raise ValueError("roteiro vazio")
+    if int(max_per_class) < 0:
+        raise ValueError("max_per_class deve ser >= 0")
+    if not (-1.0 <= float(min_score) <= 1.0):
+        raise ValueError("min_score deve estar entre -1.0 e 1.0")
+    cues = parse_script_or_srt(script_or_srt)
+    raw_labels: Sequence[str] = (
+        [labels] if isinstance(labels, str) else (labels or ())
+    )
+    label_list = [str(label).strip() for label in raw_labels if str(label).strip()]
+    effective_labels = label_list or None
+    pools = {
+        media_type: _approved_suggestion_pool(repo, media_type, effective_labels)
+        for media_type in _SUGGESTION_MEDIA_TYPES
+    }
+    cue_entries: list[CueSuggestions] = []
+    for cue in cues:
+        cue_entries.append(
+            CueSuggestions(
+                cue_index=int(cue.index),
+                start_sec=float(cue.start_sec),
+                end_sec=float(cue.end_sec),
+                query=cue.text,
+                videos=_suggestions_for_class(
+                    cue.text,
+                    "video",
+                    pools["video"],
+                    search_engine,
+                    int(max_per_class),
+                    float(min_score),
+                ),
+                images=_suggestions_for_class(
+                    cue.text,
+                    "image",
+                    pools["image"],
+                    search_engine,
+                    int(max_per_class),
+                    float(min_score),
+                ),
+                sfx=_suggestions_for_class(
+                    cue.text,
+                    "sfx",
+                    pools["sfx"],
+                    search_engine,
+                    int(max_per_class),
+                    float(min_score),
+                ),
+                music=_suggestions_for_class(
+                    cue.text,
+                    "music",
+                    pools["music"],
+                    search_engine,
+                    int(max_per_class),
+                    float(min_score),
+                ),
+            )
+        )
+    return ScriptSuggestionReport(total_cues=len(cue_entries), cues=cue_entries)
+
+
 __all__ = [
+    "CueSuggestions",
     "GapSlot",
     "MatchPlan",
     "MatchedSlot",
     "MusicTrackPlan",
+    "ScriptAssetSuggestion",
     "ScriptCue",
+    "ScriptSuggestionReport",
     "SfxSuggestion",
     "attach_music_tracks",
     "attach_sfx_suggestions",
     "build_cues_from_srt",
     "group_cues_into_windows",
     "match_cues",
+    "parse_script_or_srt",
     "parse_srt",
+    "suggest_assets_for_script",
 ]
