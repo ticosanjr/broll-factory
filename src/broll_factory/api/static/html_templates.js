@@ -15,11 +15,6 @@
   var toast = UI.toast || function () {};
   var withLoading = UI.withLoading || function (button, asyncFn) { return asyncFn(); };
 
-  var ALLOWED_TAG_PREFIXES = [
-    "ent", "tipo", "tema", "uso", "sfx", "music", "mood",
-    "fmt", "orient", "src", "img", "vid"
-  ];
-
   var templates = [];
   var editingSlug = null;
   var activeSlug = null;
@@ -52,33 +47,6 @@
   function setRenderStatus(message) {
     var node = $("tpl-render-status");
     if (node) { node.textContent = message || ""; }
-  }
-
-  function slugifyTag(value) {
-    return String(value || "")
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "");
-  }
-
-  function normalizeTemplateTag(raw) {
-    var text = String(raw || "").trim();
-    if (!text) { return ""; }
-    var sep = text.indexOf(":");
-    var prefix = "";
-    var remainder = text;
-    if (sep !== -1) {
-      prefix = slugifyTag(text.slice(0, sep));
-      remainder = text.slice(sep + 1);
-    }
-    if (prefix && ALLOWED_TAG_PREFIXES.indexOf(prefix) !== -1) {
-      var slug = slugifyTag(remainder);
-      return slug ? prefix + ":" + slug : "";
-    }
-    var wholeSlug = slugifyTag(text);
-    return wholeSlug ? "tema:" + wholeSlug : "";
   }
 
   function parseJsonField(id, label) {
@@ -128,7 +96,7 @@
       : [];
     var normalizedTags = [];
     rawTags.forEach(function (tag) {
-      var normalized = normalizeTemplateTag(tag);
+      var normalized = typeof UI.coerceTag === "function" ? UI.coerceTag(tag) : "";
       if (normalized && normalizedTags.indexOf(normalized) === -1) {
         normalizedTags.push(normalized);
       }
@@ -203,7 +171,7 @@
       selectBtn.type = "button";
       selectBtn.addEventListener("click", function () {
         activeSlug = slug;
-        editingSlug = slug;
+        editingSlug = isBuiltin ? null : slug;
         updateSaveButtonLabel();
         renderTemplateList();
         setStatus("Template selecionado: " + slug);
@@ -229,9 +197,10 @@
   }
 
   function loadRecordIntoForm(record) {
-    if (!record) { return; }
-    editingSlug = String(record.slug || "");
-    activeSlug = editingSlug;
+    if (!record) { return Promise.resolve(); }
+    var slug = String(record.slug || "");
+    editingSlug = slug;
+    activeSlug = slug;
     setFormError("");
     setValue("tpl-name", record.name || "");
     setValue("tpl-description", record.description || "");
@@ -246,10 +215,22 @@
     }
     updateSaveButtonLabel();
     renderTemplateList();
-    setStatus(
-      "Editando " + editingSlug + ". Cole ou carregue um HTML para alterar o conteúdo; " +
-      "os metadados serão atualizados ao salvar."
-    );
+    setStatus("Carregando HTML de " + slug + "...");
+    return apiFetch("/api/templates/" + encodeURIComponent(slug))
+      .then(function (response) { return response.json(); })
+      .then(function (detail) {
+        if (editingSlug !== slug) { return; }
+        setValue(
+          "tpl-html",
+          detail && typeof detail.html_content === "string" ? detail.html_content : ""
+        );
+        setStatus("Editando " + slug + ". Ajuste o HTML ou os metadados e salve.");
+      })
+      .catch(function (error) {
+        var message = error && error.message ? error.message : String(error);
+        setFormError(message);
+        toast(message, "error");
+      });
   }
 
   function clearTemplateForm() {
@@ -313,6 +294,7 @@
   }
 
   async function ensureActiveTemplateSlug() {
+    if (activeSlug) { return activeSlug; }
     if (editingSlug) { return editingSlug; }
     var payload;
     try {
@@ -556,7 +538,7 @@
             : [];
           var extraTags = [];
           rawTags.forEach(function (tag) {
-            var normalized = normalizeTemplateTag(tag);
+            var normalized = typeof UI.coerceTag === "function" ? UI.coerceTag(tag) : "";
             if (normalized && extraTags.indexOf(normalized) === -1) {
               extraTags.push(normalized);
             }

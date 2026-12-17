@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import mimetypes
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -42,7 +40,10 @@ from broll_factory.render.styles_config import (
     CardTheme,
     resolve_aspect_dimensions,
 )
-from broll_factory.render.wallpapers import WALLPAPER_PRESETS
+from broll_factory.render.wallpapers import (
+    WALLPAPER_PRESETS,
+    resolve_wallpaper_for_render,
+)
 
 CardKind = Literal[
     "tweet",
@@ -545,15 +546,7 @@ def _info_for_kind(kind: CardKind) -> CardTemplateInfo:
     return info
 
 
-def _file_to_data_uri(path: Path) -> str:
-    mime, _encoding = mimetypes.guess_type(str(path))
-    if mime is None or not mime.startswith("image/"):
-        mime = "image/png"
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{encoded}"
-
-
-def _resolve_card_wallpaper(
+def _apply_card_wallpaper(
     validated: BaseModel,
     wallpapers_dir: Path | None,
 ) -> tuple[BaseModel, bool]:
@@ -561,27 +554,10 @@ def _resolve_card_wallpaper(
     style = getattr(validated, "style", None)
     if not isinstance(style, CardStyleConfig) or style.wallpaper is None:
         return validated, False
-    wallpaper = style.wallpaper
-    transparent = wallpaper.mode == "transparent"
-    resolved_wallpaper = wallpaper
-    if (
-        wallpaper.mode == "image"
-        and wallpaper.image_name
-        and not wallpaper.image_data_uri
-    ):
-        if wallpapers_dir is None:
-            raise FileNotFoundError(
-                "wallpaper em modo image exige wallpapers_dir para resolver image_name"
-            )
-        image_path = Path(wallpapers_dir) / wallpaper.image_name
-        if not image_path.exists():
-            raise FileNotFoundError(
-                f"imagem de wallpaper não encontrada: {image_path}"
-            )
-        resolved_wallpaper = wallpaper.model_copy(
-            update={"image_data_uri": _file_to_data_uri(image_path)}
-        )
-    if resolved_wallpaper is wallpaper and not transparent:
+    resolved_wallpaper, transparent = resolve_wallpaper_for_render(
+        style.wallpaper, wallpapers_dir
+    )
+    if resolved_wallpaper is style.wallpaper and not transparent:
         return validated, False
     style_update: dict[str, Any] = {"wallpaper": resolved_wallpaper}
     if transparent:
@@ -610,7 +586,7 @@ def render_card(
     """Renderiza um card (13 tipos) para vídeo via registro unificado."""
     info = _info_for_kind(kind)
     validated = _validate_payload(info, payload, style_preset)
-    validated, transparent = _resolve_card_wallpaper(validated, wallpapers_dir)
+    validated, transparent = _apply_card_wallpaper(validated, wallpapers_dir)
     width, height = resolve_aspect_dimensions(aspect_preset)
     if options is None:
         resolved_options = RenderOptions(
@@ -659,7 +635,7 @@ def preview_card_png(
     """Gera PNG de preview de um card em ``sample_t`` (barato)."""
     info = _info_for_kind(kind)
     validated = _validate_payload(info, payload, style_preset)
-    validated, transparent = _resolve_card_wallpaper(validated, wallpapers_dir)
+    validated, transparent = _apply_card_wallpaper(validated, wallpapers_dir)
     width, height = resolve_aspect_dimensions(aspect_preset)
     effective_alpha = (
         bool(alpha) if alpha is not None else _card_payload_alpha(validated)

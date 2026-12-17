@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import math
+import mimetypes
 import re
 from pathlib import Path
 from typing import Literal
@@ -183,6 +184,44 @@ def resolve_wallpaper_css(wallpaper: WallpaperConfig) -> str:
     if preset is not None:
         return str(preset["preview_css"])
     return str(WALLPAPER_PRESETS["studio_dark"]["preview_css"])
+
+
+def file_to_data_uri(path: Path) -> str:
+    """Lê uma imagem local e retorna ``data:<mime>;base64,...``."""
+    source = Path(path)
+    if not source.exists():
+        raise FileNotFoundError(f"imagem não encontrada: {source}")
+    mime, _encoding = mimetypes.guess_type(str(source))
+    if mime is None or not mime.startswith("image/"):
+        mime = "image/png"
+    encoded = base64.b64encode(source.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def resolve_wallpaper_for_render(
+    wallpaper: WallpaperConfig, wallpapers_dir: Path | None
+) -> tuple[WallpaperConfig, bool]:
+    """Resolve ``image_name`` para data URI e informa se é transparente."""
+    transparent = wallpaper.mode == "transparent"
+    resolved = wallpaper
+    if wallpaper.mode == "image" and not wallpaper.image_data_uri:
+        if not wallpaper.image_name:
+            raise FileNotFoundError(
+                "wallpaper em modo image exige image_name ou image_data_uri"
+            )
+        if wallpapers_dir is None:
+            raise FileNotFoundError(
+                "wallpaper em modo image exige wallpapers_dir para resolver image_name"
+            )
+        image_path = Path(wallpapers_dir) / wallpaper.image_name
+        if not image_path.exists():
+            raise FileNotFoundError(
+                f"imagem de wallpaper não encontrada: {image_path}"
+            )
+        resolved = wallpaper.model_copy(
+            update={"image_data_uri": file_to_data_uri(image_path)}
+        )
+    return resolved, transparent
 
 
 def _render_linear_gradient(
@@ -374,8 +413,10 @@ __all__ = [
     "WallpaperMode",
     "WallpaperPreset",
     "delete_wallpaper_image",
+    "file_to_data_uri",
     "list_saved_wallpapers",
     "render_wallpaper_png",
     "resolve_wallpaper_css",
+    "resolve_wallpaper_for_render",
     "save_wallpaper_image",
 ]

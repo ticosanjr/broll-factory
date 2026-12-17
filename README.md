@@ -182,20 +182,29 @@ ruff check . && mypy src tests && pytest -q
 python scripts/pack_repomix.py   # gera repomix-broll-factory-v<versão>.md
 ```
 
-Release atual: `v0.12.0` (separação dos 4 tipos de recurso `video`/`image`/
-`sfx`/`music` + Collection aprovada com busca live e Labels (pastas),
-auto-tagging inteligente `infer_smart_tags` em todas as ingestões, extração
-social/FetchV e de sites com imagem principal/vídeos embutidos, upload e
-conversão de imagens em B-roll preservando o original, Templates HTML como
-assets com preview **"Lorem Ipsum"** e animação automática de HTML livre,
-11 Receitas de ingestão 1-clique com seleção individual por link, controles
-`page_zoom`/`window_distance`/`window_scale`, favicon SVG, MCP inteligente
-(`search_images`, `search_all_resources`, `ingest_image`,
-`generate_broll_from_image`, `list_labels`, `assign_labels`, `list_recipes`,
-`list_html_templates`, `render_html_template_broll`) e CLI v0.12
-(`--recipe`/`--page-zoom`/`--window-distance`/`--label`, `ingest-image`,
-`labels`, `recipes`, `templates`); Repomix versionado
+Release atual: `v0.12.1` (correções P0 e otimizações sobre a `v0.12.0`:
+canonização de `youtube-nocookie.com` e roteamento de embeds para `yt-dlp`,
+validação fail-closed de vídeos embutidos/imagem principal em `work_dir`
+com `Content-Type`/`probe_media`/PIL sem arquivos HTML órfãos em `data/media`,
+deduplicação de mídia secundária por página canônica em lotes e separação
+`created_ids`/`reused_ids`, rejeição de SVG, DRY de auto-tagging/wallpapers/
+templates/matcher, `GET /api/templates/{slug}` com `html_content`, coerção de
+tags nos 12 prefixos no Drawer/Estúdio/Templates, reutilização de um único
+Chromium por thread com `reuse_render_browser()` nos jobs e GC de temporários
+expirados `> 1h` em `data/tmp/`; Repomix versionado
 `repomix-broll-factory-v<versão>.md`).
+Antes (`v0.12.0`): separação dos 4 tipos de recurso `video`/`image`/`sfx`/
+`music` + Collection aprovada com busca live e Labels (pastas), auto-tagging
+inteligente `infer_smart_tags` em todas as ingestões, extração social/FetchV
+e de sites com imagem principal/vídeos embutidos, upload e conversão de
+imagens em B-roll preservando o original, Templates HTML como assets com
+preview **"Lorem Ipsum"** e animação automática de HTML livre, 11 Receitas de
+ingestão 1-clique com seleção individual por link, controles `page_zoom`/
+`window_distance`/`window_scale`, favicon SVG, MCP inteligente (`search_images`,
+`search_all_resources`, `ingest_image`, `generate_broll_from_image`,
+`list_labels`, `assign_labels`, `list_recipes`, `list_html_templates`,
+`render_html_template_broll`) e CLI v0.12 (`--recipe`/`--page-zoom`/
+`--window-distance`/`--label`, `ingest-image`, `labels`, `recipes`, `templates`).
 Antes (`v0.11.0`): 10 curvas de easing `EasingCurve`, zoom início/fim,
 viewport desktop/mobile/tablet, preenchimento total `window_fit="fill"`,
 wallpapers offline com 10 presets + upload/pós-composição alpha em MP4,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import shutil
 import tempfile
 import threading
@@ -35,7 +36,11 @@ from broll_factory.pipeline.recipes import (
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.pipeline.tagging import infer_smart_tags
 from broll_factory.render.cards import render_card
-from broll_factory.render.renderer import RenderOptions, SiteRenderConfig
+from broll_factory.render.renderer import (
+    RenderOptions,
+    SiteRenderConfig,
+    reuse_render_browser,
+)
 from broll_factory.render.styles_config import resolve_aspect_dimensions
 
 JobStatus = Literal[
@@ -83,6 +88,20 @@ def _take_pipeline_reused_ids(pipeline: object) -> list[int]:
     if not isinstance(values, (list, tuple)):
         return []
     return [int(value) for value in values]
+
+
+def _accepts_keyword(fn: object, keyword: str) -> bool:
+    """Detecta suporte ao kwarg opcional sem quebrar fakes legados."""
+    try:
+        signature = inspect.signature(cast(Any, fn))
+    except (TypeError, ValueError):
+        return False
+    if keyword in signature.parameters:
+        return True
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
 
 
 def _item_dedup_key(
@@ -584,202 +603,217 @@ class JobManager:
             precaptured = {}
         dedup_by_anchor = should_dedup_by_anchor(resolved_site_config)
         owner_asset_by_key: dict[tuple[str, str, str], int] = {}
+        extracted_media_pages: set[str] = set()
+        accepts_extracted_pages = _accepts_keyword(
+            self.pipeline.ingest_url, "_extracted_media_pages"
+        )
         cancelled = False
         try:
-            for index, url in enumerate(urls):
-                item = items_by_index.get(index)
-                try:
-                    check_cancelled(cancel_event, "job_item")
-                    if (
-                        item is not None
-                        and item.action == "reuse_db"
-                        and item.existing_asset_id is not None
-                    ):
-                        log_event(
-                            "INFO",
-                            "jobs",
-                            "job_item_reused",
-                            f"item reutilizado do banco: {url}",
-                            job_id=job_id,
-                            url=url,
-                            canonical_url=item.canonical_url,
-                            stage="reutilizado",
-                            details={
-                                "asset_id": int(item.existing_asset_id),
-                                "reason": "reuse_db",
-                                "kind": item.kind,
-                                "dedup_mode": resolved_site_config.dedup_mode,
-                            },
-                        )
-                        self._advance(
-                            job_id,
-                            reused_ids=[int(item.existing_asset_id)],
-                            current_item=url,
-                            current_stage="reutilizado",
-                        )
-                        continue
-                    if item is not None and item.action == "dedup_batch":
-                        owner_key = _item_dedup_key(item, dedup_by_anchor)
-                        owner_id = owner_asset_by_key.get(
-                            owner_key, item.existing_asset_id
-                        )
-                        log_event(
-                            "INFO",
-                            "jobs",
-                            "job_item_deduped",
-                            f"item deduplicado no lote: {url}",
-                            job_id=job_id,
-                            url=url,
-                            canonical_url=item.canonical_url,
-                            stage="reutilizado",
-                            details={
-                                "asset_id": (
-                                    int(owner_id) if owner_id is not None else None
-                                ),
-                                "reason": "dedup_batch",
-                                "dedup_mode": resolved_site_config.dedup_mode,
-                                "kind": item.kind,
-                            },
-                        )
-                        self._advance(
-                            job_id,
-                            reused_ids=[int(owner_id)] if owner_id else [],
-                            current_item=url,
-                            current_stage="reutilizado",
-                            skipped_count=1,
-                        )
-                        continue
-                    self._set_current(job_id, url, "processando")
-                    precaptured_for_url: WebCaptureResult | Exception | None = None
+            with reuse_render_browser():
+                for index, url in enumerate(urls):
+                    item = items_by_index.get(index)
                     try:
-                        if classify_url(url) == "website":
-                            precaptured_for_url = precaptured.get(url)
-                    except ValueError:
-                        precaptured_for_url = None
-                    recipe_slug = self._recipe_slug_for_url(
-                        url, default_recipe, url_recipes
-                    )
-                    recipe_obj = (
-                        resolve_recipe(recipe_slug, custom_recipes)
-                        if recipe_slug
-                        else None
-                    )
-                    if recipe_obj is not None and (
-                        recipe_slug == "site_news_card"
-                        or bool(recipe_obj.config.get("news_card"))
-                    ):
-                        records = self._ingest_news_card_recipe(
-                            url, recipe_obj, extra_tags, cancel_event
-                        )
-                    elif recipe_obj is not None:
-                        base_kwargs: dict[str, object] = {
-                            "extra_tags": extra_tags,
-                            "alpha": alpha,
-                            "include_ken_burns": include_ken_burns,
-                            "fit_mode": fit_mode,
-                            "site_config": resolved_site_config,
-                            "web_session": resolved_session,
-                            "slice_long_videos": bool(slice_long_videos),
-                            "clips_per_video": int(clips_per_video),
-                            "cancel_event": cancel_event,
-                            "look_effect": look_effect,
-                            "transition_effect": transition_effect,
-                            "_precaptured": precaptured_for_url,
-                        }
-                        applied = apply_recipe_to_ingest_kwargs(
-                            recipe_obj,
-                            base_kwargs,
-                            resolved_site_config,
-                            custom_recipes=custom_recipes,
-                        )
-                        records = cast(Any, self.pipeline.ingest_url)(
-                            url, **applied
-                        )
-                    else:
-                        records = self.pipeline.ingest_url(
-                            url,
-                            extra_tags=extra_tags,
-                            alpha=alpha,
-                            include_ken_burns=include_ken_burns,
-                            fit_mode=fit_mode,
-                            site_config=resolved_site_config,
-                            web_session=resolved_session,
-                            slice_long_videos=bool(slice_long_videos),
-                            clips_per_video=int(clips_per_video),
-                            cancel_event=cancel_event,
-                            look_effect=look_effect,
-                            transition_effect=transition_effect,
-                            _precaptured=precaptured_for_url,
-                        )
-                    reused_ids = _take_pipeline_reused_ids(self.pipeline)
-                    reused_set = set(reused_ids)
-                    created_ids = [
-                        int(record.id)
-                        for record in records
-                        if int(record.id) not in reused_set
-                    ]
-                    if item is not None:
-                        owner_candidate = (
-                            created_ids[0]
-                            if created_ids
-                            else (
-                                reused_ids[0]
-                                if reused_ids
-                                else item.existing_asset_id
+                        check_cancelled(cancel_event, "job_item")
+                        if (
+                            item is not None
+                            and item.action == "reuse_db"
+                            and item.existing_asset_id is not None
+                        ):
+                            log_event(
+                                "INFO",
+                                "jobs",
+                                "job_item_reused",
+                                f"item reutilizado do banco: {url}",
+                                job_id=job_id,
+                                url=url,
+                                canonical_url=item.canonical_url,
+                                stage="reutilizado",
+                                details={
+                                    "asset_id": int(item.existing_asset_id),
+                                    "reason": "reuse_db",
+                                    "kind": item.kind,
+                                    "dedup_mode": resolved_site_config.dedup_mode,
+                                },
                             )
+                            self._advance(
+                                job_id,
+                                reused_ids=[int(item.existing_asset_id)],
+                                current_item=url,
+                                current_stage="reutilizado",
+                            )
+                            continue
+                        if item is not None and item.action == "dedup_batch":
+                            owner_key = _item_dedup_key(item, dedup_by_anchor)
+                            owner_id = owner_asset_by_key.get(
+                                owner_key, item.existing_asset_id
+                            )
+                            log_event(
+                                "INFO",
+                                "jobs",
+                                "job_item_deduped",
+                                f"item deduplicado no lote: {url}",
+                                job_id=job_id,
+                                url=url,
+                                canonical_url=item.canonical_url,
+                                stage="reutilizado",
+                                details={
+                                    "asset_id": (
+                                        int(owner_id) if owner_id is not None else None
+                                    ),
+                                    "reason": "dedup_batch",
+                                    "dedup_mode": resolved_site_config.dedup_mode,
+                                    "kind": item.kind,
+                                },
+                            )
+                            self._advance(
+                                job_id,
+                                reused_ids=[int(owner_id)] if owner_id else [],
+                                current_item=url,
+                                current_stage="reutilizado",
+                                skipped_count=1,
+                            )
+                            continue
+                        self._set_current(job_id, url, "processando")
+                        precaptured_for_url: WebCaptureResult | Exception | None = None
+                        try:
+                            if classify_url(url) == "website":
+                                precaptured_for_url = precaptured.get(url)
+                        except ValueError:
+                            precaptured_for_url = None
+                        recipe_slug = self._recipe_slug_for_url(
+                            url, default_recipe, url_recipes
                         )
-                        if owner_candidate:
-                            owner_asset_by_key[
-                                _item_dedup_key(item, dedup_by_anchor)
-                            ] = int(owner_candidate)
-                    log_event(
-                        "INFO",
-                        "jobs",
-                        "job_item_created",
-                        f"item processado: {url}",
-                        job_id=job_id,
-                        url=url,
-                        canonical_url=item.canonical_url if item is not None else None,
-                        stage="processando",
-                        details={
-                            "created_ids": created_ids,
-                            "reused_ids": reused_ids,
-                            "kind": item.kind if item is not None else "",
-                            "dedup_mode": resolved_site_config.dedup_mode,
-                        },
-                    )
-                    self._advance(
-                        job_id,
-                        created_ids=created_ids,
-                        reused_ids=reused_ids,
-                        current_item=url,
-                        current_stage="processando",
-                    )
-                except OperationCancelledError:
-                    raise
-                except Exception as exc:
-                    log_event(
-                        "ERROR",
-                        "jobs",
-                        "job_item_error",
-                        f"erro no item {url}: {exc}",
-                        job_id=job_id,
-                        url=url,
-                        canonical_url=(
-                            item.canonical_url if item is not None else None
-                        ),
-                        stage="erro",
-                        details={
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                        },
-                    )
-                    self._advance(
-                        job_id,
-                        error=(url, type(exc).__name__, str(exc)),
-                        current_item=url,
-                        current_stage="erro",
-                    )
+                        recipe_obj = (
+                            resolve_recipe(recipe_slug, custom_recipes)
+                            if recipe_slug
+                            else None
+                        )
+                        if recipe_obj is not None and (
+                            recipe_slug == "site_news_card"
+                            or bool(recipe_obj.config.get("news_card"))
+                        ):
+                            records = self._ingest_news_card_recipe(
+                                url, recipe_obj, extra_tags, cancel_event
+                            )
+                        elif recipe_obj is not None:
+                            base_kwargs: dict[str, object] = {
+                                "extra_tags": extra_tags,
+                                "alpha": alpha,
+                                "include_ken_burns": include_ken_burns,
+                                "fit_mode": fit_mode,
+                                "site_config": resolved_site_config,
+                                "web_session": resolved_session,
+                                "slice_long_videos": bool(slice_long_videos),
+                                "clips_per_video": int(clips_per_video),
+                                "cancel_event": cancel_event,
+                                "look_effect": look_effect,
+                                "transition_effect": transition_effect,
+                                "_precaptured": precaptured_for_url,
+                            }
+                            applied = apply_recipe_to_ingest_kwargs(
+                                recipe_obj,
+                                base_kwargs,
+                                resolved_site_config,
+                                custom_recipes=custom_recipes,
+                            )
+                            if accepts_extracted_pages:
+                                applied["_extracted_media_pages"] = (
+                                    extracted_media_pages
+                                )
+                            records = cast(Any, self.pipeline.ingest_url)(
+                                url, **applied
+                            )
+                        else:
+                            ingest_kwargs: dict[str, object] = {
+                                "extra_tags": extra_tags,
+                                "alpha": alpha,
+                                "include_ken_burns": include_ken_burns,
+                                "fit_mode": fit_mode,
+                                "site_config": resolved_site_config,
+                                "web_session": resolved_session,
+                                "slice_long_videos": bool(slice_long_videos),
+                                "clips_per_video": int(clips_per_video),
+                                "cancel_event": cancel_event,
+                                "look_effect": look_effect,
+                                "transition_effect": transition_effect,
+                                "_precaptured": precaptured_for_url,
+                            }
+                            if accepts_extracted_pages:
+                                ingest_kwargs["_extracted_media_pages"] = (
+                                    extracted_media_pages
+                                )
+                            records = cast(Any, self.pipeline.ingest_url)(
+                                url, **ingest_kwargs
+                            )
+                        reused_ids = _take_pipeline_reused_ids(self.pipeline)
+                        reused_set = set(reused_ids)
+                        created_ids = [
+                            int(record.id)
+                            for record in records
+                            if int(record.id) not in reused_set
+                        ]
+                        if item is not None:
+                            owner_candidate = (
+                                created_ids[0]
+                                if created_ids
+                                else (
+                                    reused_ids[0]
+                                    if reused_ids
+                                    else item.existing_asset_id
+                                )
+                            )
+                            if owner_candidate:
+                                owner_asset_by_key[
+                                    _item_dedup_key(item, dedup_by_anchor)
+                                ] = int(owner_candidate)
+                        log_event(
+                            "INFO",
+                            "jobs",
+                            "job_item_created",
+                            f"item processado: {url}",
+                            job_id=job_id,
+                            url=url,
+                            canonical_url=item.canonical_url if item is not None else None,
+                            stage="processando",
+                            details={
+                                "created_ids": created_ids,
+                                "reused_ids": reused_ids,
+                                "kind": item.kind if item is not None else "",
+                                "dedup_mode": resolved_site_config.dedup_mode,
+                            },
+                        )
+                        self._advance(
+                            job_id,
+                            created_ids=created_ids,
+                            reused_ids=reused_ids,
+                            current_item=url,
+                            current_stage="processando",
+                        )
+                    except OperationCancelledError:
+                        raise
+                    except Exception as exc:
+                        log_event(
+                            "ERROR",
+                            "jobs",
+                            "job_item_error",
+                            f"erro no item {url}: {exc}",
+                            job_id=job_id,
+                            url=url,
+                            canonical_url=(
+                                item.canonical_url if item is not None else None
+                            ),
+                            stage="erro",
+                            details={
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            },
+                        )
+                        self._advance(
+                            job_id,
+                            error=(url, type(exc).__name__, str(exc)),
+                            current_item=url,
+                            current_stage="erro",
+                        )
         except OperationCancelledError:
             cancelled = True
         except Exception:

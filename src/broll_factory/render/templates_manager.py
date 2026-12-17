@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import mimetypes
 import re
 import tempfile
 import threading
@@ -23,7 +22,10 @@ from broll_factory.render.styles_config import (
     AspectPreset,
     resolve_aspect_dimensions,
 )
-from broll_factory.render.wallpapers import WallpaperConfig
+from broll_factory.render.wallpapers import (
+    WallpaperConfig,
+    resolve_wallpaper_for_render,
+)
 
 if TYPE_CHECKING:
     from broll_factory.db import HtmlTemplateRecord
@@ -80,14 +82,6 @@ LOREM_IPSUM_SAMPLE: dict[str, object] = {
 }
 
 
-def _file_to_data_uri(path: Path) -> str:
-    mime, _encoding = mimetypes.guess_type(str(path))
-    if mime is None or not mime.startswith("image/"):
-        mime = "image/png"
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{encoded}"
-
-
 def _style_payload(style: object) -> dict[str, object] | None:
     if style is None:
         return None
@@ -96,36 +90,6 @@ def _style_payload(style: object) -> dict[str, object] | None:
     if isinstance(style, Mapping):
         return {str(key): value for key, value in style.items()}
     raise ValueError(f"style inválido: {type(style).__name__}")
-
-
-def _resolve_style_wallpaper(
-    style_data: dict[str, object],
-    wallpapers_dir: Path | None,
-) -> tuple[dict[str, object], bool]:
-    raw_wallpaper = style_data.get("wallpaper")
-    if not isinstance(raw_wallpaper, Mapping):
-        return style_data, False
-    wallpaper = WallpaperConfig.model_validate(dict(raw_wallpaper))
-    transparent = wallpaper.mode == "transparent"
-    if (
-        wallpaper.mode == "image"
-        and wallpaper.image_name
-        and not wallpaper.image_data_uri
-    ):
-        base = Path(wallpapers_dir) if wallpapers_dir is not None else Path(".")
-        image_path = base / wallpaper.image_name
-        if not image_path.exists():
-            raise FileNotFoundError(
-                f"imagem de wallpaper não encontrada: {image_path}"
-            )
-        wallpaper = wallpaper.model_copy(
-            update={"image_data_uri": _file_to_data_uri(image_path)}
-        )
-    resolved = dict(style_data)
-    resolved["wallpaper"] = wallpaper.model_dump(mode="json")
-    if transparent:
-        resolved["alpha"] = True
-    return resolved, transparent
 
 
 def _build_template_payload(
@@ -137,20 +101,22 @@ def _build_template_payload(
     style_data = _style_payload(style)
     transparent = False
     style_alpha = False
-    if style_data is not None:
-        resolved_style, transparent = _resolve_style_wallpaper(
-            style_data, wallpapers_dir
-        )
-        data["style"] = resolved_style
-        style_alpha = bool(resolved_style.get("alpha", False))
-    else:
+    if style_data is None:
         existing_style = data.get("style")
-        if isinstance(existing_style, Mapping):
-            resolved_existing, transparent = _resolve_style_wallpaper(
-                dict(existing_style), wallpapers_dir
-            )
-            data["style"] = resolved_existing
-            style_alpha = bool(resolved_existing.get("alpha", False))
+        if not isinstance(existing_style, Mapping):
+            return data, transparent, style_alpha
+        style_data = dict(existing_style)
+    raw_wallpaper = style_data.get("wallpaper")
+    if isinstance(raw_wallpaper, Mapping):
+        wallpaper = WallpaperConfig.model_validate(dict(raw_wallpaper))
+        resolved_wallpaper, transparent = resolve_wallpaper_for_render(
+            wallpaper, wallpapers_dir
+        )
+        style_data["wallpaper"] = resolved_wallpaper.model_dump(mode="json")
+        if transparent:
+            style_data["alpha"] = True
+    data["style"] = style_data
+    style_alpha = bool(style_data.get("alpha", False))
     return data, transparent, style_alpha
 
 
@@ -277,8 +243,8 @@ def _free_html_harness(raw_html: str) -> str:
     if (styleObj && styleObj.wallpaper && !alphaOn) {{
       Common.applyWallpaper(stage, styleObj.wallpaper);
     }}
-    if (cardEl) {{
-      Common.applyCardStyle(cardEl, styleObj || {{}}, state);
+    if (cardEl && styleObj && Object.keys(styleObj).length > 0) {{
+      Common.applyCardStyle(cardEl, styleObj, state);
     }}
     if (document.fonts && document.fonts.ready) {{ await document.fonts.ready; }}
     if (cardEl) {{ await Common.waitForImages(cardEl); }}

@@ -350,6 +350,16 @@ _SFX_TAGS_BY_BROLL_TAG: dict[str, tuple[str, ...]] = {
     "tipo:headline": ("sfx:impact", "sfx:whoosh"),
     "tipo:quote": ("sfx:click", "sfx:pop"),
     "tipo:kenburns": ("sfx:whoosh",),
+    "tipo:stat": ("sfx:pop", "sfx:click"),
+    "tipo:comparison": ("sfx:whoosh", "sfx:pop"),
+    "tipo:chart": ("sfx:whoosh", "sfx:pop"),
+    "tipo:code": ("sfx:typing", "sfx:click"),
+    "tipo:list": ("sfx:click", "sfx:pop"),
+    "tipo:comment": ("sfx:pop", "sfx:notification"),
+    "tipo:news": ("sfx:impact", "sfx:whoosh"),
+    "tipo:lower-third": ("sfx:whoosh", "sfx:pop"),
+    "tipo:chapter": ("sfx:impact", "sfx:riser"),
+    "tipo:metrics": ("sfx:pop", "sfx:click"),
 }
 
 

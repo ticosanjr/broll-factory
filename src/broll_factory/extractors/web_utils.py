@@ -121,7 +121,16 @@ _TRACKING_QUERY_KEYS = frozenset(
         "spm",
     }
 )
-_YOUTUBE_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"})
+_YOUTUBE_HOSTS = frozenset(
+    {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "youtu.be",
+        "youtube-nocookie.com",
+        "www.youtube-nocookie.com",
+    }
+)
 _X_HOSTS = frozenset({"x.com", "www.x.com", "twitter.com", "www.twitter.com", "m.twitter.com"})
 _DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
 _SLASHES_RE = re.compile(r"/{2,}")
@@ -258,6 +267,21 @@ def detect_block_reason(
     return None
 
 
+def is_svg_url(url: str) -> bool:
+    """True quando a URL aponta para SVG (path ``.svg`` ou data URI SVG)."""
+    candidate = str(url or "").strip()
+    if not candidate:
+        return False
+    lowered = candidate.casefold()
+    if lowered.startswith("data:image/svg+xml"):
+        return True
+    try:
+        path = urlparse(candidate).path
+    except ValueError:
+        return False
+    return path.casefold().endswith(".svg")
+
+
 def decode_data_uri_to_file(
     data_uri: str,
     output_dir: Path,
@@ -306,6 +330,7 @@ __all__ = [
     "decode_data_uri_to_file",
     "detect_block_reason",
     "infer_locale_from_url",
+    "is_svg_url",
     "normalize_anchor_key",
     "parse_text_fragment",
     "parse_text_fragment_parts",

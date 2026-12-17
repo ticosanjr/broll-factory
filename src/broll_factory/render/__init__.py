@@ -47,6 +47,7 @@ from broll_factory.render.renderer import (
     render_quote_card,
     render_site_3d,
     render_tweet_card,
+    reuse_render_browser,
 )
 from broll_factory.render.styles_config import (
     ASPECT_DIMENSIONS,
@@ -148,4 +149,5 @@ __all__ = [
     "render_site_3d",
     "render_tweet_card",
     "resolve_aspect_dimensions",
+    "reuse_render_browser",
 ]

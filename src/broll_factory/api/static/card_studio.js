@@ -538,8 +538,30 @@
   }
 
   function parseExtraTags(text) {
-    if (UI.parseTags) { return UI.parseTags(text); }
-    return String(text || "").split(/[\s,]+/).filter(Boolean);
+    var raw = String(text || "").trim();
+    if (!raw) { return []; }
+    var pieces;
+    if (raw.indexOf(",") !== -1) {
+      pieces = raw.split(",");
+    } else if (UI.parseTags) {
+      var tokens = UI.parseTags(raw);
+      var allPrefixed = tokens.length > 0 && tokens.every(function (token) {
+        return token.indexOf(":") !== -1;
+      });
+      pieces = allPrefixed ? tokens : [raw];
+    } else {
+      pieces = raw.split(/[\s,]+/);
+    }
+    var normalizedTags = [];
+    pieces.forEach(function (piece) {
+      var value = String(piece || "").trim();
+      if (!value) { return; }
+      var normalized = typeof UI.coerceTag === "function" ? UI.coerceTag(value) : value;
+      if (normalized && normalizedTags.indexOf(normalized) === -1) {
+        normalizedTags.push(normalized);
+      }
+    });
+    return normalizedTags;
   }
 
   function bindStudio() {
@@ -656,7 +678,7 @@
           if (report) {
             report.textContent = "B-roll criado: " + (record.title || record.file_path || "");
           }
-          toast("B-roll gerado para o Inbox/Acervo.", "success");
+          toast("B-roll gerado para o Inbox/Collection.", "success");
           if (UI.refreshBadges) { await UI.refreshBadges(); }
           if (
             window.__BrollApp &&

@@ -261,6 +261,18 @@ _MUSIC_KEYWORDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("upbeat", "happy", "energetic", "corporate"), ("mood:upbeat",)),
 )
 
+_VIDEO_TIPO_BY_SOURCE_TYPE: dict[str, str] = {
+    "site3d": "tipo:site3d",
+    "tweet": "tipo:tweet",
+    "tweet_video": "tipo:tweet-video",
+    "headline": "tipo:headline",
+    "quote": "tipo:quote",
+    "kenburns": "tipo:kenburns",
+    "card": "",
+    "html_template": "tipo:template",
+    "template": "tipo:template",
+}
+
 
 def _ascii_normalize(text: object) -> str:
     normalized = unicodedata.normalize("NFKD", str(text or ""))
@@ -376,6 +388,28 @@ def _keyword_text(title: str, description: str, extra_text: str) -> str:
     return f" {spaced} "
 
 
+def infer_sfx_tags_from_text(text: str) -> list[str]:
+    """Infere tags ``sfx:`` determinísticas de um texto/nome de efeito."""
+    padded = _keyword_text(str(text or ""), "", "")
+    tags: list[str] = ["tipo:sfx"]
+    for tag, keywords in _SFX_KEYWORDS:
+        if any(keyword in padded for keyword in keywords) and tag not in tags:
+            tags.append(tag)
+    return tags
+
+
+def infer_music_tags_from_text(text: str) -> list[str]:
+    """Infere tags ``music:``/``mood:`` determinísticas de um texto/trilha."""
+    padded = _keyword_text(str(text or ""), "", "")
+    tags: list[str] = ["tipo:music", "uso:bgm"]
+    for keywords, mapped in _MUSIC_KEYWORDS:
+        if any(keyword in padded for keyword in keywords):
+            for tag in mapped:
+                if tag not in tags:
+                    tags.append(tag)
+    return tags
+
+
 def infer_smart_tags(
     *,
     media_type: MediaType,
@@ -392,7 +426,7 @@ def infer_smart_tags(
     extra_text: str = "",
 ) -> list[str]:
     """Infere tags determinísticas com namespaces estritamente separados por tipo."""
-    _ = (source_type, duration_sec)
+    _ = duration_sec
     if media_type not in ("video", "image", "sfx", "music"):
         raise ValueError(f"media_type inválido: {media_type!r}")
     tags: list[str] = []
@@ -404,7 +438,12 @@ def infer_smart_tags(
             tags.append(tag)
 
     if media_type == "video":
-        add("tipo:footage")
+        normalized_source = str(source_type or "").strip().casefold()
+        add(
+            _VIDEO_TIPO_BY_SOURCE_TYPE.get(
+                normalized_source, "tipo:footage"
+            )
+        )
     elif media_type == "image":
         add("tipo:image")
     elif media_type == "sfx":
@@ -427,7 +466,6 @@ def infer_smart_tags(
     if source_tag:
         add(source_tag)
 
-    keyword_text = _keyword_text(title, description, extra_text)
     if media_type in ("video", "image"):
         for tag in extract_content_tags(
             title=title,
@@ -437,14 +475,15 @@ def infer_smart_tags(
         ):
             add(tag)
     elif media_type == "sfx":
-        for tag, keywords in _SFX_KEYWORDS:
-            if any(keyword in keyword_text for keyword in keywords):
-                add(tag)
+        for tag in infer_sfx_tags_from_text(
+            " ".join([title, description, extra_text])
+        ):
+            add(tag)
     else:
-        for keywords, mapped in _MUSIC_KEYWORDS:
-            if any(keyword in keyword_text for keyword in keywords):
-                for tag in mapped:
-                    add(tag)
+        for tag in infer_music_tags_from_text(
+            " ".join([title, description, extra_text])
+        ):
+            add(tag)
         if bpm is not None:
             tempo = float(bpm)
             if tempo < 90.0:
@@ -459,5 +498,7 @@ def infer_smart_tags(
 __all__ = [
     "domain_to_source_tag",
     "extract_content_tags",
+    "infer_music_tags_from_text",
+    "infer_sfx_tags_from_text",
     "infer_smart_tags",
 ]

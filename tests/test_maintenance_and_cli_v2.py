@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -113,6 +115,8 @@ def test_garbage_collect_dry_run_and_apply(tmp_path: Path) -> None:
     orphan_thumb.write_bytes(b"orphan")
     tmp_file = settings.tmp_dir / "leftover.tmp"
     tmp_file.write_bytes(b"tmp")
+    old_ts = time.time() - 7200.0
+    os.utime(tmp_file, (old_ts, old_ts))
 
     dry = garbage_collect(settings, repo, dry_run=True)
     assert dry.dry_run is True
@@ -299,6 +303,8 @@ def test_cli_reindex_gc_backup(
     settings.tmp_dir.mkdir(parents=True, exist_ok=True)
     leftover = settings.tmp_dir / "cli-leftover.tmp"
     leftover.write_bytes(b"x")
+    old_ts = time.time() - 7200.0
+    os.utime(leftover, (old_ts, old_ts))
     assert main(["gc", "--data-dir", str(data_dir)]) == 0
     capsys.readouterr()
     assert leftover.exists()

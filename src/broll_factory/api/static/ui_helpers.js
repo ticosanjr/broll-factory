@@ -37,7 +37,43 @@
       .filter(function (part) { return part.length > 0; });
   }
 
-  var TAG_PATTERN = /^(ent|tipo|tema|uso|sfx|music|mood):[a-z0-9]+(?:-[a-z0-9]+)*$/;
+  var ALLOWED_TAG_PREFIXES = [
+    "ent", "tipo", "tema", "uso", "sfx", "music", "mood",
+    "fmt", "orient", "src", "img", "vid"
+  ];
+  var TAG_PATTERN = /^(ent|tipo|tema|uso|sfx|music|mood|fmt|orient|src|img|vid):[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+  function slugifyTag(value) {
+    return String(value || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+  }
+
+  function coerceTag(raw, defaultPrefix) {
+    var text = String(raw || "").trim();
+    if (!text) { return ""; }
+    var sep = text.indexOf(":");
+    var prefix = "";
+    var remainder = text;
+    if (sep !== -1) {
+      prefix = slugifyTag(text.slice(0, sep));
+      remainder = text.slice(sep + 1);
+    }
+    if (prefix && ALLOWED_TAG_PREFIXES.indexOf(prefix) !== -1) {
+      var slug = slugifyTag(remainder);
+      return slug ? prefix + ":" + slug : "";
+    }
+    var wholeSlug = slugifyTag(text);
+    if (!wholeSlug) { return ""; }
+    var fallback = slugifyTag(defaultPrefix || "tema");
+    if (!fallback || ALLOWED_TAG_PREFIXES.indexOf(fallback) === -1) {
+      fallback = "tema";
+    }
+    return fallback + ":" + wholeSlug;
+  }
 
   function validateTags(tags) {
     var valid = [];
@@ -694,7 +730,8 @@
         : [raw];
       var next = tags.slice();
       tokens.forEach(function (token) {
-        if (next.indexOf(token) === -1) { next.push(token); }
+        var normalized = coerceTag(token);
+        if (normalized && next.indexOf(normalized) === -1) { next.push(normalized); }
       });
       commit(next);
       renderSuggestions(document.activeElement === input);
@@ -740,7 +777,7 @@
     component.getTags = function () { return tags.slice(); };
     component.tagEditor = {
       addTag: function (tag) {
-        var clean = String(tag || "").trim();
+        var clean = coerceTag(tag);
         if (!clean) { return Promise.resolve(tags); }
         var next = tags.slice();
         if (next.indexOf(clean) === -1) { next.push(clean); }
@@ -1395,17 +1432,17 @@
       var errorEl = drawerEl("drawer-tags-error");
       var value = input ? input.value.trim() : "";
       if (!value) { return; }
-      var check = validateTags([value]);
-      if (check.invalid.length) {
+      var normalized = coerceTag(value);
+      if (!normalized) {
         if (errorEl) {
           errorEl.textContent =
-            "Tag inválida: use prefixo:slug (ent, tipo, tema, uso, sfx, music, mood).";
+            "Tag inválida: use texto livre ou prefixo:slug (ent, tipo, tema, uso, sfx, music, mood, fmt, orient, src, img, vid).";
         }
         return;
       }
       if (errorEl) { errorEl.textContent = ""; }
       try {
-        var nextTags = Array.from(new Set([].concat(drawerAsset.tags || [], check.valid)));
+        var nextTags = Array.from(new Set([].concat(drawerAsset.tags || [], [normalized])));
         var response = await apiFetch("/api/assets/" + drawerAsset.id + "/tags", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
@@ -1567,6 +1604,9 @@
     getToken: getToken,
     mediaUrl: mediaUrl,
     parseTags: parseTags,
+    ALLOWED_TAG_PREFIXES: ALLOWED_TAG_PREFIXES,
+    TAG_PATTERN: TAG_PATTERN,
+    coerceTag: coerceTag,
     validateTags: validateTags,
     formatApiError: formatApiError,
     toast: toast,

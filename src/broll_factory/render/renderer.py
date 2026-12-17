@@ -277,6 +277,98 @@ def _ensure_data_uri(value: str | None) -> str | None:
     return uri
 
 
+_REUSE_BROWSER_LOCAL = threading.local()
+
+
+def _open_render_browser_session() -> tuple[contextlib.ExitStack, Any]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RenderTemplateError(
+            "Playwright não instalado; instale com 'pip install playwright' "
+            "e 'playwright install chromium'"
+        ) from exc
+    stack = contextlib.ExitStack()
+    try:
+        driver = stack.enter_context(sync_playwright())
+        browser = driver.chromium.launch()
+    except Exception as exc:
+        stack.close()
+        raise RenderTemplateError(
+            "falha ao iniciar o Chromium do Playwright; execute "
+            "'playwright install chromium': " + str(exc)
+        ) from exc
+    return stack, browser
+
+
+def _close_render_browser_session(state: Any) -> None:
+    browser = getattr(state, "browser", None)
+    stack = getattr(state, "stack", None)
+    state.browser = None
+    state.stack = None
+    if browser is not None:
+        with contextlib.suppress(Exception):
+            browser.close()
+    if stack is not None:
+        with contextlib.suppress(Exception):
+            stack.close()
+
+
+@contextlib.contextmanager
+def reuse_render_browser() -> Iterator[Any]:
+    """Mantém um único Chromium por thread durante renders em lote."""
+    state = _REUSE_BROWSER_LOCAL
+    depth = int(getattr(state, "depth", 0))
+    if depth == 0:
+        stack, browser = _open_render_browser_session()
+        state.stack = stack
+        state.browser = browser
+    state.depth = depth + 1
+    try:
+        yield getattr(state, "browser", None)
+    finally:
+        state.depth = depth
+        if depth == 0:
+            _close_render_browser_session(state)
+
+
+def _active_reused_browser() -> Any | None:
+    state = _REUSE_BROWSER_LOCAL
+    if int(getattr(state, "depth", 0)) <= 0:
+        return None
+    browser = getattr(state, "browser", None)
+    connected = False
+    if browser is not None:
+        try:
+            checker = getattr(browser, "is_connected", None)
+            connected = bool(checker()) if callable(checker) else True
+        except Exception:
+            connected = False
+    if connected:
+        return browser
+    _close_render_browser_session(state)
+    stack, fresh_browser = _open_render_browser_session()
+    state.stack = stack
+    state.browser = fresh_browser
+    return fresh_browser
+
+
+@contextlib.contextmanager
+def _render_browser_scope() -> Iterator[Any]:
+    browser = _active_reused_browser()
+    if browser is not None:
+        yield browser
+        return
+    stack, standalone_browser = _open_render_browser_session()
+    try:
+        yield standalone_browser
+    finally:
+        with contextlib.suppress(Exception):
+            standalone_browser.close()
+        with contextlib.suppress(Exception):
+            stack.close()
+
+
 @contextlib.contextmanager
 def _open_template_page(
     browser: Any,
@@ -357,7 +449,6 @@ def render_html_template(
 
     try:
         from playwright.sync_api import Error as PlaywrightError
-        from playwright.sync_api import sync_playwright
     except ImportError as exc:
         raise RenderTemplateError(
             "Playwright não instalado; instale com 'pip install playwright' "
@@ -369,69 +460,58 @@ def render_html_template(
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with sync_playwright() as driver:
-            try:
-                browser = driver.chromium.launch()
-            except Exception as exc:
-                raise RenderTemplateError(
-                    "falha ao iniciar o Chromium do Playwright; execute "
-                    "'playwright install chromium': " + str(exc)
-                ) from exc
-            try:
-                with _open_template_page(
-                    browser,
-                    template,
-                    payload_for_template,
-                    options.width,
-                    options.height,
-                    effective_alpha,
-                ) as page:
+        with _render_browser_scope() as browser, _open_template_page(
+            browser,
+            template,
+            payload_for_template,
+            options.width,
+            options.height,
+            effective_alpha,
+        ) as page:
 
-                    cdp_session = _new_cdp_session(page)
+            cdp_session = _new_cdp_session(page)
 
-                    def frame_pngs() -> Iterator[bytes]:
-                        for index in range(total_frames):
-                            check_cancelled(cancel_event, "render_frame")
-                            try:
-                                page.evaluate(
-                                    "([i, n]) => window.__renderFrame(i, n)",
-                                    [index, total_frames],
-                                )
-                                png = _capture_png(
-                                    page,
-                                    alpha=effective_alpha,
-                                    cdp=cdp_session,
-                                )
-                            except PlaywrightError as exc:
-                                raise RenderTemplateError(
-                                    f"falha ao renderizar frame {index}: {exc}"
-                                ) from exc
-                            yield png
+            def frame_pngs() -> Iterator[bytes]:
+                for index in range(total_frames):
+                    check_cancelled(cancel_event, "render_frame")
+                    try:
+                        page.evaluate(
+                            "([i, n]) => window.__renderFrame(i, n)",
+                            [index, total_frames],
+                        )
+                        png = _capture_png(
+                            page,
+                            alpha=effective_alpha,
+                            cdp=cdp_session,
+                        )
+                    except PlaywrightError as exc:
+                        raise RenderTemplateError(
+                            f"falha ao renderizar frame {index}: {exc}"
+                        ) from exc
+                    yield png
 
-                    result = encode_png_stream(
-                        frame_pngs(),
-                        destination,
-                        fps=options.fps,
-                        alpha=effective_alpha,
-                        alpha_format=options.alpha_format,
-                        encoder=options.encoder,
-                    )
-                    log_event(
-                        "INFO",
-                        "renderer",
-                        "render_ok",
-                        f"template={template.name} frames={total_frames}",
-                        stage="render",
-                        duration_ms=(time.monotonic() - started_at) * 1000.0,
-                        details={
-                            "template": template.name,
-                            "total_frames": int(total_frames),
-                            "output": str(destination),
-                        },
-                    )
-                    return result
-            finally:
-                browser.close()
+            result = encode_png_stream(
+                frame_pngs(),
+                destination,
+                fps=options.fps,
+                alpha=effective_alpha,
+                alpha_format=options.alpha_format,
+                encoder=options.encoder,
+            )
+            log_event(
+                "INFO",
+                "renderer",
+                "render_ok",
+                f"template={template.name} frames={total_frames}",
+                stage="render",
+                duration_ms=(time.monotonic() - started_at) * 1000.0,
+                details={
+                    "template": template.name,
+                    "total_frames": int(total_frames),
+                    "output": str(destination),
+                },
+            )
+            return result
     except OperationCancelledError:
         log_event(
             "WARNING",
@@ -881,4 +961,5 @@ __all__ = [
     "render_quote_card",
     "render_site_3d",
     "render_tweet_card",
+    "reuse_render_browser",
 ]

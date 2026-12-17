@@ -24,30 +24,13 @@ from broll_factory.media.audio import (
 from broll_factory.media.ffmpeg import compute_sha256
 from broll_factory.media.sfx_synth import SFX_PRESETS, synthesize_sfx
 from broll_factory.pipeline.ingest import BatchIngestReport
-from broll_factory.pipeline.tagging import infer_smart_tags
+from broll_factory.pipeline.tagging import infer_sfx_tags_from_text, infer_smart_tags
 from broll_factory.search.embedder import Embedder, SemanticSearchEngine
-
-_TAG_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("sfx:whoosh", ("whoosh", "swoosh", "swish")),
-    ("sfx:pop", ("pop", "bubble")),
-    ("sfx:click", ("click", "tap")),
-    ("sfx:riser", ("riser", "build")),
-    ("sfx:impact", ("impact", "hit", "boom", "thud")),
-    ("sfx:glitch", ("glitch", "static")),
-    ("sfx:typing", ("type", "typing", "keyboard", "key")),
-    ("sfx:notification", ("notif", "ding", "chime", "bell")),
-)
 
 
 def infer_sfx_tags_from_name(name: str) -> list[str]:
     """Infere tags ``sfx:`` determinísticas do nome/título de um SFX."""
-    normalized = re.sub(r"[^a-z0-9]+", " ", str(name).lower())
-    padded = f" {normalized.strip()} "
-    tags: list[str] = ["tipo:sfx"]
-    for tag, keywords in _TAG_KEYWORDS:
-        if any(keyword in padded for keyword in keywords):
-            tags.append(tag)
-    return tags
+    return infer_sfx_tags_from_text(name)
 
 
 def _merged_sfx_tags(mandatory: Sequence[str], extra_tags: Sequence[str]) -> list[str]:
@@ -100,8 +83,7 @@ class SfxIngestPipeline:
             or is_rejected_sfx(resolved_title, description)
         ):
             raise ValueError("sfx_content_filtered")
-        mandatory = infer_sfx_tags_from_name(f"{source.stem} {resolved_title}")
-        tags = _merged_sfx_tags(mandatory, list(extra_tags))
+        mandatory = infer_sfx_tags_from_text(f"{source.stem} {resolved_title}")
 
         tmp_root = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
         work_dir = Path(

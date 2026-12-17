@@ -24,30 +24,13 @@ from broll_factory.media.audio import (
 from broll_factory.media.ffmpeg import compute_sha256
 from broll_factory.media.music_synth import MUSIC_PRESETS, synthesize_music
 from broll_factory.pipeline.ingest import BatchIngestReport
-from broll_factory.pipeline.tagging import infer_smart_tags
+from broll_factory.pipeline.tagging import infer_music_tags_from_text, infer_smart_tags
 from broll_factory.search.embedder import Embedder, SemanticSearchEngine
-
-_TAG_KEYWORDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-    (("ambient", "pad", "drone"), ("music:ambient", "mood:calm")),
-    (("lofi", "chill"), ("music:lofi", "mood:calm")),
-    (("tech", "cyber", "synth", "pulse"), ("music:tech", "mood:focused")),
-    (("tense", "dark", "suspense", "thriller"), ("music:cinematic", "mood:tense")),
-    (("epic", "cinematic", "orchestral"), ("music:cinematic", "mood:epic")),
-    (("upbeat", "happy", "energetic", "corporate"), ("mood:upbeat",)),
-)
 
 
 def infer_music_tags_from_name(name: str) -> list[str]:
     """Infere tags ``music:``/``mood:`` determinísticas do nome/título da trilha."""
-    normalized = re.sub(r"[^a-z0-9]+", " ", str(name).lower())
-    padded = f" {normalized.strip()} "
-    tags: list[str] = ["tipo:music", "uso:bgm"]
-    for keywords, mapped_tags in _TAG_KEYWORDS:
-        if any(keyword in padded for keyword in keywords):
-            for tag in mapped_tags:
-                if tag not in tags:
-                    tags.append(tag)
-    return tags
+    return infer_music_tags_from_text(name)
 
 
 def _merged_music_tags(mandatory: Sequence[str], extra_tags: Sequence[str]) -> list[str]:
@@ -98,8 +81,7 @@ class MusicIngestPipeline:
         resolved_title = (title or "").strip() or source.stem
         if not allow_vocals and is_vocal_title(f"{resolved_title} {description}"):
             raise ValueError("music_vocals_filtered")
-        mandatory = infer_music_tags_from_name(f"{source.stem} {resolved_title}")
-        tags = _merged_music_tags(mandatory, list(extra_tags))
+        mandatory = infer_music_tags_from_text(f"{source.stem} {resolved_title}")
         tmp_root = Path(self.settings.tmp_dir or (self.settings.data_dir / "tmp"))
         tmp_root.mkdir(parents=True, exist_ok=True)
         work_dir = Path(tempfile.mkdtemp(prefix="music-ingest-", dir=str(tmp_root)))

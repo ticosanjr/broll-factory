@@ -26,6 +26,7 @@ from broll_factory.extractors.web_utils import (
     canonicalize_url,
     detect_block_reason,
     infer_locale_from_url,
+    is_svg_url,
     parse_text_fragment,
 )
 from broll_factory.http_utils import build_http_client, request_with_retry
@@ -781,9 +782,28 @@ def _normalize_media_url(raw: object, base_url: str) -> str:
     return resolved
 
 
-def _append_unique_url(items: list[str], value: str) -> None:
-    if value and value not in items:
-        items.append(value)
+def _canonical_media_key(url: str) -> str:
+    try:
+        return canonicalize_url(url)
+    except ValueError:
+        return ""
+
+
+def _append_unique_url(
+    items: list[str], value: str, seen: set[str] | None = None
+) -> None:
+    if not value or not value.startswith(("http://", "https://")):
+        return
+    key = _canonical_media_key(value) or value
+    if seen is not None:
+        if key in seen:
+            return
+        seen.add(key)
+    else:
+        existing_keys = {_canonical_media_key(item) or item for item in items}
+        if key in existing_keys:
+            return
+    items.append(value)
 
 
 def _response_is_video(response: Any) -> bool:
@@ -808,8 +828,7 @@ def _track_video_response(response: Any, tracked: list[str]) -> None:
         if not _response_is_video(response):
             return
         url = str(response.url or "").strip()
-        if url.startswith(("http://", "https://")):
-            _append_unique_url(tracked, url)
+        _append_unique_url(tracked, url)
     except Exception:
         return
 
@@ -826,32 +845,35 @@ def _attach_video_response_listener(page: Any, tracked: list[str]) -> None:
 
 _MEDIA_INFO_SCRIPT = """
 () => {
-  const meta = document.querySelector(
-    'meta[property="og:image"], meta[name="og:image"], meta[name="twitter:image"]'
-  );
-  const primaryRaw = meta ? String(meta.getAttribute("content") || "").trim() : "";
+  const metaCandidates = [];
+  document.querySelectorAll(
+    'meta[property="og:image"], meta[name="og:image"], ' +
+    'meta[name="twitter:image"], meta[property="twitter:image"]'
+  ).forEach((meta) => {
+    const content = String(meta.getAttribute("content") || "").trim();
+    if (content) { metaCandidates.push(content); }
+  });
   let hero = "";
-  if (!primaryRaw) {
-    const explicit = document.querySelector(
-      'article img, main img, img[class*="hero" i], img[id*="hero" i]'
-    );
-    if (explicit) {
-      hero = explicit.currentSrc || explicit.src || explicit.getAttribute("src") || "";
-    }
-    if (!hero) {
-      let best = "";
-      let bestWidth = -1;
-      document.querySelectorAll("img").forEach((img) => {
-        const src = img.currentSrc || img.src || img.getAttribute("src") || "";
-        const width = Number(img.naturalWidth || 0);
-        if (src && width >= bestWidth) {
-          bestWidth = width;
-          best = src;
-        }
-      });
-      hero = best;
-    }
+  const explicit = document.querySelector(
+    'article img, main img, img[class*="hero" i], img[id*="hero" i]'
+  );
+  if (explicit) {
+    hero = explicit.currentSrc || explicit.src || explicit.getAttribute("src") || "";
   }
+  let bestRaster = "";
+  let bestArea = -1;
+  document.querySelectorAll("img").forEach((img) => {
+    const src = img.currentSrc || img.src || img.getAttribute("src") || "";
+    const width = Number(img.naturalWidth || 0);
+    const height = Number(img.naturalHeight || 0);
+    if (!src || width < 320 || height < 180) { return; }
+    const area = width * height;
+    if (area > bestArea) {
+      bestArea = area;
+      bestRaster = src;
+    }
+  });
+  if (!hero && !metaCandidates.length) { hero = bestRaster; }
   const videos = [];
   document.querySelectorAll("video").forEach((v) => {
     const src = v.currentSrc || v.src || v.getAttribute("src") || "";
@@ -867,9 +889,49 @@ _MEDIA_INFO_SCRIPT = """
       videos.push(src);
     }
   });
-  return { primary: primaryRaw || hero, videos: videos };
+  return {
+    primary: metaCandidates.length ? metaCandidates[0] : hero,
+    primary_candidates: metaCandidates,
+    best_raster: bestRaster,
+    videos: videos
+  };
 }
 """
+
+
+def _is_svg_candidate(value: str) -> bool:
+    return is_svg_url(value) or value.strip().casefold().startswith(
+        "data:image/svg"
+    )
+
+
+def _select_primary_image_url(
+    raw_info: Mapping[str, object], base_url: str
+) -> str | None:
+    candidates: list[object] = []
+    raw_candidates = raw_info.get("primary_candidates")
+    if isinstance(raw_candidates, list):
+        candidates.extend(raw_candidates)
+    primary_raw = raw_info.get("primary")
+    if primary_raw is not None:
+        candidates.append(primary_raw)
+    for candidate_obj in candidates:
+        if not isinstance(candidate_obj, str):
+            continue
+        candidate = candidate_obj.strip()
+        if not candidate or _is_svg_candidate(candidate):
+            continue
+        normalized = _normalize_media_url(candidate, base_url)
+        if normalized and not is_svg_url(normalized):
+            return normalized
+    best_raster = raw_info.get("best_raster")
+    if isinstance(best_raster, str):
+        best = best_raster.strip()
+        if best and not _is_svg_candidate(best):
+            normalized_best = _normalize_media_url(best, base_url)
+            if normalized_best and not is_svg_url(normalized_best):
+                return normalized_best
+    return None
 
 
 def _collect_page_media_info(
@@ -884,18 +946,19 @@ def _collect_page_media_info(
         raw_info = {}
     primary_image_url: str | None = None
     embedded_video_urls: list[str] = []
+    seen_video_keys: set[str] = set()
     if isinstance(raw_info, dict):
-        primary_image_url = (
-            _normalize_media_url(raw_info.get("primary"), base_url) or None
-        )
+        primary_image_url = _select_primary_image_url(raw_info, base_url)
         raw_videos = raw_info.get("videos")
         if isinstance(raw_videos, list):
             for raw_video in raw_videos:
                 normalized = _normalize_media_url(raw_video, base_url)
-                _append_unique_url(embedded_video_urls, normalized)
+                _append_unique_url(
+                    embedded_video_urls, normalized, seen_video_keys
+                )
     for raw_url in response_urls:
         normalized = _normalize_media_url(raw_url, base_url)
-        _append_unique_url(embedded_video_urls, normalized)
+        _append_unique_url(embedded_video_urls, normalized, seen_video_keys)
     return primary_image_url, embedded_video_urls
 
 

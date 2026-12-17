@@ -53,6 +53,7 @@ from broll_factory.extractors.video import (
     VideoExtractionError,
     search_youtube_urls,
 )
+from broll_factory.io_utils import read_text_utf8
 from broll_factory.logging_utils import (
     ExportFormat,
     LogEntry,
@@ -2930,6 +2931,22 @@ def create_app(
     @app.get("/api/templates", response_model=list[HtmlTemplateRecord])
     async def list_templates_endpoint() -> list[HtmlTemplateRecord]:
         return [*_builtin_html_templates(), *resolved_repo.list_html_templates()]
+
+    @app.get("/api/templates/{slug}")
+    async def get_template_endpoint(slug: str) -> dict[str, object]:
+        template_record = _get_template_or_404(slug)
+        try:
+            html_content = read_text_utf8(Path(template_record.file_path))
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail=f"arquivo do template não encontrado: {exc}",
+            ) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        payload = template_record.model_dump(mode="json")
+        payload["html_content"] = html_content
+        return payload
 
     @app.post(
         "/api/templates", status_code=201, response_model=HtmlTemplateRecord

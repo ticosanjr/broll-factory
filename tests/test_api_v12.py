@@ -704,7 +704,7 @@ def test_templates_crud_preview_render_and_errors(
     assert "tema:render" in asset["tags"]
     assert "tema:tpl2" in asset["tags"]
     assert "uso:fullscreen" in asset["tags"]
-    assert "tipo:footage" in asset["tags"]
+    assert "tipo:template" in asset["tags"]
     assert asset["labels"] == ["canal-templates"]
     assert len(render_calls) == 1
     first_call = render_calls[0]

@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -47,6 +47,7 @@ from broll_factory.extractors.web import (
 from broll_factory.extractors.web_utils import (
     canonicalize_url,
     decode_data_uri_to_file,
+    is_svg_url,
     normalize_anchor_key,
     parse_text_fragment,
 )
@@ -97,6 +98,12 @@ UrlKind = Literal[
 ]
 
 _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_IMAGE_SUFFIX_BY_FORMAT: dict[str, str] = {
+    "PNG": ".png",
+    "JPEG": ".jpg",
+    "WEBP": ".webp",
+    "GIF": ".gif",
+}
 
 _KEN_BURNS_ROTATION: tuple[KenBurnsMotion, ...] = (
     "zoom_in",
@@ -373,6 +380,124 @@ def _validate_max_dhash_distance(value: int | None) -> None:
         raise ValueError("max_dhash_distance deve ser >= 0")
 
 
+def _reject_image_content_type(content_type: str) -> bool:
+    lowered = str(content_type or "").strip().casefold()
+    return lowered.startswith("text/") or lowered.startswith("image/svg")
+
+
+def _reject_video_content_type(content_type: str) -> bool:
+    lowered = str(content_type or "").strip().casefold()
+    return lowered.startswith("text/") or lowered.startswith("application/json")
+
+
+def _download_media_to_work_dir(
+    url: str,
+    destination: Path,
+    *,
+    max_bytes: int,
+    timeout: float = 30.0,
+    reject_content_type: Callable[[str], bool] | None = None,
+) -> str:
+    """Baixa mídia para o diretório temporário validando status/tipo/tamanho."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with (
+            build_http_client(timeout=timeout) as client,
+            client.stream("GET", url, follow_redirects=True) as response,
+        ):
+            response.raise_for_status()
+            content_type = str(
+                response.headers.get("content-type", "") or ""
+            )
+            if reject_content_type is not None and reject_content_type(
+                content_type
+            ):
+                raise ValueError(
+                    f"Content-Type rejeitado para {url}: "
+                    f"{content_type or '<vazio>'}"
+                )
+            total = 0
+            with destination.open("wb") as handle:
+                for chunk in response.iter_bytes():
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > int(max_bytes):
+                        raise ValueError(
+                            f"download excede {int(max_bytes)} bytes: {url}"
+                        )
+                    handle.write(chunk)
+            if total <= 0:
+                raise ValueError(f"download vazio: {url}")
+            return content_type
+    except Exception:
+        with contextlib.suppress(OSError):
+            destination.unlink(missing_ok=True)
+        raise
+
+
+def _validated_image_suffix(path: Path) -> str:
+    try:
+        with Image.open(path) as probe:
+            image_format = str(probe.format or "").upper()
+            probe.load()
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError(f"imagem inválida: {path}: {exc}") from exc
+    suffix = _IMAGE_SUFFIX_BY_FORMAT.get(image_format)
+    if suffix is None:
+        raise ValueError(
+            f"formato de imagem não suportado: {image_format or '<vazio>'}"
+        )
+    return suffix
+
+
+def _download_primary_image_to_work_dir(
+    primary_url: str, work_dir: Path
+) -> Path:
+    image_dir = work_dir / "primary_image"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = image_dir / "primary_image"
+    _download_media_to_work_dir(
+        primary_url,
+        raw_path,
+        max_bytes=15 * 1024 * 1024,
+        reject_content_type=_reject_image_content_type,
+    )
+    try:
+        suffix = _validated_image_suffix(raw_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            raw_path.unlink(missing_ok=True)
+        raise
+    target = image_dir / f"primary_image{suffix}"
+    move_atomic(raw_path, target)
+    return target
+
+
+def _download_embedded_video_to_work_dir(
+    embedded_url: str,
+    work_dir: Path,
+    *,
+    index: int,
+    encoder: VideoEncoder,
+) -> Path:
+    raw_path = work_dir / "embedded_raw.mp4"
+    normalized_path = work_dir / f"embedded_normalized_{index}.mp4"
+    try:
+        _download_media_to_work_dir(
+            embedded_url,
+            raw_path,
+            max_bytes=40 * 1024 * 1024,
+            reject_content_type=_reject_video_content_type,
+        )
+        probe_media(raw_path)
+        normalize_video(raw_path, normalized_path, encoder=encoder)
+        return normalized_path
+    finally:
+        with contextlib.suppress(OSError):
+            raw_path.unlink(missing_ok=True)
+
+
 class IngestPipeline:
     """Converte URLs (X, YouTube/Facebook, sites) em assets no inbox."""
 
@@ -482,6 +607,7 @@ class IngestPipeline:
         existing = self.repo.get_by_sha256(sha256)
         if existing is not None:
             source_temp.unlink(missing_ok=True)
+            self._mark_reused(existing)
             return existing
 
         self.settings.ensure_dirs()
@@ -513,6 +639,7 @@ class IngestPipeline:
                             final_path.unlink(missing_ok=True)
                         with contextlib.suppress(OSError):
                             thumb_path.unlink(missing_ok=True)
+                        self._mark_reused(existing_record)
                         return existing_record
         if (
             media_type == "video"
@@ -529,6 +656,7 @@ class IngestPipeline:
                         final_path.unlink(missing_ok=True)
                     with contextlib.suppress(OSError):
                         thumb_path.unlink(missing_ok=True)
+                    self._mark_reused(existing_record)
                     return existing_record
         inferred_tags = infer_smart_tags(
             media_type=media_type,
@@ -601,21 +729,16 @@ class IngestPipeline:
                 thumb_image = ImageOps.exif_transpose(probe).convert("RGB")
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             raise ValueError(f"imagem inválida: {source}: {exc}") from exc
-        suffix_map = {
-            "PNG": ".png",
-            "JPEG": ".jpg",
-            "WEBP": ".webp",
-            "GIF": ".gif",
-        }
         source_suffix = source.suffix.lower()
         suffix = (
             source_suffix
             if source_suffix in _IMAGE_EXTENSIONS
-            else suffix_map.get(image_format, ".png")
+            else _IMAGE_SUFFIX_BY_FORMAT.get(image_format, ".png")
         )
         sha256 = compute_sha256(source)
         existing = self.repo.get_by_sha256(sha256)
         if existing is not None:
+            self._mark_reused(existing)
             return [existing]
         resolved_title = (title or "").strip() or source.stem or "image"
         stem = f"{_slugify(resolved_title, fallback='image')}_{sha256[:12]}"
@@ -1077,6 +1200,7 @@ class IngestPipeline:
         labels: Sequence[str] = (),
         *,
         _precaptured: WebCaptureResult | Exception | None = None,
+        _extracted_media_pages: set[str] | None = None,
     ) -> list[AssetRecord]:
         resolved_site_config = self._resolved_site_config(site_config)
         resolved_session = self._resolved_web_session(web_session)
@@ -1321,139 +1445,183 @@ class IngestPipeline:
                         labels=labels,
                     )
                 )
-        primary_image_url = getattr(result, "primary_image_url", None)
-        if (
-            extract_primary_image
-            and isinstance(primary_image_url, str)
-            and primary_image_url.strip()
-        ):
-            try:
-                image_dir = work_dir / "primary_image"
-                image_dir.mkdir(parents=True, exist_ok=True)
-                image_suffix = Path(urlparse(primary_image_url).path).suffix.lower()
-                if image_suffix not in _IMAGE_EXTENSIONS:
-                    image_suffix = ".jpg"
-                primary_path = image_dir / f"primary_image{image_suffix}"
-                with build_http_client(timeout=30.0) as client:
-                    download_with_limit(
-                        client,
-                        primary_image_url,
-                        primary_path,
-                        max_bytes=15 * 1024 * 1024,
-                    )
-                records.extend(
-                    self.ingest_image_file(
-                        primary_path,
-                        title=title or url,
-                        source_url=url,
-                        extra_tags=extra_tags,
-                        labels=labels,
-                        generate_broll=False,
-                    )
-                )
-            except OperationCancelledError:
-                raise
-            except Exception as exc:
-                log_event(
-                    "WARNING",
-                    "ingest",
-                    "primary_image_skipped",
-                    f"imagem principal ignorada ({url}): {exc}",
-                    url=url,
-                    canonical_url=canonical_url,
-                    stage="website",
-                    details={
-                        "image_url": primary_image_url,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                    },
-                )
-        embedded_urls = list(getattr(result, "embedded_video_urls", []) or [])
-        embedded_limit = max(0, int(max_embedded_videos))
-        if extract_embedded_videos and embedded_urls and embedded_limit > 0:
-            for embedded_index, embedded_url_obj in enumerate(
-                embedded_urls[:embedded_limit], start=1
+        should_extract_secondary = not (
+            _extracted_media_pages is not None
+            and canonical_url in _extracted_media_pages
+        )
+        if should_extract_secondary:
+            primary_image_url = getattr(result, "primary_image_url", None)
+            if (
+                extract_primary_image
+                and isinstance(primary_image_url, str)
+                and primary_image_url.strip()
             ):
-                embedded_url = str(embedded_url_obj or "").strip()
-                if not embedded_url:
-                    continue
-                try:
-                    embedded_dir = work_dir / f"embedded_{embedded_index}"
-                    embedded_dir.mkdir(parents=True, exist_ok=True)
-                    parsed_embedded = urlparse(embedded_url)
-                    embedded_host = (parsed_embedded.hostname or "").lower()
-                    embedded_path = parsed_embedded.path.lower()
-                    is_stream = (
-                        embedded_path.endswith(".m3u8")
-                        or embedded_host.endswith("youtube.com")
-                        or embedded_host.endswith("youtu.be")
-                        or embedded_host.endswith("vimeo.com")
-                    )
-                    if is_stream:
-                        downloaded_embedded = download_video_section(
-                            embedded_url,
-                            embedded_dir,
-                            cookies_file=self.settings.ytdlp_cookies_file,
-                            cookies_from_browser=(
-                                self.settings.ytdlp_cookies_from_browser
-                            ),
-                            js_runtime=self.settings.ytdlp_js_runtime,
-                            remote_components=(
-                                self.settings.ytdlp_remote_components
-                            ),
-                        )
-                        embedded_path_obj = Path(downloaded_embedded)
-                    else:
-                        embedded_suffix = (
-                            ".webm"
-                            if embedded_path.endswith(".webm")
-                            else ".mp4"
-                        )
-                        embedded_path_obj = (
-                            embedded_dir / f"embedded_video{embedded_suffix}"
-                        )
-                        with build_http_client(timeout=30.0) as client:
-                            download_with_limit(
-                                client,
-                                embedded_url,
-                                embedded_path_obj,
-                                max_bytes=40 * 1024 * 1024,
-                            )
-                    embedded_tags = _merged_tags(
-                        ["tipo:footage", "uso:fullscreen"], extra_tags
-                    )
-                    records.append(
-                        self._register_file(
-                            temp_file=embedded_path_obj,
-                            stem_hint=f"embedded_video_{embedded_index}",
-                            source_url=url,
-                            source_type="video",
-                            title=(
-                                f"{title or url} (vídeo {embedded_index})"
-                            ),
-                            tags=embedded_tags,
-                            max_duplicate_sim=None,
-                            max_dhash_distance=None,
-                            labels=labels,
-                        )
-                    )
-                except OperationCancelledError:
-                    raise
-                except Exception as exc:
+                primary_image = primary_image_url.strip()
+                if is_svg_url(primary_image):
                     log_event(
-                        "WARNING",
+                        "DEBUG",
                         "ingest",
-                        "embedded_video_skipped",
-                        f"vídeo embutido ignorado ({url}): {exc}",
+                        "primary_image_svg_skipped",
+                        f"imagem SVG ignorada ({url})",
                         url=url,
                         canonical_url=canonical_url,
                         stage="website",
-                        details={
-                            "embedded_url": embedded_url,
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                        },
+                        details={"image_url": primary_image},
                     )
+                else:
+                    try:
+                        primary_path = _download_primary_image_to_work_dir(
+                            primary_image, work_dir
+                        )
+                        records.extend(
+                            self.ingest_image_file(
+                                primary_path,
+                                title=title or url,
+                                source_url=url,
+                                extra_tags=extra_tags,
+                                labels=labels,
+                                generate_broll=False,
+                            )
+                        )
+                    except OperationCancelledError:
+                        raise
+                    except Exception as exc:
+                        log_event(
+                            "WARNING",
+                            "ingest",
+                            "primary_image_skipped",
+                            f"imagem principal ignorada ({url}): {exc}",
+                            url=url,
+                            canonical_url=canonical_url,
+                            stage="website",
+                            details={
+                                "image_url": primary_image,
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            },
+                        )
+            embedded_urls = list(
+                getattr(result, "embedded_video_urls", []) or []
+            )
+            embedded_limit = max(0, int(max_embedded_videos))
+            seen_embedded_canonicals: set[str] = set()
+            if extract_embedded_videos and embedded_urls and embedded_limit > 0:
+                for embedded_index, embedded_url_obj in enumerate(
+                    embedded_urls[:embedded_limit], start=1
+                ):
+                    embedded_url = str(embedded_url_obj or "").strip()
+                    if not embedded_url:
+                        continue
+                    try:
+                        embedded_canonical = canonicalize_url(embedded_url)
+                    except ValueError as exc:
+                        log_event(
+                            "WARNING",
+                            "ingest",
+                            "embedded_video_skipped",
+                            f"vídeo embutido com URL inválida ({url}): {exc}",
+                            url=url,
+                            canonical_url=canonical_url,
+                            stage="website",
+                            details={
+                                "embedded_url": embedded_url,
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            },
+                        )
+                        continue
+                    if not embedded_canonical.startswith(("http://", "https://")):
+                        continue
+                    if embedded_canonical in seen_embedded_canonicals:
+                        continue
+                    seen_embedded_canonicals.add(embedded_canonical)
+                    existing_embedded = self.repo.find_by_canonical_url(
+                        embedded_canonical, anchor_key=None
+                    )
+                    if existing_embedded is not None:
+                        self._mark_reused(existing_embedded)
+                        records.append(existing_embedded)
+                        continue
+                    try:
+                        embedded_dir = work_dir / f"embedded_{embedded_index}"
+                        embedded_dir.mkdir(parents=True, exist_ok=True)
+                        parsed_embedded = urlparse(embedded_canonical)
+                        embedded_host = (
+                            parsed_embedded.hostname or ""
+                        ).lower()
+                        embedded_path = parsed_embedded.path.lower()
+                        embedded_kind: str
+                        try:
+                            embedded_kind = classify_url(embedded_canonical)
+                        except ValueError:
+                            embedded_kind = ""
+                        is_stream = (
+                            embedded_kind == "video"
+                            or embedded_path.endswith(".m3u8")
+                            or embedded_host.endswith("vimeo.com")
+                        )
+                        if is_stream:
+                            downloaded_embedded = download_video_section(
+                                embedded_canonical,
+                                embedded_dir,
+                                cookies_file=self.settings.ytdlp_cookies_file,
+                                cookies_from_browser=(
+                                    self.settings.ytdlp_cookies_from_browser
+                                ),
+                                js_runtime=self.settings.ytdlp_js_runtime,
+                                remote_components=(
+                                    self.settings.ytdlp_remote_components
+                                ),
+                            )
+                            embedded_path_obj = Path(downloaded_embedded)
+                            probe_media(embedded_path_obj)
+                        else:
+                            embedded_path_obj = (
+                                _download_embedded_video_to_work_dir(
+                                    embedded_url,
+                                    work_dir,
+                                    index=embedded_index,
+                                    encoder=self.settings.video_encoder,
+                                )
+                            )
+                        embedded_tags = _merged_tags(
+                            ["tipo:footage", "uso:fullscreen"], extra_tags
+                        )
+                        records.append(
+                            self._register_file(
+                                temp_file=embedded_path_obj,
+                                stem_hint=f"embedded_video_{embedded_index}",
+                                source_url=url,
+                                source_type="video",
+                                title=(
+                                    f"{title or url} (vídeo {embedded_index})"
+                                ),
+                                tags=embedded_tags,
+                                max_duplicate_sim=None,
+                                max_dhash_distance=None,
+                                canonical_url=embedded_canonical,
+                                labels=labels,
+                            )
+                        )
+                    except OperationCancelledError:
+                        raise
+                    except Exception as exc:
+                        log_event(
+                            "WARNING",
+                            "ingest",
+                            "embedded_video_skipped",
+                            f"vídeo embutido ignorado ({url}): {exc}",
+                            url=url,
+                            canonical_url=canonical_url,
+                            stage="website",
+                            details={
+                                "embedded_url": embedded_url,
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            },
+                        )
+            if _extracted_media_pages is not None:
+                _extracted_media_pages.add(canonical_url)
         return records
 
     def _social_photo_fallback(
@@ -1815,6 +1983,7 @@ class IngestPipeline:
         recipe: str | IngestRecipe | None = None,
         *,
         _precaptured: WebCaptureResult | Exception | None = None,
+        _extracted_media_pages: set[str] | None = None,
     ) -> list[AssetRecord]:
         if recipe is not None:
             applied = apply_recipe_to_ingest_kwargs(
@@ -1848,6 +2017,7 @@ class IngestPipeline:
                 site_config,
                 custom_recipes=_custom_recipes(self),
             )
+            applied["_extracted_media_pages"] = _extracted_media_pages
             return cast(
                 list[AssetRecord],
                 cast(Any, self.ingest_url)(url, **applied),
@@ -1898,6 +2068,7 @@ class IngestPipeline:
                     max_embedded_videos=int(max_embedded_videos),
                     labels=labels,
                     _precaptured=_precaptured,
+                    _extracted_media_pages=_extracted_media_pages,
                 )
             if kind == "image":
                 return self._ingest_image_url(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import shutil
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -77,6 +78,7 @@ class GcReport(BaseModel):
     orphan_thumb_files: list[str] = Field(default_factory=list)
     orphan_sfx_files: list[str] = Field(default_factory=list)
     orphan_music_files: list[str] = Field(default_factory=list)
+    stale_tmp_entries: list[str] = Field(default_factory=list)
     tmp_files_removed: int = 0
 
 
@@ -137,9 +139,14 @@ def _settings_dir(settings: Settings, field: str, fallback: str) -> Path:
 
 
 def garbage_collect(
-    settings: Settings, repo: AssetRepository, dry_run: bool = True
+    settings: Settings,
+    repo: AssetRepository,
+    dry_run: bool = True,
+    stale_tmp_age_sec: float = 3600.0,
 ) -> GcReport:
     """Reporta (e opcionalmente remove) órfãos de banco/disco e resíduos tmp."""
+    if isinstance(stale_tmp_age_sec, bool) or float(stale_tmp_age_sec) < 0:
+        raise ValueError("stale_tmp_age_sec deve ser >= 0")
     media_dir = _settings_dir(settings, "media_dir", "media")
     thumb_dir = _settings_dir(settings, "thumb_dir", "thumbs")
     tmp_dir = _settings_dir(settings, "tmp_dir", "tmp")
@@ -184,7 +191,15 @@ def garbage_collect(
         for path in _files_under(music_dir)
         if _resolved(path) not in referenced_media
     ]
-    tmp_files = _files_under(tmp_dir)
+    stale_entries: list[Path] = []
+    if tmp_dir.exists() and tmp_dir.is_dir():
+        cutoff = time.time() - float(stale_tmp_age_sec)
+        for entry in sorted(tmp_dir.iterdir(), key=lambda item: str(item)):
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    stale_entries.append(entry)
+            except OSError:
+                continue
 
     tmp_removed = 0
     if not dry_run:
@@ -202,14 +217,15 @@ def garbage_collect(
                 path.unlink(missing_ok=True)
         for asset_id in orphan_db_rows:
             repo.delete_asset(int(asset_id))
-        if tmp_dir.exists() and tmp_dir.is_dir():
-            for entry in sorted(tmp_dir.iterdir(), key=lambda item: str(item)):
-                if entry.is_dir():
+        for entry in stale_entries:
+            try:
+                if entry.is_dir() and not entry.is_symlink():
                     shutil.rmtree(entry, ignore_errors=True)
-                elif entry.is_file():
-                    with contextlib.suppress(OSError):
-                        entry.unlink(missing_ok=True)
-            tmp_removed = len(tmp_files)
+                else:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                continue
+            tmp_removed += 1
 
     return GcReport(
         dry_run=bool(dry_run),
@@ -218,6 +234,7 @@ def garbage_collect(
         orphan_thumb_files=[str(path) for path in orphan_thumbs],
         orphan_sfx_files=[str(path) for path in orphan_sfx],
         orphan_music_files=[str(path) for path in orphan_music],
+        stale_tmp_entries=[str(path) for path in stale_entries],
         tmp_files_removed=tmp_removed,
     )
 
