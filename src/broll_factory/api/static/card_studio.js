@@ -16,6 +16,46 @@
   var toast = UI.toast || function () {};
   var withLoading = UI.withLoading || function (button, asyncFn) { return asyncFn(); };
 
+  function ensureButtonIcon(button, iconName, size) {
+    if (!button || !iconName) { return button; }
+    if (
+      window.__BrollIcons
+      && typeof window.__BrollIcons.svg === "function"
+      && !button.querySelector("svg.ui-icon")
+    ) {
+      button.insertBefore(
+        window.__BrollIcons.svg(iconName, Number(size) > 0 ? Number(size) : 15),
+        button.firstChild
+      );
+    }
+    return button;
+  }
+
+  function setButtonContent(button, iconName, label, tooltip) {
+    if (!button) { return button; }
+    button.replaceChildren();
+    ensureButtonIcon(button, iconName, 15);
+    button.appendChild(document.createTextNode(String(label || "")));
+    if (tooltip) { button.setAttribute("data-tooltip", String(tooltip)); }
+    return button;
+  }
+
+  var KIND_ICONS = {
+    tweet: "edit",
+    headline: "frame",
+    quote: "edit",
+    stat: "layers",
+    comparison: "merge",
+    chart: "layers",
+    code: "edit",
+    list_timeline: "filter",
+    social_comment: "sparkles",
+    news_brief: "template",
+    lower_third: "frame",
+    chapter_title: "frame",
+    metric_grid: "layers"
+  };
+
   var catalog = null;
   var activeKind = "stat";
   var initPromise = null;
@@ -270,10 +310,14 @@
     (ROW_SPECS[kind] || []).forEach(function (spec) {
       var built = makeField(spec, item ? item[spec[0]] : undefined);
       built.input.setAttribute("data-row-field", spec[0]);
+      var tip = String(spec[1] || spec[0]) + " (" + String(spec[2] || "text") + ")";
+      built.input.setAttribute("data-tooltip", tip);
+      built.wrapper.setAttribute("data-tooltip", tip);
       row.appendChild(built.wrapper);
     });
-    var removeBtn = el("button", "secondary", "Remover");
+    var removeBtn = el("button", "secondary");
     removeBtn.type = "button";
+    setButtonContent(removeBtn, "trash", "Remover", "Remove esta linha do card");
     removeBtn.addEventListener("click", function () { row.remove(); });
     row.appendChild(removeBtn);
     return row;
@@ -287,8 +331,14 @@
       ? items
       : (kind === "metric_grid" ? [{}, {}] : [{}]);
     initial.forEach(function (item) { rowsBox.appendChild(makeRow(kind, item)); });
-    var addBtn = el("button", "secondary", "+ Adicionar linha");
+    var addBtn = el("button", "secondary");
     addBtn.type = "button";
+    setButtonContent(
+      addBtn,
+      "plus",
+      "+ Adicionar linha",
+      "Adiciona uma nova linha de dados ao card"
+    );
     addBtn.addEventListener("click", function () {
       rowsBox.appendChild(makeRow(kind, {}));
     });
@@ -507,19 +557,23 @@
       controls.id = "studio-extra-controls";
       var kbLabel = document.createElement("label");
       kbLabel.className = "check";
-      kbLabel.setAttribute("data-tooltip", "Ativa movimento Ken Burns suave no preview e no render");
+      var kbTip = "Ativa movimento Ken Burns suave no preview e no render";
+      kbLabel.setAttribute("data-tooltip", kbTip);
       var kbInput = document.createElement("input");
       kbInput.type = "checkbox";
       kbInput.id = "studio-ken-burns";
+      kbInput.setAttribute("data-tooltip", kbTip);
       kbLabel.appendChild(kbInput);
       kbLabel.appendChild(document.createTextNode(" Ken Burns"));
       controls.appendChild(kbLabel);
       var transpLabel = document.createElement("label");
       transpLabel.className = "check";
-      transpLabel.setAttribute("data-tooltip", "Ativa fundo transparente (alpha) no preview/render");
+      var transpTip = "Ativa fundo transparente (alpha) no preview/render";
+      transpLabel.setAttribute("data-tooltip", transpTip);
       var transpInput = document.createElement("input");
       transpInput.type = "checkbox";
       transpInput.id = "studio-transparent";
+      transpInput.setAttribute("data-tooltip", transpTip);
       transpLabel.appendChild(transpInput);
       transpLabel.appendChild(document.createTextNode(" Transparência (alpha)"));
       controls.appendChild(transpLabel);
@@ -536,17 +590,55 @@
         "data-tooltip",
         "Escolhe uma combinação aleatória de tema, cor, efeitos, easing e wallpaper"
       );
-      if (window.__BrollIcons && typeof window.__BrollIcons.svg === "function") {
-        randomBtn.appendChild(window.__BrollIcons.svg("dice", 16));
-      }
+      ensureButtonIcon(randomBtn, "dice", 16);
       randomBtn.appendChild(document.createTextNode(" Estilo Aleatório"));
       randomBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
         randomizeStyleControls();
       });
-      previewBtn.parentNode.insertBefore(randomBtn, previewBtn.nextSibling);
+      if (previewBtn.parentNode) {
+        previewBtn.parentNode.insertBefore(randomBtn, previewBtn.nextSibling);
+      }
     }
+
+    var generateBtn = $("studio-generate-btn");
+    if (generateBtn && generateBtn.parentNode && !$("studio-generate-variants-btn")) {
+      var variantsBtn = document.createElement("button");
+      variantsBtn.type = "button";
+      variantsBtn.id = "studio-generate-variants-btn";
+      variantsBtn.className = "secondary";
+      variantsBtn.setAttribute(
+        "data-tooltip",
+        "Gera 3 variações de estilo do card atual via /api/cards/generate-variants (count=3, randomize=true)"
+      );
+      setButtonContent(variantsBtn, "dice", "Gerar 3 Variações");
+      variantsBtn.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        generateCardVariants(variantsBtn);
+      });
+      generateBtn.parentNode.insertBefore(variantsBtn, generateBtn.nextSibling);
+    }
+
+    var actionIcons = [
+      ["studio-load-example-btn", "sparkles"],
+      ["studio-generate-btn", "play"],
+      ["studio-preview-btn", "eye"],
+      ["studio-save-preset-btn", "check"],
+      ["studio-delete-preset-btn", "trash"],
+      ["studio-extract-news-btn", "search"],
+      ["studio-wallpaper-upload-btn", "upload"]
+    ];
+    actionIcons.forEach(function (pair) {
+      var actionBtn = $(pair[0]);
+      if (actionBtn) {
+        ensureButtonIcon(actionBtn, pair[1], 15);
+        if (!actionBtn.getAttribute("data-tooltip")) {
+          actionBtn.setAttribute("data-tooltip", String(pair[1]));
+        }
+      }
+    });
 
     var stage = $("studio-preview-stage");
     if (stage && stage.parentNode && !$("studio-preview-example-badge")) {
@@ -850,6 +942,9 @@
     } else {
       setPreviewBadge(false);
       setPreviewStatus("", false);
+      if (catalog) {
+        requestPreview({ useExample: false, silent: true });
+      }
     }
   }
 
@@ -861,10 +956,13 @@
       return { kind: p[0], label: p[1], description: "" };
     });
     cards.forEach(function (card) {
-      var btn = el("button", "card-type-btn", card.label);
+      var btn = el("button", "card-type-btn");
       btn.type = "button";
       btn.setAttribute("data-card-kind", card.kind);
-      if (card.description) { btn.setAttribute("data-tooltip", card.description); }
+      var tooltip = card.description || ("Cria card do tipo " + String(card.label || card.kind));
+      btn.setAttribute("data-tooltip", tooltip);
+      ensureButtonIcon(btn, KIND_ICONS[card.kind] || "template", 15);
+      btn.appendChild(document.createTextNode(String(card.label || card.kind)));
       btn.addEventListener("click", function () { setActiveKind(card.kind); });
       grid.appendChild(btn);
     });
@@ -993,6 +1091,61 @@
       }
     });
     return normalizedTags;
+  }
+
+  function generateCardVariants(button) {
+    withLoading(button, async function () {
+      var report = $("studio-report");
+      try {
+        var tags = parseExtraTags(
+          $("studio-gen-tags") ? $("studio-gen-tags").value : ""
+        );
+        var aspectSelect = $("studio-aspect");
+        var response = await apiFetch("/api/cards/generate-variants", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            kind: activeKind,
+            payload: collectPayload(),
+            count: 3,
+            randomize: true,
+            style_presets: [],
+            extra_tags: tags,
+            duration_sec: Number(
+              $("studio-gen-duration") ? $("studio-gen-duration").value || 5 : 5
+            ),
+            fps: Number($("studio-gen-fps") ? $("studio-gen-fps").value || 30 : 30),
+            aspect_preset: aspectSelect
+              ? aspectSelect.value
+              : "landscape_16_9",
+            auto_approve: Boolean(
+              $("studio-auto-approve") && $("studio-auto-approve").checked
+            )
+          })
+        });
+        var records = await response.json();
+        var list = Array.isArray(records) ? records : [];
+        var ids = list.map(function (record) {
+          return "#" + String(record && record.id != null ? record.id : "?");
+        });
+        if (report) {
+          report.textContent =
+            "Variações geradas (" + list.length + "): " + ids.join(", ");
+        }
+        toast(list.length + " variação(ões) de card geradas.", "success");
+        if (UI.refreshBadges) { await UI.refreshBadges(); }
+        if (
+          window.__BrollApp
+          && typeof window.__BrollApp.loadQueue === "function"
+        ) {
+          await window.__BrollApp.loadQueue().catch(function () {});
+        }
+      } catch (error) {
+        var message = error && error.message ? error.message : String(error);
+        if (report) { report.textContent = "Erro ao gerar variações: " + message; }
+        toast(message, "error");
+      }
+    });
   }
 
   function bindStudio() {

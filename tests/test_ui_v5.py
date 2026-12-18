@@ -75,7 +75,8 @@ def test_static_css_and_js_served(client: TestClient) -> None:
     assert "apiFetch" in js.text
     assert "/api/jobs/ingest" in js.text
     assert "/api/discover" in js.text
-    assert "/api/export/fcpxml" in js.text
+    assert "/api/script/suggest-assets" in js.text
+    assert "fcpxml" not in js.text.lower()
     assert "/api/stats" in js.text
     assert "/api/doctor" in js.text
     assert "localStorage" in js.text

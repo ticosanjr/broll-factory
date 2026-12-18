@@ -1,4 +1,4 @@
-/* broll-factory Curation UI v0.13 — card compartilhado Curadoria/Collection.
+/* broll-factory Curation UI v0.14 — card compartilhado Curadoria/Collection.
    DOM 100% seguro via createElement/textContent (sem HTML dinâmico). */
 (function () {
   "use strict";
@@ -11,12 +11,82 @@
   var mediaUrl = UI.mediaUrl;
   var withLoading = UI.withLoading;
 
+  window.__BrollTagClipboard = window.__BrollTagClipboard || null;
+
+  function svgIcon(name, size) {
+    if (
+      window.__BrollIcons
+      && typeof window.__BrollIcons.svg === "function"
+      && name
+    ) {
+      return window.__BrollIcons.svg(name, Number(size) > 0 ? Number(size) : 15);
+    }
+    return null;
+  }
+
+  function addIcon(node, iconName, size) {
+    if (!node || !iconName) { return node; }
+    var icon = svgIcon(iconName, size);
+    if (icon) { node.insertBefore(icon, node.firstChild); }
+    return node;
+  }
+
   function mediaTypeLabel(mediaType) {
     var value = String(mediaType || "video");
     if (value === "image") { return "Imagem"; }
     if (value === "sfx") { return "SFX"; }
     if (value === "music") { return "Música"; }
+    if (value === "template" || value === "html_template") { return "Template HTML"; }
     return "Vídeo";
+  }
+
+  function mediaTypeIcon(mediaType) {
+    var value = String(mediaType || "video");
+    if (value === "image") { return "image"; }
+    if (value === "sfx") { return "sfx"; }
+    if (value === "music") { return "music"; }
+    if (value === "template" || value === "html_template") { return "template"; }
+    return "video";
+  }
+
+  function statusIcon(status) {
+    var value = String(status || "").toLowerCase();
+    if (value === "approved") { return "approve"; }
+    if (value === "rejected") { return "reject"; }
+    return "layers";
+  }
+
+  function iconButton(className, iconName, text, tooltip) {
+    var button = document.createElement("button");
+    button.type = "button";
+    if (className) { button.className = className; }
+    addIcon(button, iconName, 15);
+    if (text) { button.appendChild(document.createTextNode(String(text))); }
+    if (tooltip) { button.setAttribute("data-tooltip", String(tooltip)); }
+    return button;
+  }
+
+  function iconBadge(className, iconName, text, tooltip) {
+    var badge = el("span", className, String(text || ""));
+    addIcon(badge, iconName, 12);
+    if (tooltip) { badge.setAttribute("data-tooltip", String(tooltip)); }
+    return badge;
+  }
+
+  function parseDraggedAssetPayload(event) {
+    var transfer = event && event.dataTransfer;
+    if (!transfer || typeof transfer.getData !== "function") { return null; }
+    var raw = "";
+    try {
+      raw = transfer.getData("application/x-broll-asset")
+        || transfer.getData("text/plain")
+        || "";
+    } catch (error) { raw = ""; }
+    if (!raw) { return null; }
+    try {
+      var parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (error) { return null; }
   }
 
   function copyToClipboard(text, successMessage, fallbackPrefix) {
@@ -79,8 +149,12 @@
       errorBox.appendChild(
         el("span", null, "Não foi possível carregar o preview deste vídeo.")
       );
-      var retryBtn = el("button", "secondary", "Tentar novamente");
-      retryBtn.type = "button";
+      var retryBtn = iconButton(
+        "secondary",
+        "rotate",
+        "Tentar novamente",
+        "Recarrega o preview do vídeo"
+      );
       retryBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -108,13 +182,138 @@
     card.dataset.exiting = "1";
     card.classList.remove("active");
     card.classList.add(rejectKind ? "exiting-reject" : "exiting-approve");
-    var badge = el("span", "exiting-badge", rejectKind ? "✗ Rejeitado" : "✓ Aprovado");
+    var badge = iconBadge(
+      "exiting-badge",
+      rejectKind ? "reject" : "approve",
+      rejectKind ? "Rejeitado" : "Aprovado",
+      rejectKind ? "Asset rejeitado" : "Asset aprovado"
+    );
     badge.setAttribute("aria-hidden", "true");
     card.appendChild(badge);
     window.setTimeout(function () {
       if (card.parentNode) { card.remove(); }
       if (typeof done === "function") { done(); }
     }, 320);
+  }
+
+  function autoIconName(node) {
+    var cl = node.classList || { contains: function () { return false; } };
+    if (cl.contains("chip-remove")) { return "x"; }
+    if (cl.contains("label-pill")) { return "folder"; }
+    if (cl.contains("tag-quick-filter")) { return "filter"; }
+    if (cl.contains("tag-quick-option")) { return "tag"; }
+    if (cl.contains("tag-suggestion")) { return "plus"; }
+    if (cl.contains("paste-tags-merge-btn")) { return "paste"; }
+    if (cl.contains("paste-tags-replace-btn")) { return "paste"; }
+    if (cl.contains("copy-tags-btn")) { return "copy_tags"; }
+    var text = String(node.textContent || "").trim().toLowerCase();
+    if (text.indexOf("remover") !== -1 || text === "×") { return "x"; }
+    if (text.indexOf("copiar") !== -1) { return "copy"; }
+    if (text.indexOf("colar") !== -1) { return "paste"; }
+    if (text.indexOf("mesclar") !== -1) { return "merge"; }
+    if (text.indexOf("substituir") !== -1) { return "replace"; }
+    if (text.indexOf("próx") !== -1) { return "chevron"; }
+    if (text.indexOf("selecion") !== -1) { return "layers"; }
+    if (text.indexOf("excluir") !== -1) { return "trash"; }
+    if (text.indexOf("editar") !== -1) { return "edit"; }
+    if (text.indexOf("salvar") !== -1) { return "check"; }
+    if (text.indexOf("baixar") !== -1) { return "download"; }
+    if (text.indexOf("filtrar") !== -1) { return "filter"; }
+    return "chevron";
+  }
+
+  function autoTooltipText(node) {
+    var cl = node.classList || { contains: function () { return false; } };
+    if (cl.contains("chip-remove")) { return "Remover tag"; }
+    var label = String(node.getAttribute("aria-label") || "").trim();
+    if (label) { return label; }
+    var existingTitle = String(node.getAttribute("title") || "").trim();
+    if (existingTitle) { return existingTitle; }
+    var text = String(node.textContent || "").replace(/\s+/g, " ").trim();
+    if (cl.contains("label-pill")) { return "Label: " + text; }
+    if (cl.contains("tag-quick-filter")) { return "Filtro de tags: " + text; }
+    if (cl.contains("tag-quick-option")) { return "Alternar tag: " + text; }
+    if (cl.contains("tag-suggestion")) { return "Adicionar tag sugerida: " + text; }
+    return text || "Ação";
+  }
+
+  function decorateControl(node) {
+    if (
+      !node
+      || node.nodeType !== 1
+      || node.getAttribute("data-icon-decorated") === "1"
+    ) {
+      return;
+    }
+    var isButton = node.tagName === "BUTTON" && !node.classList.contains("help-tip");
+    var isBadge = node.classList.contains("badge")
+      || node.classList.contains("class-badge")
+      || node.classList.contains("card-id-chip");
+    if (!isButton && !isBadge) { return; }
+    if (!node.querySelector("svg.ui-icon")) {
+      var iconName = node.getAttribute("data-auto-icon") || autoIconName(node);
+      if (
+        node.classList.contains("chip-remove")
+        && String(node.textContent || "").trim() === "×"
+      ) {
+        node.replaceChildren();
+      }
+      addIcon(node, iconName, isBadge ? 12 : 14);
+    }
+    if (!node.getAttribute("data-tooltip")) {
+      node.setAttribute("data-tooltip", autoTooltipText(node));
+    }
+    node.setAttribute("data-icon-decorated", "1");
+  }
+
+  function decorateTree(root) {
+    if (!root || !root.querySelectorAll) { return; }
+    if (root.matches && root.matches("button, .badge, .class-badge, .card-id-chip")) {
+      decorateControl(root);
+    }
+    root.querySelectorAll("button, .badge, .class-badge, .card-id-chip").forEach(
+      decorateControl
+    );
+  }
+
+  function observeControls(card) {
+    if (typeof window.MutationObserver !== "function") {
+      decorateTree(card);
+      return;
+    }
+    var observer = new window.MutationObserver(function (mutations) {
+      mutations.forEach(function (mutation) {
+        mutation.addedNodes.forEach(function (node) {
+          if (node.nodeType === 1) { decorateTree(node); }
+        });
+      });
+    });
+    observer.observe(card, { childList: true, subtree: true });
+    decorateTree(card);
+  }
+
+  function refreshTagClipboardUI() {
+    document.querySelectorAll(".asset-card-v13").forEach(function (node) {
+      if (typeof node.syncTagClipboard === "function") {
+        node.syncTagClipboard();
+      }
+    });
+  }
+
+  function copyPayload(asset, mediaType) {
+    return {
+      sourceId: Number(asset.id),
+      mediaType: String(mediaType),
+      tags: (Array.isArray(asset.tags) ? asset.tags : []).slice()
+    };
+  }
+
+  function clipboardAllows(clipboard, assetId, mediaType) {
+    if (!clipboard || !clipboard.sourceId) { return false; }
+    if (String(clipboard.mediaType || "") !== String(mediaType || "")) {
+      return false;
+    }
+    return Number(clipboard.sourceId) !== Number(assetId);
   }
 
   function createAssetCard(asset, opts) {
@@ -130,6 +329,8 @@
     card.dataset.assetId = String(asset.id);
     card.dataset.mediaType = mediaType;
     card.dataset.mode = mode;
+    card.setAttribute("draggable", "true");
+    card.draggable = true;
 
     var topbar = el("div", "card-topbar");
     var selectBox = document.createElement("input");
@@ -137,32 +338,60 @@
     selectBox.className = "batch-select";
     selectBox.value = String(asset.id);
     selectBox.setAttribute("aria-label", "Selecionar asset #" + String(asset.id));
+    selectBox.setAttribute("data-tooltip", "Seleciona este card para ações em lote");
     selectBox.addEventListener("change", function () {
       if (typeof options.onSelectionChange === "function") {
         options.onSelectionChange();
       }
     });
-    topbar.appendChild(el("span", "card-id-chip", "#" + String(asset.id)));
-    topbar.appendChild(el("span", "badge media-badge", mediaTypeLabel(mediaType)));
+    topbar.appendChild(
+      iconBadge(
+        "badge card-id-chip",
+        "tag",
+        "#" + String(asset.id),
+        "Identificador do asset #" + String(asset.id)
+      )
+    );
+    topbar.appendChild(
+      iconBadge(
+        "badge class-badge media-badge",
+        mediaTypeIcon(mediaType),
+        mediaTypeLabel(mediaType),
+        "Classe do asset: " + mediaTypeLabel(mediaType)
+      )
+    );
     if (asset.status) {
-      var statusBadge = el(
-        "span",
-        "badge" + (asset.status === "approved" ? " ok" : ""),
-        String(asset.status)
+      var statusClass = "badge status-badge"
+        + (asset.status === "approved" ? " ok" : "");
+      topbar.appendChild(
+        iconBadge(
+          statusClass,
+          statusIcon(asset.status),
+          String(asset.status),
+          "Status atual: " + String(asset.status)
+        )
       );
-      topbar.appendChild(statusBadge);
     }
     if (
       asset.has_alpha &&
       String(asset.file_path || "").toLowerCase().endsWith(".mov")
     ) {
       topbar.appendChild(
-        el("span", "badge alpha-master-badge", "ALPHA (master .mov)")
+        iconBadge(
+          "badge alpha-master-badge",
+          "layers",
+          "ALPHA (master .mov)",
+          "Master com canal alpha preservado em .mov"
+        )
       );
     }
     card.appendChild(topbar);
 
-    var titleDisplay = el("div", "card-title-display", String(asset.title || ("#" + asset.id)));
+    var titleDisplay = el(
+      "div",
+      "card-title-display",
+      String(asset.title || ("#" + asset.id))
+    );
     card.appendChild(titleDisplay);
 
     var mediaBox = el("div", "card-media");
@@ -213,6 +442,7 @@
     descriptionInput.value = String(asset.description || "");
     descriptionInput.placeholder = "Descrição curta";
     descriptionInput.setAttribute("aria-label", "Descrição");
+    descriptionInput.setAttribute("data-tooltip", "Descrição curta exibida na Collection");
 
     var editBox = el("div", "inline-edit-box");
     var editRow = el("div", "inline-edit-row");
@@ -225,36 +455,74 @@
     titleInput.value = String(asset.title || "");
     titleInput.placeholder = "Título do recurso";
     titleInput.setAttribute("aria-label", "Título");
+    titleInput.setAttribute("data-tooltip", "Título exibido nos cards; salva com Enter ou ao sair do campo");
     titleLabel.appendChild(titleInput);
     editRow.appendChild(titleLabel);
 
-    var saveMetaBtn = el("button", "secondary inline-save-btn", "Salvar");
-    saveMetaBtn.type = "button";
+    var saveMetaBtn = iconButton(
+      "secondary inline-save-btn",
+      "check",
+      "Salvar",
+      "Salva título e descrição do asset"
+    );
     editRow.appendChild(saveMetaBtn);
     editBox.appendChild(editRow);
 
+    var snapshotTitle = String(asset.title || "");
+    var snapshotDescription = String(asset.description || "");
+    var savingMeta = false;
+    var pendingMeta = false;
+
     async function saveMetadata() {
+      if (card.dataset.exiting === "1") { return null; }
+      if (savingMeta) { pendingMeta = true; return null; }
       var nextTitle = String(titleInput.value || "").trim();
       var nextDescription = String(descriptionInput.value || "").trim();
-      var response = await apiFetch("/api/assets/" + asset.id, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: nextTitle,
-          description: nextDescription
-        })
-      });
-      var updated = await response.json();
-      asset.title = typeof updated.title === "string" ? updated.title : nextTitle;
-      asset.description = typeof updated.description === "string"
-        ? updated.description
-        : nextDescription;
-      titleDisplay.textContent = String(asset.title || ("#" + asset.id));
-      if (typeof options.onUpdated === "function") {
-        options.onUpdated(updated);
+      if (nextTitle === snapshotTitle && nextDescription === snapshotDescription) {
+        return null;
       }
-      toast("Metadados salvos.", "success");
-      return updated;
+      savingMeta = true;
+      try {
+        var response = await apiFetch("/api/assets/" + asset.id, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: nextTitle,
+            description: nextDescription
+          })
+        });
+        var updated = await response.json();
+        asset.title = typeof updated.title === "string" ? updated.title : nextTitle;
+        asset.description = typeof updated.description === "string"
+          ? updated.description
+          : nextDescription;
+        snapshotTitle = String(asset.title || "");
+        snapshotDescription = String(asset.description || "");
+        titleInput.value = snapshotTitle;
+        descriptionInput.value = snapshotDescription;
+        titleDisplay.textContent = snapshotTitle || ("#" + asset.id);
+        if (typeof options.onUpdated === "function") {
+          options.onUpdated(updated);
+        }
+        toast("Metadados salvos.", "success");
+        return updated;
+      } finally {
+        savingMeta = false;
+        if (
+          pendingMeta
+          && (
+            String(titleInput.value || "").trim() !== snapshotTitle
+            || String(descriptionInput.value || "").trim() !== snapshotDescription
+          )
+        ) {
+          pendingMeta = false;
+          saveMetadata().catch(function (error) {
+            toast(error && error.message ? error.message : String(error), "error");
+          });
+        } else {
+          pendingMeta = false;
+        }
+      }
     }
 
     saveMetaBtn.addEventListener("click", function (event) {
@@ -268,17 +536,35 @@
         }
       });
     });
+    titleInput.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        saveMetadata().catch(function (error) {
+          toast(error && error.message ? error.message : String(error), "error");
+        });
+      }
+    });
+    titleInput.addEventListener("blur", function () {
+      saveMetadata().catch(function (error) {
+        toast(error && error.message ? error.message : String(error), "error");
+      });
+    });
 
     var tagsWrap = el("div", "inline-tags-wrap");
     var tagsHeader = el("div", "card-field-header");
     tagsHeader.appendChild(el("div", "field-label", "Tags"));
-    var suggestedBtn = el("button", "secondary suggested-tags-btn", "Tags sugeridas");
-    suggestedBtn.type = "button";
+    var suggestedBtn = iconButton(
+      "secondary suggested-tags-btn",
+      "sparkles",
+      "Tags sugeridas",
+      "Abre o painel de tags existentes e correlatas deste tipo de mídia"
+    );
     suggestedBtn.setAttribute("aria-expanded", "false");
-    suggestedBtn.setAttribute("data-tooltip", "Abre o painel de tags existentes deste tipo de mídia");
     tagsHeader.appendChild(suggestedBtn);
     tagsWrap.appendChild(tagsHeader);
 
+    var quickPanel = null;
     var tagEditor = UI.createTagChipEditor({
       id: "card-tags-" + asset.id,
       mediaType: mediaType,
@@ -302,7 +588,6 @@
     });
     tagsWrap.appendChild(tagEditor);
 
-    var quickPanel = null;
     if (typeof UI.createQuickTagPanel === "function") {
       quickPanel = UI.createQuickTagPanel(
         mediaType,
@@ -374,7 +659,9 @@
 
     var details = document.createElement("details");
     details.className = "card-details";
-    var detailsSummary = el("summary", null, "Detalhes");
+    var detailsSummary = el("summary", "card-details-summary");
+    addIcon(detailsSummary, "chevron", 14);
+    detailsSummary.appendChild(document.createTextNode("Detalhes"));
     detailsSummary.addEventListener("click", function (event) {
       event.stopPropagation();
     });
@@ -411,8 +698,12 @@
     }
 
     var detailActions = el("div", "details-actions");
-    var copyPathBtn = el("button", "secondary copy-path-btn", "Copiar caminho (Kdenlive)");
-    copyPathBtn.type = "button";
+    var copyPathBtn = iconButton(
+      "secondary copy-path-btn",
+      "copy",
+      "Copiar caminho (Kdenlive)",
+      "Copia o caminho absoluto do arquivo para arrastar na timeline do Kdenlive"
+    );
     copyPathBtn.addEventListener("click", function (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -424,8 +715,12 @@
     });
     detailActions.appendChild(copyPathBtn);
 
-    var downloadBtn = el("button", "secondary download-master-btn", "Baixar master");
-    downloadBtn.type = "button";
+    var downloadBtn = iconButton(
+      "secondary download-master-btn",
+      "download",
+      "Baixar master",
+      "Baixa o arquivo master original deste asset"
+    );
     downloadBtn.addEventListener("click", function (event) {
       event.preventDefault();
       event.stopPropagation();
@@ -439,33 +734,75 @@
     detailActions.appendChild(downloadBtn);
 
     if (mediaType === "image") {
-      var brollBtn = el("button", "secondary generate-broll-btn", "Gerar B-roll (Vídeo)");
-      brollBtn.type = "button";
+      var animationControls = el("div", "image-broll-controls");
+      var animationLabel = document.createElement("label");
+      animationLabel.className = "field-label";
+      animationLabel.textContent = "Modo de animação";
+      var animationSelect = document.createElement("select");
+      animationSelect.className = "image-animation-mode";
+      animationSelect.setAttribute("aria-label", "Modo de animação do B-roll");
+      animationSelect.setAttribute(
+        "data-tooltip",
+        "Movimento aplicado ao gerar vídeo B-roll a partir desta imagem"
+      );
+      [
+        ["ken_burns", "Ken Burns"],
+        ["3d_orbit", "3D Orbit"],
+        ["3d_tilt", "3D Tilt"],
+        ["3d_zoom", "3D Zoom"]
+      ].forEach(function (pair) {
+        var option = document.createElement("option");
+        option.value = pair[0];
+        option.textContent = pair[1];
+        animationSelect.appendChild(option);
+      });
+      animationLabel.appendChild(animationSelect);
+      animationControls.appendChild(animationLabel);
+
+      var alphaLabel = document.createElement("label");
+      alphaLabel.className = "check";
+      alphaLabel.setAttribute(
+        "data-tooltip",
+        "Gera o vídeo B-roll com fundo transparente (alpha) quando suportado"
+      );
+      var alphaCheckbox = document.createElement("input");
+      alphaCheckbox.type = "checkbox";
+      alphaCheckbox.className = "image-animation-alpha";
+      alphaLabel.appendChild(alphaCheckbox);
+      alphaLabel.appendChild(document.createTextNode(" Transparente (alpha)"));
+      animationControls.appendChild(alphaLabel);
+      detailsBody.appendChild(animationControls);
+
+      var brollBtn = iconButton(
+        "secondary generate-broll-btn",
+        "play",
+        "Gerar B-roll (Vídeo)",
+        "Gera um vídeo B-roll vinculado à imagem sem apagar a imagem original"
+      );
       brollBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
         withLoading(brollBtn, async function () {
           try {
-            if (typeof UI.generateBrollFromAsset === "function") {
-              await UI.generateBrollFromAsset(asset, {
-                autoApprove: asset.status === "approved",
-                onDone: async function (created) {
-                  if (typeof options.onChanged === "function") {
-                    await options.onChanged(created);
-                  }
-                }
-              });
-            } else {
-              var response = await apiFetch("/api/assets/" + asset.id + "/generate-broll", {
+            var response = await apiFetch(
+              "/api/assets/" + asset.id + "/generate-broll",
+              {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ auto_approve: asset.status === "approved" })
-              });
-              var created = await response.json();
-              toast("B-roll gerado (#" + String(created && created.id != null ? created.id : "?") + ").", "success");
-              if (typeof options.onChanged === "function") {
-                await options.onChanged(created);
+                body: JSON.stringify({
+                  auto_approve: asset.status === "approved",
+                  animation_mode: String(animationSelect.value || "ken_burns"),
+                  alpha: Boolean(alphaCheckbox.checked)
+                })
               }
+            );
+            var created = await response.json();
+            toast(
+              "B-roll gerado (#" + String(created && created.id != null ? created.id : "?") + ").",
+              "success"
+            );
+            if (typeof options.onChanged === "function") {
+              await options.onChanged(created);
             }
           } catch (error) {
             toast(error && error.message ? error.message : String(error), "error");
@@ -476,8 +813,12 @@
     }
 
     if (mediaType === "video") {
-      var extractBtn = el("button", "secondary extract-images-btn", "Extrair Imagens");
-      extractBtn.type = "button";
+      var extractBtn = iconButton(
+        "secondary extract-images-btn",
+        "image",
+        "Extrair Imagens",
+        "Extrai frames deste vídeo como assets de imagem"
+      );
       extractBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -510,8 +851,12 @@
       detailActions.appendChild(extractBtn);
 
       if (asset.has_alpha) {
-        var wallpaperBtn = el("button", "secondary apply-wallpaper-btn", "Aplicar Wallpaper");
-        wallpaperBtn.type = "button";
+        var wallpaperBtn = iconButton(
+          "secondary apply-wallpaper-btn",
+          "wallpaper",
+          "Aplicar Wallpaper",
+          "Compõe este vídeo alpha sobre um wallpaper e cria novo MP4"
+        );
         wallpaperBtn.addEventListener("click", function (event) {
           event.preventDefault();
           event.stopPropagation();
@@ -532,16 +877,43 @@
     details.appendChild(detailsBody);
     card.appendChild(details);
 
-    async function copyTagsTo(targetIds, copyMode) {
-      var cleanIds = Array.from(new Set((targetIds || []).map(Number).filter(function (id) {
-        return isFinite(id) && id > 0 && id !== Number(asset.id);
-      })));
+    function setCardTags(nextTags) {
+      asset.tags = Array.isArray(nextTags) ? nextTags.slice() : [];
+      if (tagEditor && typeof tagEditor.setTags === "function") {
+        tagEditor.setTags(asset.tags);
+      }
+      if (quickPanel && typeof quickPanel.setCurrentTags === "function") {
+        quickPanel.setCurrentTags(asset.tags);
+      }
+    }
+
+    function applyOwnUpdated(updated) {
+      if (updated && Array.isArray(updated.tags)) {
+        setCardTags(updated.tags);
+      }
+      if (updated && typeof updated.title === "string") {
+        asset.title = updated.title;
+      }
+      if (updated && typeof updated.description === "string") {
+        asset.description = updated.description;
+      }
+    }
+
+    async function copyTagsTo(targetIds, copyMode, explicitSourceId) {
+      var sourceId = explicitSourceId != null
+        ? Number(explicitSourceId)
+        : Number(asset.id);
+      var cleanIds = Array.from(
+        new Set((targetIds || []).map(Number).filter(function (id) {
+          return isFinite(id) && id > 0 && id !== sourceId;
+        }))
+      );
       if (!cleanIds.length) { return null; }
       var response = await apiFetch("/api/assets/copy-tags", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          source_asset_id: Number(asset.id),
+          source_asset_id: sourceId,
           target_asset_ids: cleanIds,
           mode: copyMode,
           include_labels: false
@@ -559,10 +931,107 @@
       return result;
     }
 
-    var propagateRow = el("div", "card-actions propagate-actions");
+    var copyTagsBtn = iconButton(
+      "secondary copy-tags-btn",
+      "copy_tags",
+      "Copiar tags",
+      "Copia as tags deste card para o clipboard interno de tags"
+    );
+    copyTagsBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      window.__BrollTagClipboard = copyPayload(asset, mediaType);
+      refreshTagClipboardUI();
+      document.dispatchEvent(new CustomEvent("broll:tag-clipboard-updated", {
+        detail: window.__BrollTagClipboard
+      }));
+      toast("Tags copiadas para colar em cards da mesma classe.", "success");
+    });
+
+    var pasteMergeBtn = iconButton(
+      "secondary paste-tags-merge-btn",
+      "paste",
+      "Colar: Mesclar",
+      "Cola as tags copiadas mesclando com as tags atuais deste card (mesma classe)"
+    );
+    var pasteReplaceBtn = iconButton(
+      "secondary paste-tags-replace-btn",
+      "paste",
+      "Colar: Substituir",
+      "Cola as tags copiadas substituindo as tags atuais deste card (mesma classe)"
+    );
+
+    function syncPasteButtons() {
+      var available = clipboardAllows(
+        window.__BrollTagClipboard,
+        asset.id,
+        mediaType
+      );
+      pasteMergeBtn.disabled = !available;
+      pasteReplaceBtn.disabled = !available;
+      pasteMergeBtn.setAttribute("aria-disabled", available ? "false" : "true");
+      pasteReplaceBtn.setAttribute("aria-disabled", available ? "false" : "true");
+    }
+    card.syncTagClipboard = syncPasteButtons;
+
+    function pasteFromClipboard(copyMode, button) {
+      var clipboard = window.__BrollTagClipboard;
+      if (!clipboard) {
+        toast("Copie as tags de um card primeiro.", "warn");
+        return;
+      }
+      if (!clipboardAllows(clipboard, asset.id, mediaType)) {
+        toast("Só é possível copiar tags entre assets da mesma classe.", "warn");
+        return;
+      }
+      withLoading(button, async function () {
+        try {
+          var result = await copyTagsTo(
+            [Number(asset.id)],
+            copyMode,
+            Number(clipboard.sourceId)
+          );
+          var updatedRows = result && Array.isArray(result.updated)
+            ? result.updated
+            : [];
+          var own = updatedRows.find(function (row) {
+            return Number(row && row.id) === Number(asset.id);
+          });
+          if (own) {
+            applyOwnUpdated(own);
+            if (typeof options.onUpdated === "function") {
+              options.onUpdated(own);
+            }
+          }
+          syncPasteButtons();
+        } catch (error) {
+          toast(error && error.message ? error.message : String(error), "error");
+        }
+      });
+    }
+
+    pasteMergeBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      pasteFromClipboard("merge", pasteMergeBtn);
+    });
+    pasteReplaceBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      pasteFromClipboard("replace", pasteReplaceBtn);
+    });
+
+    var propagateRow = el("div", "card-actions propagate-actions icon-toolbar");
+    propagateRow.appendChild(copyTagsBtn);
+    propagateRow.appendChild(pasteMergeBtn);
+    propagateRow.appendChild(pasteReplaceBtn);
     if (mode === "curation") {
-      var nextMergeBtn = el("button", "secondary", "Aplicar no próximo (Mesclar)");
-      nextMergeBtn.type = "button";
+      var nextMergeBtn = iconButton(
+        "secondary",
+        "chevron",
+        "→ Próx. Mesclar",
+        "Aplica as tags deste card ao próximo item da fila (mesclar) sem alterar título, descrição ou origem"
+      );
       nextMergeBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -583,8 +1052,12 @@
       });
       propagateRow.appendChild(nextMergeBtn);
 
-      var nextReplaceBtn = el("button", "secondary", "Aplicar no próximo (Substituir)");
-      nextReplaceBtn.type = "button";
+      var nextReplaceBtn = iconButton(
+        "secondary",
+        "replace",
+        "→ Próx. Substituir",
+        "Aplica as tags deste card ao próximo item da fila (substituir) sem alterar título, descrição ou origem"
+      );
       nextReplaceBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -605,8 +1078,12 @@
       });
       propagateRow.appendChild(nextReplaceBtn);
 
-      var selectedApplyBtn = el("button", "secondary", "Aplicar nos selecionados");
-      selectedApplyBtn.type = "button";
+      var selectedApplyBtn = iconButton(
+        "secondary",
+        "layers",
+        "→ Selecionados",
+        "Aplica as tags deste card aos cards selecionados (mesclar)"
+      );
       selectedApplyBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -630,8 +1107,12 @@
       });
       propagateRow.appendChild(selectedApplyBtn);
     } else {
-      var copyMergeBtn = el("button", "secondary", "Copiar tags para selecionados (Mesclar)");
-      copyMergeBtn.type = "button";
+      var copyMergeBtn = iconButton(
+        "secondary",
+        "merge",
+        "Copiar tags para selecionados (Mesclar)",
+        "Aplica as tags deste card aos selecionados da Collection (mesclar)"
+      );
       copyMergeBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -655,8 +1136,12 @@
       });
       propagateRow.appendChild(copyMergeBtn);
 
-      var copyReplaceBtn = el("button", "secondary", "Copiar tags para selecionados (Substituir)");
-      copyReplaceBtn.type = "button";
+      var copyReplaceBtn = iconButton(
+        "secondary",
+        "replace",
+        "Copiar tags para selecionados (Substituir)",
+        "Aplica as tags deste card aos selecionados da Collection (substituir)"
+      );
       copyReplaceBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -685,8 +1170,12 @@
     var mainActions = el("div", "actions card-actions card-main-actions");
     mainActions.appendChild(selectBox);
     if (mode === "curation") {
-      var approveBtn = el("button", null, "Aprovar (A)");
-      approveBtn.type = "button";
+      var approveBtn = iconButton(
+        null,
+        "approve",
+        "Aprovar (A)",
+        "Aprova este asset e move para a Collection (atalho A)"
+      );
       approveBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -713,8 +1202,12 @@
       });
       mainActions.appendChild(approveBtn);
 
-      var rejectBtn = el("button", "danger", "Rejeitar (D)");
-      rejectBtn.type = "button";
+      var rejectBtn = iconButton(
+        "danger",
+        "reject",
+        "Rejeitar (D)",
+        "Rejeita este asset e apaga os arquivos (atalho D)"
+      );
       rejectBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -742,8 +1235,12 @@
       });
       mainActions.appendChild(rejectBtn);
     } else {
-      var detailsBtn = el("button", "secondary", "Detalhes / Editar");
-      detailsBtn.type = "button";
+      var detailsBtn = iconButton(
+        "secondary",
+        "edit",
+        "Detalhes / Editar",
+        "Abre o painel de detalhes e edição completa do asset"
+      );
       detailsBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -759,8 +1256,12 @@
       });
       mainActions.appendChild(detailsBtn);
 
-      var backBtn = el("button", "secondary", "Voltar para Curadoria");
-      backBtn.type = "button";
+      var backBtn = iconButton(
+        "secondary",
+        "rotate",
+        "Voltar para Curadoria",
+        "Move este asset aprovado de volta para a fila da Curadoria"
+      );
       backBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -788,8 +1289,12 @@
       });
       mainActions.appendChild(backBtn);
 
-      var deleteBtn = el("button", "danger", "Excluir");
-      deleteBtn.type = "button";
+      var deleteBtn = iconButton(
+        "danger",
+        "trash",
+        "Excluir",
+        "Exclui permanentemente este asset e apaga os arquivos do disco"
+      );
       deleteBtn.addEventListener("click", async function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -822,6 +1327,80 @@
     }
     card.appendChild(mainActions);
 
+    card.addEventListener("dragstart", function (event) {
+      var payload = JSON.stringify({
+        id: Number(asset.id),
+        media_type: mediaType
+      });
+      if (event.dataTransfer) {
+        try {
+          event.dataTransfer.setData("application/x-broll-asset", payload);
+          event.dataTransfer.setData("text/plain", payload);
+          event.dataTransfer.effectAllowed = "copy";
+        } catch (error) { /* DataTransfer sintético sem permissão */ }
+      }
+      card.classList.add("dragging");
+      card.dataset.dragging = "1";
+    });
+    card.addEventListener("dragend", function () {
+      card.classList.remove("dragging");
+      card.dataset.dragging = "";
+    });
+
+    async function mergeFromDroppedCard(payload) {
+      var sourceId = Number(payload && (payload.id != null ? payload.id : payload.asset_id));
+      if (!isFinite(sourceId) || sourceId <= 0) { return; }
+      if (String(payload.media_type || "") !== mediaType) {
+        toast("Só é possível copiar tags entre assets da mesma classe.", "warn");
+        return;
+      }
+      if (sourceId === Number(asset.id)) { return; }
+      try {
+        var result = await copyTagsTo([Number(asset.id)], "merge", sourceId);
+        var updatedRows = result && Array.isArray(result.updated)
+          ? result.updated
+          : [];
+        var own = updatedRows.find(function (row) {
+          return Number(row && row.id) === Number(asset.id);
+        });
+        if (own) {
+          applyOwnUpdated(own);
+          if (typeof options.onUpdated === "function") {
+            options.onUpdated(own);
+          }
+        }
+      } catch (error) {
+        toast(error && error.message ? error.message : String(error), "error");
+      }
+    }
+
+    card.addEventListener("dragenter", function (event) {
+      event.preventDefault();
+      card.classList.add("drop-target-active");
+    });
+    card.addEventListener("dragover", function (event) {
+      event.preventDefault();
+      if (event.dataTransfer) {
+        try { event.dataTransfer.dropEffect = "copy"; } catch (error) { /* opcional */ }
+      }
+      card.classList.add("drop-target-active");
+    });
+    card.addEventListener("dragleave", function (event) {
+      if (!event.relatedTarget || !card.contains(event.relatedTarget)) {
+        card.classList.remove("drop-target-active");
+      }
+    });
+    card.addEventListener("drop", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      card.classList.remove("drop-target-active");
+      var payload = parseDraggedAssetPayload(event);
+      if (!payload) { return; }
+      mergeFromDroppedCard(payload);
+    });
+
+    syncPasteButtons();
+    observeControls(card);
     card.assetData = asset;
     return card;
   }

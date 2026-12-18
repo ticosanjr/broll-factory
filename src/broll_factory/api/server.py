@@ -105,6 +105,7 @@ from broll_factory.pipeline.recipes import (
     BUILTIN_RECIPES,
     IngestRecipe,
     list_all_recipes,
+    randomize_card_style,
 )
 from broll_factory.pipeline.sfx import SfxIngestPipeline
 from broll_factory.render.cards import (
@@ -130,6 +131,7 @@ from broll_factory.render.styles_config import (
     CARD_STYLE_PRESETS,
     AspectPreset,
     CardStyleConfig,
+    EasingCurve,
 )
 from broll_factory.render.templates_manager import (
     inspect_html_template_schema,
@@ -414,6 +416,20 @@ class CardGenerateRequest(BaseModel):
     auto_approve: bool = False
 
 
+class CardVariantsRequest(BaseModel):
+    kind: str
+    payload: dict[str, object]
+    count: int = 3
+    style_presets: list[str] = Field(default_factory=list)
+    randomize: bool = True
+    extra_tags: list[str] = Field(default_factory=list)
+    labels: list[str] = Field(default_factory=list)
+    duration_sec: float = 5.0
+    fps: int = 30
+    aspect_preset: AspectPreset = "landscape_16_9"
+    auto_approve: bool = False
+
+
 class CardPresetCreateRequest(BaseModel):
     name: str
     style: CardStyleConfig
@@ -466,6 +482,12 @@ class GenerateBrollRequest(BaseModel):
     duration_sec: float = 5.0
     look_effect: VideoLookEffect = "none"
     transition_effect: VideoTransitionEffect = "none"
+    animation_mode: Literal[
+        "ken_burns", "3d_orbit", "3d_tilt", "3d_zoom"
+    ] = "ken_burns"
+    wallpaper: WallpaperConfig | None = None
+    alpha: bool = False
+    easing: EasingCurve = "slow_fast_slow"
     extra_tags: list[str] = Field(default_factory=list)
     auto_approve: bool = False
 
@@ -677,6 +699,9 @@ def _asset_files_to_delete(settings: Settings, asset: AssetRecord) -> list[Path]
     return list(dict.fromkeys(paths))
 
 
+_UNSET = object()
+
+
 def _curation_details(asset: AssetRecord) -> dict[str, object]:
     return {
         "asset_id": int(asset.id),
@@ -685,6 +710,66 @@ def _curation_details(asset: AssetRecord) -> dict[str, object]:
         "tags": list(asset.tags),
         "labels": list(asset.labels),
     }
+
+
+def _verbose_curation_details(
+    asset: AssetRecord,
+    *,
+    status_before: object = _UNSET,
+    status_after: object = _UNSET,
+    added_tags: Sequence[str] = (),
+    removed_tags: Sequence[str] = (),
+    deleted_files: bool = False,
+    **extra: object,
+) -> dict[str, object]:
+    before_value: object = (
+        str(asset.status) if status_before is _UNSET else status_before
+    )
+    after_value: object = (
+        str(asset.status) if status_after is _UNSET else status_after
+    )
+    details: dict[str, object] = {
+        **_curation_details(asset),
+        "status_before": (
+            str(before_value) if before_value is not None else None
+        ),
+        "status_after": str(after_value) if after_value is not None else None,
+        "added_tags": list(added_tags),
+        "removed_tags": list(removed_tags),
+        "deleted_files": bool(deleted_files),
+    }
+    details.update(extra)
+    return details
+
+
+def _tag_diff(
+    before: Sequence[str], after: Sequence[str]
+) -> tuple[list[str], list[str]]:
+    before_set = set(before)
+    after_set = set(after)
+    added = [str(tag) for tag in after if str(tag) not in before_set]
+    removed = [str(tag) for tag in before if str(tag) not in after_set]
+    return added, removed
+
+
+def _call_with_supported_kwargs(
+    fn: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    """Invoca ``fn`` filtrando kwargs que assinaturas antigas não aceitam."""
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    has_var_kwargs = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    )
+    if has_var_kwargs:
+        return fn(*args, **kwargs)
+    supported = {
+        key: value for key, value in kwargs.items() if key in signature.parameters
+    }
+    return fn(*args, **supported)
 
 
 def _ensure_preview_proxy(
@@ -884,6 +969,59 @@ def create_app(
         )
         directory.mkdir(parents=True, exist_ok=True)
         return directory
+
+    def _thumb_dir() -> Path:
+        directory = Path(
+            resolved_settings.thumb_dir
+            or (resolved_settings.data_dir / "thumbs")
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def _template_thumb_path(
+        template_record: HtmlTemplateRecord,
+    ) -> Path:
+        stamp = template_record.updated_at.strftime("%Y%m%d%H%M%S%f")
+        return _thumb_dir() / f"tpl_{template_record.slug}_{stamp}.png"
+
+    def _remove_template_thumbs(slug: str) -> list[str]:
+        removed: list[str] = []
+        for path in sorted(_thumb_dir().glob(f"tpl_{slug}_*.png")):
+            if not path.exists():
+                continue
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            if not path.exists():
+                removed.append(str(path))
+        return removed
+
+    def _template_log_details(
+        template_record: HtmlTemplateRecord,
+        *,
+        status_before: str | None,
+        status_after: str,
+        added_tags: Sequence[str] = (),
+        removed_tags: Sequence[str] = (),
+        deleted_files: bool = False,
+        **extra: object,
+    ) -> dict[str, object]:
+        details: dict[str, object] = {
+            "asset_id": None,
+            "template_id": int(template_record.id),
+            "slug": str(template_record.slug),
+            "name": str(template_record.name),
+            "title": str(template_record.name),
+            "media_type": "html_template",
+            "status_before": status_before,
+            "status_after": str(status_after),
+            "added_tags": list(added_tags),
+            "removed_tags": list(removed_tags),
+            "deleted_files": bool(deleted_files),
+            "tags": list(template_record.tags),
+            "labels": list(template_record.labels),
+        }
+        details.update(extra)
+        return details
 
     def _parse_media_type_filter(value: str | None) -> MediaType | None:
         cleaned = str(value or "").strip().lower()
@@ -1259,6 +1397,7 @@ def create_app(
 
     @app.post("/api/assets/{asset_id}/approve", response_model=AssetRecord)
     async def approve_asset(asset_id: int) -> AssetRecord:
+        before = _get_asset_or_404(asset_id)
         try:
             record = resolved_repo.set_status(asset_id, "approved")
         except AssetNotFoundError as exc:
@@ -1271,6 +1410,17 @@ def create_app(
             "asset_approved",
             f"asset #{int(record.id)} aprovado",
             details=_curation_details(record),
+        )
+        log_event(
+            "INFO",
+            "curation",
+            "asset_approved_verbose",
+            f"asset #{int(record.id)} aprovado (detalhes completos)",
+            details=_verbose_curation_details(
+                record,
+                status_before=before.status,
+                status_after=record.status,
+            ),
         )
         return record
 
@@ -1294,12 +1444,30 @@ def create_app(
                     "deleted_files": False,
                 },
             )
+            log_event(
+                "INFO",
+                "curation",
+                "asset_rejected_verbose",
+                f"asset #{asset_id} rejeitado (detalhes completos)",
+                details=_verbose_curation_details(
+                    rejected,
+                    status_before=record.status,
+                    status_after=rejected.status,
+                    deleted_files=False,
+                    delete_file=False,
+                ),
+            )
             return rejected
         files = _asset_files_to_delete(resolved_settings, record)
         resolved_repo.delete_asset(asset_id)
+        removed_paths: list[str] = []
         for path in files:
-            with contextlib.suppress(OSError):
-                Path(path).unlink(missing_ok=True)
+            target = Path(path)
+            if target.exists():
+                with contextlib.suppress(OSError):
+                    target.unlink(missing_ok=True)
+                if not target.exists():
+                    removed_paths.append(str(target))
         log_event(
             "INFO",
             "curation",
@@ -1312,6 +1480,20 @@ def create_app(
                 "deleted_files": True,
             },
         )
+        log_event(
+            "INFO",
+            "curation",
+            "asset_rejected_deleted_verbose",
+            f"asset #{asset_id} rejeitado e arquivos removidos (detalhes completos)",
+            details=_verbose_curation_details(
+                record,
+                status_before=record.status,
+                status_after="rejected",
+                deleted_files=bool(removed_paths),
+                deleted_file_paths=removed_paths,
+                delete_file=True,
+            ),
+        )
         return record.model_copy(update={"status": "rejected"})
 
     @app.post("/api/assets/copy-tags")
@@ -1322,8 +1504,13 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="target_asset_ids não pode ser vazio"
             )
-        if resolved_repo.get_asset(int(body.source_asset_id)) is None:
+        source_record = resolved_repo.get_asset(int(body.source_asset_id))
+        if source_record is None:
             raise _not_found(int(body.source_asset_id))
+        targets_before = {
+            int(target_id): resolved_repo.get_asset(int(target_id))
+            for target_id in body.target_asset_ids
+        }
         try:
             updated = resolved_repo.copy_tags_between_assets(
                 int(body.source_asset_id),
@@ -1338,6 +1525,34 @@ def create_app(
             status_code = 404 if "não encontrado" in detail else 400
             raise HTTPException(status_code=status_code, detail=detail) from exc
         updated_ids = [int(record.id) for record in updated]
+        updated_details: list[dict[str, object]] = []
+        for record in updated:
+            before = targets_before.get(int(record.id))
+            added_tags, removed_tags = _tag_diff(
+                before.tags if before is not None else (), record.tags
+            )
+            updated_details.append(
+                _verbose_curation_details(
+                    record,
+                    status_before=(
+                        before.status if before is not None else None
+                    ),
+                    status_after=record.status,
+                    added_tags=added_tags,
+                    removed_tags=removed_tags,
+                    deleted_files=False,
+                )
+            )
+        summary = (
+            updated_details[0]
+            if updated_details
+            else _verbose_curation_details(
+                source_record,
+                status_before=source_record.status,
+                status_after=source_record.status,
+                deleted_files=False,
+            )
+        )
         log_event(
             "INFO",
             "curation",
@@ -1352,6 +1567,24 @@ def create_app(
                 "mode": body.mode,
                 "include_labels": bool(body.include_labels),
                 "updated_ids": updated_ids,
+            },
+        )
+        log_event(
+            "INFO",
+            "curation",
+            "asset_tags_copied_verbose",
+            (
+                f"tags copiadas do asset #{body.source_asset_id} "
+                f"para {len(updated_ids)} asset(s) (detalhes completos)"
+            ),
+            details={
+                **summary,
+                "source_asset_id": int(body.source_asset_id),
+                "target_asset_ids": updated_ids,
+                "mode": body.mode,
+                "include_labels": bool(body.include_labels),
+                "updated_ids": updated_ids,
+                "updated_assets": updated_details,
             },
         )
         return {"updated": updated, "mode": body.mode}
@@ -1404,6 +1637,7 @@ def create_app(
     @app.put("/api/assets/{asset_id}/tags", response_model=AssetRecord)
     async def replace_asset_tags(asset_id: int, body: TagsUpdate) -> AssetRecord:
         coerced_tags = _coerce_tags(body.tags)
+        before = _get_asset_or_404(asset_id)
         try:
             updated = resolved_repo.replace_tags(asset_id, coerced_tags)
         except AssetNotFoundError as exc:
@@ -1412,12 +1646,27 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except DuplicateAssetError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        added_tags, removed_tags = _tag_diff(before.tags, updated.tags)
         log_event(
             "INFO",
             "curation",
             "asset_tags_updated",
             f"tags do asset #{asset_id} atualizadas",
             details=_curation_details(updated),
+        )
+        log_event(
+            "INFO",
+            "curation",
+            "asset_tags_updated_verbose",
+            f"tags do asset #{asset_id} atualizadas (detalhes completos)",
+            details=_verbose_curation_details(
+                updated,
+                status_before=before.status,
+                status_after=updated.status,
+                added_tags=added_tags,
+                removed_tags=removed_tags,
+                deleted_files=False,
+            ),
         )
         return updated
 
@@ -1878,18 +2127,52 @@ def create_app(
                     files.append(record.thumb_path)
                 files.append(_preview_proxy_path(resolved_settings, record))
                 resolved_repo.delete_asset(asset_id)
+                removed_paths: list[str] = []
                 for path in files:
-                    with contextlib.suppress(OSError):
-                        Path(path).unlink(missing_ok=True)
+                    target = Path(path)
+                    if target.exists():
+                        with contextlib.suppress(OSError):
+                            target.unlink(missing_ok=True)
+                        if not target.exists():
+                            removed_paths.append(str(target))
+                log_event(
+                    "INFO",
+                    "curation",
+                    "asset_batch_status_updated",
+                    f"asset #{asset_id} rejeitado e arquivos removidos em lote",
+                    details=_verbose_curation_details(
+                        record,
+                        status_before=record.status,
+                        status_after="rejected",
+                        deleted_files=bool(removed_paths),
+                        deleted_file_paths=removed_paths,
+                        batch=True,
+                        delete_file=True,
+                    ),
+                )
             else:
-                resolved_repo.set_status(asset_id, body.status)
+                changed = resolved_repo.set_status(asset_id, body.status)
+                log_event(
+                    "INFO",
+                    "curation",
+                    "asset_batch_status_updated",
+                    f"status do asset #{asset_id} atualizado em lote",
+                    details=_verbose_curation_details(
+                        changed,
+                        status_before=record.status,
+                        status_after=changed.status,
+                        deleted_files=False,
+                        batch=True,
+                    ),
+                )
             updated.append(asset_id)
         return BatchStatusResult(updated=updated, missing=missing)
 
     @app.patch("/api/assets/{asset_id}", response_model=AssetRecord)
     async def patch_asset(asset_id: int, body: AssetMetadataUpdate) -> AssetRecord:
+        before = _get_asset_or_404(asset_id)
         try:
-            return resolved_repo.update_metadata(
+            updated = resolved_repo.update_metadata(
                 asset_id,
                 title=body.title,
                 description=body.description,
@@ -1905,22 +2188,49 @@ def create_app(
             raise _not_found(asset_id) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        log_event(
+            "INFO",
+            "curation",
+            "asset_metadata_updated",
+            f"metadados do asset #{asset_id} atualizados",
+            details=_verbose_curation_details(
+                updated,
+                status_before=before.status,
+                status_after=updated.status,
+                changed_fields=sorted(body.model_fields_set),
+                previous_title=str(before.title),
+            ),
+        )
+        return updated
 
     @app.post("/api/assets/{asset_id}/status", response_model=AssetRecord)
     async def set_asset_status(
         asset_id: int, body: AssetStatusUpdate
     ) -> AssetRecord:
+        before = _get_asset_or_404(asset_id)
         try:
-            return resolved_repo.set_status(asset_id, body.status)
+            updated = resolved_repo.set_status(asset_id, body.status)
         except AssetNotFoundError as exc:
             raise _not_found(asset_id) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        log_event(
+            "INFO",
+            "curation",
+            "asset_status_updated",
+            f"status do asset #{asset_id} atualizado",
+            details=_verbose_curation_details(
+                updated,
+                status_before=before.status,
+                status_after=updated.status,
+            ),
+        )
+        return updated
 
     @app.delete("/api/assets/{asset_id}")
     async def delete_asset(asset_id: int, delete_file: bool = True) -> dict[str, object]:
         record = _get_asset_or_404(asset_id)
-        files_removed = False
+        removed_paths: list[str] = []
         if delete_file:
             targets = [Path(record.file_path)]
             if record.thumb_path is not None:
@@ -1930,13 +2240,27 @@ def create_app(
                 existed = target.exists()
                 with contextlib.suppress(OSError):
                     target.unlink(missing_ok=True)
-                if existed:
-                    files_removed = True
+                if existed and not target.exists():
+                    removed_paths.append(str(target))
         resolved_repo.delete_asset(asset_id)
+        log_event(
+            "INFO",
+            "curation",
+            "asset_deleted",
+            f"asset #{asset_id} excluído",
+            details=_verbose_curation_details(
+                record,
+                status_before=record.status,
+                status_after="deleted",
+                deleted_files=bool(removed_paths),
+                deleted_file_paths=removed_paths,
+                delete_file=bool(delete_file),
+            ),
+        )
         return {
             "deleted": True,
             "asset_id": int(asset_id),
-            "files_removed": bool(files_removed),
+            "files_removed": bool(removed_paths),
         }
 
     @app.post("/api/assets/batch-tags", response_model=BatchTagsResult)
@@ -1949,6 +2273,10 @@ def create_app(
             )
         coerced_add = _coerce_tags(body.add_tags)
         coerced_remove = _coerce_tags(body.remove_tags)
+        before_assets = {
+            int(asset_id): resolved_repo.get_asset(int(asset_id))
+            for asset_id in body.asset_ids
+        }
         try:
             result = resolved_repo.batch_update_tags(
                 list(body.asset_ids),
@@ -1957,8 +2285,37 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        updated_ids = [int(item) for item in result["updated"]]
+        for asset_id in updated_ids:
+            after_record = resolved_repo.get_asset(asset_id)
+            if after_record is None:
+                continue
+            before_record = before_assets.get(asset_id)
+            added_tags, removed_tags = _tag_diff(
+                before_record.tags if before_record is not None else (),
+                after_record.tags,
+            )
+            log_event(
+                "INFO",
+                "curation",
+                "asset_tags_batch_updated",
+                f"tags do asset #{asset_id} atualizadas em lote",
+                details=_verbose_curation_details(
+                    after_record,
+                    status_before=(
+                        before_record.status
+                        if before_record is not None
+                        else None
+                    ),
+                    status_after=after_record.status,
+                    added_tags=added_tags,
+                    removed_tags=removed_tags,
+                    deleted_files=False,
+                    batch=True,
+                ),
+            )
         return BatchTagsResult(
-            updated=list(result["updated"]), missing=list(result["missing"])
+            updated=updated_ids, missing=list(result["missing"])
         )
 
     @app.get("/api/stats", response_model=StatsResponse)
@@ -2417,11 +2774,18 @@ def create_app(
                 alpha = True
         return alpha
 
-    def _generate_card(
-        body: CardGenerateRequest, validated_tags: list[str]
-    ) -> AssetRecord:
-        payload = _card_payload_with_preset(body.payload, body.style_preset)
-        alpha_effective = _card_alpha_effective(body.kind, payload)
+    def _render_card_asset(
+        *,
+        kind: str,
+        payload: dict[str, object],
+        duration_sec: float,
+        fps: int,
+        aspect_preset: AspectPreset,
+        validated_tags: Sequence[str],
+        labels: Sequence[str] = (),
+        auto_approve: bool = False,
+    ) -> tuple[AssetRecord, bool]:
+        alpha_effective = _card_alpha_effective(kind, payload)
         work_dir = Path(
             tempfile.mkdtemp(prefix="card-generate-", dir=str(_tmp_dir()))
         )
@@ -2431,38 +2795,78 @@ def create_app(
                 if alpha_effective
                 else ".mp4"
             )
-            temp_output = work_dir / f"card-{body.kind}{suffix}"
+            temp_output = work_dir / f"card-{kind}{suffix}"
             render_card(
-                cast(CardKind, body.kind),
+                cast(CardKind, kind),
                 payload,
                 temp_output,
                 RenderOptions(
-                    duration_sec=float(body.duration_sec),
-                    fps=int(body.fps),
+                    duration_sec=float(duration_sec),
+                    fps=int(fps),
                     alpha=alpha_effective,
                     alpha_format=resolved_settings.default_alpha_format,
                     encoder=resolved_settings.video_encoder,
                 ),
-                aspect_preset=body.aspect_preset,
+                aspect_preset=aspect_preset,
                 wallpapers_dir=_wallpapers_dir(),
             )
             uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
-            tipo_tag = CARD_REGISTRY[cast(CardKind, body.kind)].default_tag
-            tags = list(
-                dict.fromkeys([tipo_tag, uso_tag, *validated_tags])
-            )
+            tipo_tag = CARD_REGISTRY[cast(CardKind, kind)].default_tag
+            tags = list(dict.fromkeys([tipo_tag, uso_tag, *validated_tags]))
             record = _register_manual_file(
                 temp_output,
-                f"card-{body.kind}",
-                body.kind,
-                _card_title(payload, body.kind),
+                f"card-{kind}",
+                kind,
+                _card_title(payload, kind),
                 tags,
+                labels=labels,
             )
-            if body.auto_approve and record.status != "approved":
+            if auto_approve and record.status != "approved":
                 record = resolved_repo.set_status(record.id, "approved")
-            return record
+            return record, alpha_effective
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+    def _generate_card(
+        body: CardGenerateRequest, validated_tags: list[str]
+    ) -> AssetRecord:
+        payload = _card_payload_with_preset(body.payload, body.style_preset)
+        record, _alpha_effective = _render_card_asset(
+            kind=body.kind,
+            payload=payload,
+            duration_sec=float(body.duration_sec),
+            fps=int(body.fps),
+            aspect_preset=body.aspect_preset,
+            validated_tags=validated_tags,
+            auto_approve=bool(body.auto_approve),
+        )
+        return record
+
+    def _log_card_generated(
+        record: AssetRecord,
+        *,
+        kind: str,
+        event: str = "card_generated",
+        status_before: object = _UNSET,
+        **extra: object,
+    ) -> None:
+        details = _verbose_curation_details(
+            record,
+            status_before=status_before,
+            status_after=record.status,
+            added_tags=list(record.tags),
+            removed_tags=[],
+            deleted_files=False,
+            kind=str(kind),
+            **extra,
+        )
+        log_event(
+            "INFO",
+            "cards",
+            event,
+            f"card {kind} gerado: asset #{int(record.id)}",
+            details=details,
+        )
 
     @app.get("/api/cards/catalog")
     async def cards_catalog() -> dict[str, object]:
@@ -2519,7 +2923,7 @@ def create_app(
                 status_code=400, detail="fps deve ser um de (24, 25, 30, 50, 60)"
             )
         try:
-            return await asyncio.to_thread(
+            record = await asyncio.to_thread(
                 _generate_card, body, validated_tags
             )
         except HTTPException:
@@ -2528,6 +2932,130 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        _log_card_generated(
+            record,
+            kind=body.kind,
+            event="card_generated",
+            status_before=None,
+            style_preset=body.style_preset,
+            fps=int(body.fps),
+            aspect_preset=body.aspect_preset,
+            auto_approve=bool(body.auto_approve),
+        )
+        return record
+
+    @app.post(
+        "/api/cards/generate-variants",
+        status_code=201,
+        response_model=list[AssetRecord],
+    )
+    async def cards_generate_variants(
+        body: CardVariantsRequest,
+    ) -> list[AssetRecord]:
+        if body.kind not in CARD_REGISTRY:
+            raise HTTPException(
+                status_code=400,
+                detail=f"kind de card desconhecido: {body.kind!r}",
+            )
+        count = int(body.count)
+        if not (1 <= count <= 6):
+            raise HTTPException(
+                status_code=400, detail="count deve estar entre 1 e 6"
+            )
+        if float(body.duration_sec) <= 0:
+            raise HTTPException(
+                status_code=400, detail="duration_sec deve ser > 0"
+            )
+        if int(body.fps) not in (24, 25, 30, 50, 60):
+            raise HTTPException(
+                status_code=400,
+                detail="fps deve ser um de (24, 25, 30, 50, 60)",
+            )
+        validated_tags = _validate_extra_tags(body.extra_tags)
+        cleaned_labels = _clean_labels(body.labels)
+        preset_styles = [
+            _resolve_card_preset(name) for name in body.style_presets
+        ]
+
+        def _generate_variants_job() -> list[AssetRecord]:
+            records: list[AssetRecord] = []
+            used_style_keys: set[str] = set()
+            for index in range(count):
+                style: CardStyleConfig | None = None
+                if index < len(preset_styles):
+                    style = preset_styles[index]
+                elif body.randomize:
+                    offset = 0
+                    while True:
+                        candidate = randomize_card_style(seed=index + offset)
+                        candidate_key = candidate.model_dump_json()
+                        if candidate_key not in used_style_keys or offset >= 64:
+                            style = candidate
+                            break
+                        offset += 1
+                elif preset_styles:
+                    style = preset_styles[index % len(preset_styles)]
+                payload = dict(body.payload)
+                if style is not None:
+                    used_style_keys.add(style.model_dump_json())
+                    payload["style"] = style.model_dump(mode="json")
+                record, _alpha_effective = _render_card_asset(
+                    kind=body.kind,
+                    payload=payload,
+                    duration_sec=float(body.duration_sec),
+                    fps=int(body.fps),
+                    aspect_preset=body.aspect_preset,
+                    validated_tags=validated_tags,
+                    labels=cleaned_labels,
+                    auto_approve=bool(body.auto_approve),
+                )
+                records.append(record)
+            return records
+
+        try:
+            records = await asyncio.to_thread(_generate_variants_job)
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        for record in records:
+            _log_card_generated(
+                record,
+                kind=body.kind,
+                event="card_variant_generated",
+                status_before=None,
+                labels=cleaned_labels,
+                randomize=bool(body.randomize),
+            )
+        if records:
+            first = records[0]
+            log_event(
+                "INFO",
+                "cards",
+                "card_variants_generated",
+                f"{len(records)} variações do card {body.kind} geradas",
+                details=_verbose_curation_details(
+                    first,
+                    status_before=None,
+                    status_after=first.status if body.auto_approve else "inbox",
+                    added_tags=list(first.tags),
+                    removed_tags=[],
+                    deleted_files=False,
+                    asset_ids=[int(record.id) for record in records],
+                    count=len(records),
+                    kind=body.kind,
+                    style_presets=list(body.style_presets),
+                    randomize=bool(body.randomize),
+                    labels=cleaned_labels,
+                    fps=int(body.fps),
+                    duration_sec=float(body.duration_sec),
+                    aspect_preset=body.aspect_preset,
+                    auto_approve=bool(body.auto_approve),
+                ),
+            )
+        return records
 
     @app.post(
         "/api/cards/extract-news-meta", response_model=NewsMetadata
@@ -2979,18 +3507,33 @@ def create_app(
     async def replace_asset_labels(
         asset_id: int, body: AssetLabelsUpdate
     ) -> AssetRecord:
+        before = _get_asset_or_404(asset_id)
         try:
             updated = resolved_repo.set_asset_labels(asset_id, body.labels)
         except AssetNotFoundError as exc:
             raise _not_found(asset_id) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        added_labels, removed_labels = _tag_diff(before.labels, updated.labels)
         log_event(
             "INFO",
             "curation",
             "asset_labels_updated",
             f"labels do asset #{asset_id} atualizadas",
             details=_curation_details(updated),
+        )
+        log_event(
+            "INFO",
+            "curation",
+            "asset_labels_updated_verbose",
+            f"labels do asset #{asset_id} atualizadas (detalhes completos)",
+            details=_verbose_curation_details(
+                updated,
+                status_before=before.status,
+                status_after=updated.status,
+                added_labels=added_labels,
+                removed_labels=removed_labels,
+            ),
         )
         return updated
 
@@ -3002,14 +3545,47 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="informe add_labels e/ou remove_labels"
             )
+        before_assets = {
+            int(asset_id): resolved_repo.get_asset(int(asset_id))
+            for asset_id in body.asset_ids
+        }
         try:
-            return resolved_repo.batch_update_labels(
+            result = resolved_repo.batch_update_labels(
                 list(body.asset_ids),
                 add_labels=list(body.add_labels),
                 remove_labels=list(body.remove_labels),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        for asset_id in [int(item) for item in result.updated]:
+            after_record = resolved_repo.get_asset(asset_id)
+            if after_record is None:
+                continue
+            before_record = before_assets.get(asset_id)
+            added_labels, removed_labels = _tag_diff(
+                before_record.labels if before_record is not None else (),
+                after_record.labels,
+            )
+            log_event(
+                "INFO",
+                "curation",
+                "asset_labels_batch_updated",
+                f"labels do asset #{asset_id} atualizadas em lote",
+                details=_verbose_curation_details(
+                    after_record,
+                    status_before=(
+                        before_record.status
+                        if before_record is not None
+                        else None
+                    ),
+                    status_after=after_record.status,
+                    deleted_files=False,
+                    batch=True,
+                    added_labels=added_labels,
+                    removed_labels=removed_labels,
+                ),
+            )
+        return result
 
     # -- tags por media_type ---------------------------------------------
 
@@ -3030,6 +3606,32 @@ def create_app(
             )
             for item in rows
         ]
+
+    @app.get("/api/tags/related")
+    async def list_related_tags_endpoint(
+        media_type: str | None = Query(default=None),
+        tags: Annotated[list[str] | None, Query()] = None,
+        limit: Annotated[int, Query(ge=0, le=200)] = 24,
+    ) -> list[dict[str, object]]:
+        resolved_media_type = _parse_media_type_filter(media_type)
+        if resolved_media_type is None:
+            raise HTTPException(
+                status_code=400, detail="media_type é obrigatório"
+            )
+        flattened_tags: list[str] = []
+        for raw in tags or []:
+            for part in str(raw).split(","):
+                cleaned = part.strip()
+                if cleaned and cleaned not in flattened_tags:
+                    flattened_tags.append(cleaned)
+        try:
+            return resolved_repo.list_related_tags(
+                resolved_media_type,
+                current_tags=flattened_tags,
+                limit=int(limit),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/tags/rename")
     async def rename_tag_endpoint(body: TagRenameRequest) -> dict[str, int]:
@@ -3155,8 +3757,9 @@ def create_app(
             )
         validated_tags = _validate_extra_tags(request.extra_tags)
         generate_fn = _generate_broll_image_fn()
-        try:
-            created = await asyncio.to_thread(
+
+        def _run_generate_broll() -> Any:
+            return _call_with_supported_kwargs(
                 generate_fn,
                 asset_id,
                 motion=request.motion,
@@ -3164,10 +3767,17 @@ def create_app(
                 encoder=resolved_settings.video_encoder,
                 look_effect=request.look_effect,
                 transition_effect=request.transition_effect,
+                animation_mode=request.animation_mode,
+                wallpaper=request.wallpaper,
+                alpha=bool(request.alpha),
+                easing=request.easing,
                 extra_tags=validated_tags,
                 auto_approve=bool(request.auto_approve),
             )
-            return created
+
+        try:
+            created = await asyncio.to_thread(_run_generate_broll)
+            return cast(AssetRecord, created)
         except HTTPException:
             raise
         except ValueError as exc:
@@ -3250,6 +3860,33 @@ def create_app(
         payload["html_content"] = html_content
         return payload
 
+    @app.get("/api/templates/{slug}/thumb")
+    async def template_thumb_endpoint(slug: str) -> Response:
+        template_record = _get_template_or_404(slug)
+        thumb_path = _template_thumb_path(template_record)
+        if not thumb_path.exists():
+            try:
+                await asyncio.to_thread(
+                    preview_managed_template_lorem,
+                    template_record,
+                    thumb_path,
+                    sample_t=0.5,
+                    wallpapers_dir=_wallpapers_dir(),
+                )
+            except HTTPException:
+                raise
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except (OSError, RuntimeError) as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+        if not thumb_path.exists():
+            raise HTTPException(
+                status_code=500, detail="falha ao gerar thumbnail do template"
+            )
+        return FileResponse(thumb_path, media_type="image/png")
+
     @app.post(
         "/api/templates", status_code=201, response_model=HtmlTemplateRecord
     )
@@ -3263,7 +3900,7 @@ def create_app(
         validated_tags = _validate_extra_tags(body.tags)
         labels = _clean_labels(body.labels)
         try:
-            return resolved_repo.create_html_template(
+            record = resolved_repo.create_html_template(
                 body.name,
                 description=body.description,
                 slug=body.slug,
@@ -3276,6 +3913,21 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        log_event(
+            "INFO",
+            "templates",
+            "template_created",
+            f"template HTML criado: {record.slug}",
+            details=_template_log_details(
+                record,
+                status_before=None,
+                status_after="created",
+                added_tags=list(record.tags),
+                deleted_files=False,
+                file_path=str(record.file_path),
+            ),
+        )
+        return record
 
     @app.put("/api/templates/{slug}", response_model=HtmlTemplateRecord)
     async def update_template_endpoint(
@@ -3302,7 +3954,7 @@ def create_app(
             _clean_labels(body.labels) if body.labels is not None else None
         )
         try:
-            return resolved_repo.update_html_template(
+            updated = resolved_repo.update_html_template(
                 slug,
                 name=body.name,
                 description=body.description,
@@ -3318,6 +3970,26 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        removed_thumbs = _remove_template_thumbs(slug)
+        added_tags, removed_tags = _tag_diff(existing.tags, updated.tags)
+        log_event(
+            "INFO",
+            "templates",
+            "template_updated",
+            f"template HTML atualizado: {updated.slug}",
+            details=_template_log_details(
+                updated,
+                status_before="exists",
+                status_after="updated",
+                added_tags=added_tags,
+                removed_tags=removed_tags,
+                deleted_files=bool(removed_thumbs),
+                deleted_file_paths=removed_thumbs,
+                changed_fields=sorted(body.model_fields_set),
+                file_path=str(updated.file_path),
+            ),
+        )
+        return updated
 
     @app.delete("/api/templates/{slug}")
     async def delete_template_endpoint(slug: str) -> dict[str, object]:
@@ -3332,9 +4004,29 @@ def create_app(
                 status_code=404, detail=f"template não encontrado: {slug!r}"
             )
         deleted = resolved_repo.delete_html_template(slug)
+        removed_paths: list[str] = []
         if deleted:
-            with contextlib.suppress(OSError):
-                Path(existing.file_path).unlink(missing_ok=True)
+            html_path = Path(existing.file_path)
+            if html_path.exists():
+                with contextlib.suppress(OSError):
+                    html_path.unlink(missing_ok=True)
+                if not html_path.exists():
+                    removed_paths.append(str(html_path))
+            removed_paths.extend(_remove_template_thumbs(slug))
+        log_event(
+            "INFO",
+            "templates",
+            "template_deleted",
+            f"template HTML removido: {slug}",
+            details=_template_log_details(
+                existing,
+                status_before="exists",
+                status_after="deleted",
+                removed_tags=list(existing.tags),
+                deleted_files=bool(removed_paths),
+                deleted_file_paths=removed_paths,
+            ),
+        )
         return {"deleted": True, "slug": slug}
 
     @app.post("/api/templates/{slug}/preview")
@@ -3466,7 +4158,7 @@ def create_app(
                 shutil.rmtree(work_dir, ignore_errors=True)
 
         try:
-            return await asyncio.to_thread(_render_job)
+            record = await asyncio.to_thread(_render_job)
         except HTTPException:
             raise
         except ValueError as exc:
@@ -3475,6 +4167,25 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+        log_event(
+            "INFO",
+            "templates",
+            "template_rendered",
+            f"template {slug} renderizado como asset #{int(record.id)}",
+            details={
+                **_verbose_curation_details(
+                    record,
+                    status_before=None,
+                    status_after=record.status,
+                    added_tags=list(record.tags),
+                    removed_tags=[],
+                    deleted_files=False,
+                ),
+                "template_slug": slug,
+                "labels": labels,
+            },
+        )
+        return record
 
     # -- receitas customizadas -------------------------------------------
 

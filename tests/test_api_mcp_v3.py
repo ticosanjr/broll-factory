@@ -209,7 +209,7 @@ def test_root_ui_has_sfx_tab(env: EnvTuple) -> None:
     assert "createElement(\"audio\")" in scripts
     assert "Gerar Pack SFX Inicial (8 efeitos)" in body
     assert "/api/upload/sfx" in body
-    assert "sfx:whoosh" in body
+    assert 'id="upload-sfx-btn"' in body
 
 
 # -- MCP v3 ---------------------------------------------------------------------------

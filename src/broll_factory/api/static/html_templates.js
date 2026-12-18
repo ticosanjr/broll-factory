@@ -45,6 +45,30 @@
     ["minimal_white", "Minimal White"]
   ];
 
+  function appendButtonIcon(button, iconName, size) {
+    if (!button || !iconName) { return button; }
+    if (
+      window.__BrollIcons
+      && typeof window.__BrollIcons.svg === "function"
+      && !button.querySelector("svg.ui-icon")
+    ) {
+      var icon = window.__BrollIcons.svg(
+        iconName,
+        Number(size) > 0 ? Number(size) : 15
+      );
+      button.insertBefore(icon, button.firstChild);
+    }
+    return button;
+  }
+
+  function setButtonContent(button, iconName, label) {
+    if (!button) { return button; }
+    button.replaceChildren();
+    appendButtonIcon(button, iconName, 15);
+    button.appendChild(document.createTextNode(String(label || "")));
+    return button;
+  }
+
   function getValue(id) {
     var node = $(id);
     return node && typeof node.value === "string" ? node.value : "";
@@ -94,7 +118,11 @@
   function updateSaveButtonLabel() {
     var btn = $("tpl-save-btn");
     if (btn) {
-      btn.textContent = editingSlug ? "Atualizar Template" : "Criar Template";
+      setButtonContent(
+        btn,
+        editingSlug ? "check" : "plus",
+        editingSlug ? "Atualizar Template" : "Criar Template"
+      );
     }
   }
 
@@ -220,10 +248,7 @@
       newBtn.id = "tpl-new-btn";
       newBtn.className = "secondary";
       newBtn.setAttribute("data-tooltip", "Limpa o formulário para criar um novo Template HTML");
-      if (window.__BrollIcons && typeof window.__BrollIcons.svg === "function") {
-        newBtn.appendChild(window.__BrollIcons.svg("template", 14));
-      }
-      newBtn.appendChild(document.createTextNode(" + Novo Template HTML"));
+      setButtonContent(newBtn, "template", "+ Novo Template HTML");
       newBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -317,6 +342,7 @@
       input.setAttribute("data-tpl-schema-field", name);
       input.setAttribute("data-slot", name);
       input.setAttribute("aria-label", name);
+      schemaFields[name] = input;
       var tipBits = [name + " (" + String(field.type || "string") + ")"];
       if (field.required) { tipBits.push("obrigatório"); }
       if (Array.isArray(field.options) && field.options.length) {
@@ -536,11 +562,25 @@
         "template-card" + (activeSlug === slug ? " active" : "")
       );
       card.dataset.templateSlug = slug;
+      card.dataset.mediaType = "template";
       if (isBuiltin) { card.dataset.builtin = "1"; }
       card.appendChild(el("div", "template-name", String(record.name || slug)));
       card.appendChild(
         el("div", "muted", slug + (isBuiltin ? " · built-in" : " · custom"))
       );
+      var updatedAt = record.updated_at ? String(record.updated_at) : "";
+      var thumb = document.createElement("img");
+      thumb.className = "template-card-thumb";
+      thumb.loading = "lazy";
+      thumb.alt = "Preview";
+      thumb.src = "/api/templates/" + encodeURIComponent(slug) +
+        "/thumb?v=" + encodeURIComponent(updatedAt);
+      thumb.style.display = "block";
+      thumb.style.width = "100%";
+      thumb.style.aspectRatio = "16 / 9";
+      thumb.style.objectFit = "cover";
+      thumb.style.borderRadius = "10px";
+      card.appendChild(thumb);
       if (record.description) {
         card.appendChild(
           el("div", "template-description", String(record.description))
@@ -556,25 +596,40 @@
       if (tagsBox.childNodes.length) { card.appendChild(tagsBox); }
       var actions = el("div", "template-actions");
       if (!isBuiltin) {
-        var editBtn = el("button", "secondary", "Editar");
+        var editBtn = el("button", "secondary");
         editBtn.type = "button";
+        setButtonContent(editBtn, "edit", "Editar");
+        editBtn.setAttribute(
+          "data-tooltip",
+          "Carrega o HTML e os metadados deste template no editor"
+        );
         editBtn.addEventListener("click", function () {
           loadRecordIntoForm(record);
         });
-        var deleteBtn = el("button", "danger secondary", "Excluir");
+        var deleteBtn = el("button", "danger secondary");
         deleteBtn.type = "button";
+        setButtonContent(deleteBtn, "trash", "Excluir");
+        deleteBtn.setAttribute(
+          "data-tooltip",
+          "Exclui permanentemente este template HTML"
+        );
         deleteBtn.addEventListener("click", function () {
           deleteTemplate(record.slug, deleteBtn);
         });
         actions.appendChild(editBtn);
         actions.appendChild(deleteBtn);
       }
-      var selectBtn = el(
-        "button",
-        "secondary",
+      var selectBtn = el("button", "secondary");
+      selectBtn.type = "button";
+      setButtonContent(
+        selectBtn,
+        activeSlug === slug ? "check" : "eye",
         activeSlug === slug ? "Selecionado" : "Selecionar"
       );
-      selectBtn.type = "button";
+      selectBtn.setAttribute(
+        "data-tooltip",
+        "Seleciona este template para preview e schema dinâmico"
+      );
       selectBtn.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -766,6 +821,35 @@
     return labels.filter(function (slug) { return Boolean(known[String(slug)]); });
   }
 
+  function readHtmlFileText(file) {
+    if (file && typeof file.text === "function") {
+      return file.text();
+    }
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result || "")); };
+      reader.onerror = function () {
+        reject(reader.error || new Error("falha ao ler arquivo"));
+      };
+      reader.readAsText(file);
+    });
+  }
+
+  async function applyHtmlFile(file, opts) {
+    if (!file) { return false; }
+    var options = opts || {};
+    var text = await readHtmlFileText(file);
+    setValue("tpl-html", text);
+    if (options.forceName === true || !getValue("tpl-name").trim()) {
+      var baseName = String(file.name || "template")
+        .replace(/\.html?$/i, "")
+        .trim();
+      setValue("tpl-name", baseName || "template");
+    }
+    toast("Arquivo HTML carregado no formulário.", "success");
+    return true;
+  }
+
   function bindTemplateForm() {
     var tagsBox = $("tpl-tags");
     if (tagsBox) {
@@ -847,6 +931,7 @@
 
     var clearBtn = $("tpl-clear-btn");
     if (clearBtn) {
+      setButtonContent(clearBtn, "x", "Limpar formulário");
       clearBtn.addEventListener("click", function () {
         clearTemplateForm();
         setStatus("Formulário limpo.");
@@ -859,30 +944,49 @@
         var file = fileInput.files && fileInput.files[0];
         if (!file) { return; }
         try {
-          var text = "";
-          if (typeof file.text === "function") {
-            text = await file.text();
-          } else {
-            text = await new Promise(function (resolve, reject) {
-              var reader = new FileReader();
-              reader.onload = function () { resolve(String(reader.result || "")); };
-              reader.onerror = function () { reject(reader.error || new Error("falha ao ler arquivo")); };
-              reader.readAsText(file);
-            });
-          }
-          setValue("tpl-html", text);
-          if (!getValue("tpl-name").trim()) {
-            setValue("tpl-name", String(file.name || "template").replace(/\.html?$/i, ""));
-          }
-          toast("Arquivo HTML carregado no formulário.", "success");
+          await applyHtmlFile(file, { forceName: false });
         } catch (error) {
           toast("Erro ao ler arquivo HTML: " + (error && error.message ? error.message : String(error)), "error");
         }
       });
     }
 
+    var htmlArea = $("tpl-html");
+    if (htmlArea) {
+      var htmlDropHandler = function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        htmlArea.classList.remove("dragover");
+        var files = event.dataTransfer && event.dataTransfer.files;
+        var file = files && files[0];
+        if (!file) { return; }
+        var name = String(file.name || "").toLowerCase();
+        if (name && !name.endsWith(".html") && !name.endsWith(".htm")) {
+          toast("Arraste um arquivo .html ou .htm para o editor.", "warn");
+          return;
+        }
+        applyHtmlFile(file, { forceName: true }).catch(function (error) {
+          toast(
+            "Erro ao ler arquivo HTML: " +
+            (error && error.message ? error.message : String(error)),
+            "error"
+          );
+        });
+      };
+      htmlArea.addEventListener("dragover", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        htmlArea.classList.add("dragover");
+      });
+      htmlArea.addEventListener("dragleave", function () {
+        htmlArea.classList.remove("dragover");
+      });
+      htmlArea.addEventListener("drop", htmlDropHandler);
+    }
+
     var previewBtn = $("tpl-preview-btn");
     if (previewBtn) {
+      setButtonContent(previewBtn, "eye", "Preview (Lorem Ipsum)");
       previewBtn.addEventListener("click", function () {
         withLoading(previewBtn, async function () {
           var slug = await ensureActiveTemplateSlug();
@@ -897,6 +1001,7 @@
 
     var renderBtn = $("tpl-render-btn");
     if (renderBtn) {
+      setButtonContent(renderBtn, "play", "Gerar B-roll Animado");
       renderBtn.addEventListener("click", function () {
         withLoading(renderBtn, async function () {
           var slug = await ensureActiveTemplateSlug();
@@ -1007,6 +1112,7 @@
   window.BrollTemplates = {
     load: loadTemplates,
     renderList: renderTemplateList,
+    fillFromHtmlFile: applyHtmlFile,
     getTemplates: function () { return templates.slice(); },
   };
   window.HtmlTemplates = window.BrollTemplates;

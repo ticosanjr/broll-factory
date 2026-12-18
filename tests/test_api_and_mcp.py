@@ -145,7 +145,8 @@ def test_health_and_root_ui(env: EnvTuple) -> None:
     assert "<html" in root.text.lower()
     assert "Aprovar" in root.text
     assert "Shift+D" in root.text
-    assert 'id="tags-input"' in root.text
+    assert 'id="queue"' in root.text
+    assert 'id="sidebar-collection-labels"' in root.text
     assert "/api/assets" in root.text
 
 

@@ -152,6 +152,86 @@
     ],
     chevron: [
       ["path", { d: "M9 6l6 6-6 6" }]
+    ],
+    paste: [
+      ["path", { d: "M9 4h6a1 1 0 0 1 1 1v2H8V5a1 1 0 0 1 1-1z" }],
+      ["rect", { x: 5, y: 7, width: 14, height: 14, rx: 2 }],
+      ["path", { d: "M9 12h6" }],
+      ["path", { d: "M9 16h4" }]
+    ],
+    sparkles: [
+      ["path", { d: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z" }],
+      ["path", { d: "M18.5 15.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z" }],
+      ["path", { d: "M5 16l.5 1.5L7 18l-1.5.5L5 20l-.5-1.5L3 18l1.5-.5z" }]
+    ],
+    eye: [
+      ["path", { d: "M2.5 12s3.4-6 9.5-6 9.5 6 9.5 6-3.4 6-9.5 6-9.5-6-9.5-6z" }],
+      ["circle", { cx: 12, cy: 12, r: 2.7 }]
+    ],
+    trash: [
+      ["path", { d: "M4 7h16" }],
+      ["path", { d: "M9 7V4h6v3" }],
+      ["path", { d: "M6 7l1 13h10l1-13" }],
+      ["path", { d: "M10 11v6" }],
+      ["path", { d: "M14 11v6" }]
+    ],
+    edit: [
+      ["path", { d: "M4 20h4l11-11-4-4L4 16z" }],
+      ["path", { d: "M13.5 6.5l4 4" }]
+    ],
+    rotate: [
+      ["path", { d: "M4 12a8 8 0 0 1 13.7-5.6L20 8" }],
+      ["path", { d: "M20 4v4h-4" }],
+      ["path", { d: "M20 12a8 8 0 0 1-13.7 5.6L4 16" }],
+      ["path", { d: "M4 20v-4h4" }]
+    ],
+    layers: [
+      ["path", { d: "M12 3l9 5-9 5-9-5z" }],
+      ["path", { d: "M3 12l9 5 9-5" }],
+      ["path", { d: "M3 16l9 5 9-5" }]
+    ],
+    frame: [
+      ["rect", { x: 3, y: 4, width: 18, height: 16, rx: 2 }],
+      ["path", { d: "M7 8h4v4H7z" }],
+      ["path", { d: "M13 12h4v4h-4z" }],
+      ["path", { d: "M7 16h3" }]
+    ],
+    wallpaper: [
+      ["rect", { x: 3, y: 4, width: 18, height: 16, rx: 2 }],
+      ["circle", { cx: 8, cy: 9, r: 1.4 }],
+      ["path", { d: "M4 17l5-4 3 2.4 2.5-2 5.5 4.6" }],
+      ["path", { d: "M4 8v8" }]
+    ],
+    filter: [
+      ["path", { d: "M4 5h16l-6 7v6l-4 2v-8z" }]
+    ],
+    plus: [
+      ["path", { d: "M12 5v14" }],
+      ["path", { d: "M5 12h14" }]
+    ],
+    check: [
+      ["path", { d: "M5 12.5l4.5 4.5L19 7.5" }]
+    ],
+    x: [
+      ["path", { d: "M6 6l12 12" }],
+      ["path", { d: "M18 6L6 18" }]
+    ],
+    search: [
+      ["circle", { cx: 11, cy: 11, r: 7 }],
+      ["path", { d: "M20 20l-4.2-4.2" }]
+    ],
+    external: [
+      ["path", { d: "M14 4h6v6" }],
+      ["path", { d: "M20 4l-9 9" }],
+      ["path", { d: "M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5" }]
+    ],
+    drag: [
+      ["circle", { cx: 8, cy: 6, r: 1 }],
+      ["circle", { cx: 16, cy: 6, r: 1 }],
+      ["circle", { cx: 8, cy: 12, r: 1 }],
+      ["circle", { cx: 16, cy: 12, r: 1 }],
+      ["circle", { cx: 8, cy: 18, r: 1 }],
+      ["circle", { cx: 16, cy: 18, r: 1 }]
     ]
   };
 

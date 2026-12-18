@@ -34,6 +34,7 @@ from broll_factory.db import (
     AssetRepository,
     DuplicateAssetError,
     HtmlTemplateRecord,
+    MediaType,
     normalize_tag,
 )
 from broll_factory.doctor import run_doctor
@@ -69,6 +70,7 @@ from broll_factory.pipeline.matcher import (
 from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.recipes import (
     list_all_recipes,
+    randomize_card_style,
     randomize_site_config,
     resolve_recipe,
 )
@@ -87,6 +89,7 @@ from broll_factory.render.styles_config import (
     CARD_STYLE_PRESETS,
     AspectPreset,
     CardStyleConfig,
+    EasingCurve,
 )
 from broll_factory.render.templates_manager import (
     inspect_any_template_schema,
@@ -654,6 +657,27 @@ def search_broll(
         repo_obj=context.repo,
         expected_media_type="video",
         include_sublabels=include_sublabels,
+    )
+
+
+def search_videos(
+    query: str,
+    tags: list[str] | None = None,
+    prefer_tags: list[str] | None = None,
+    labels: list[str] | None = None,
+    limit: int = 5,
+    exclude_ids: list[int] | None = None,
+    min_score: float = 0.0,
+) -> list[dict[str, object]]:
+    """Alias explícito de busca de B-rolls: sempre ``media_type='video'``."""
+    return search_broll(
+        query,
+        tags=tags,
+        prefer_tags=prefer_tags,
+        min_score=float(min_score),
+        limit=int(limit),
+        exclude_ids=exclude_ids,
+        labels=labels,
     )
 
 
@@ -1231,6 +1255,12 @@ def generate_broll_from_image(
     image_asset_id: int,
     motion: str = "zoom_in",
     duration_sec: float = 5.0,
+    animation_mode: Literal[
+        "ken_burns", "3d_orbit", "3d_tilt", "3d_zoom"
+    ] = "ken_burns",
+    wallpaper: dict[str, object] | WallpaperConfig | None = None,
+    alpha: bool = False,
+    easing: EasingCurve = "slow_fast_slow",
     extra_tags: list[str] | None = None,
     auto_approve: bool = False,
 ) -> dict[str, object]:
@@ -1246,6 +1276,16 @@ def generate_broll_from_image(
         )
     if float(duration_sec) <= 0:
         raise ValueError("duration_sec deve ser > 0")
+    if animation_mode not in ("ken_burns", "3d_orbit", "3d_tilt", "3d_zoom"):
+        raise ValueError(f"animation_mode inválido: {animation_mode!r}")
+    resolved_wallpaper: WallpaperConfig | None = None
+    if wallpaper is not None:
+        if isinstance(wallpaper, WallpaperConfig):
+            resolved_wallpaper = wallpaper
+        elif isinstance(wallpaper, Mapping):
+            resolved_wallpaper = WallpaperConfig.model_validate(dict(wallpaper))
+        else:
+            raise ValueError("wallpaper deve ser um objeto JSON ou WallpaperConfig")
     validated_extra = [normalize_tag(tag) for tag in (extra_tags or [])]
     inferred = infer_smart_tags(
         media_type="video",
@@ -1263,6 +1303,10 @@ def generate_broll_from_image(
         motion=cast(KenBurnsMotion, motion),
         duration_sec=float(duration_sec),
         encoder=context.settings.video_encoder,
+        animation_mode=animation_mode,
+        wallpaper=resolved_wallpaper,
+        alpha=bool(alpha),
+        easing=easing,
         extra_tags=merged_tags,
         auto_approve=bool(auto_approve),
     )
@@ -1313,6 +1357,22 @@ def list_labels() -> list[dict[str, object]]:
         label.model_dump(mode="json")
         for label in context.repo.list_labels()
     ]
+
+
+def list_related_tags(
+    media_type: MediaType,
+    current_tags: list[str] | None = None,
+    limit: int = 24,
+) -> list[dict[str, object]]:
+    """Lista tags correlatas na mesma classe de asset (nunca mistura classes)."""
+    if str(media_type) not in ("video", "image", "sfx", "music"):
+        raise ValueError(f"classe de mídia inválida: {media_type!r}")
+    context = _resolve_context()
+    return context.repo.list_related_tags(
+        media_type,
+        current_tags=tuple(current_tags or ()),
+        limit=int(limit),
+    )
 
 
 def create_label(
@@ -2055,44 +2115,26 @@ def preview_card_broll(
     }
 
 
-def generate_card_broll(
-    kind: CardKind,
-    payload: dict[str, object],
-    extra_tags: list[str] | None = None,
-    duration_sec: float = 5.0,
-    fps: int = 30,
-    style_preset: str | None = None,
-    aspect_preset: AspectPreset = "landscape_16_9",
-    auto_approve: bool = False,
-) -> dict[str, object]:
-    """Renderiza um card, registra no banco e retorna o asset."""
-    context = _resolve_context()
-    info = CARD_REGISTRY.get(kind)
-    if info is None:
-        raise ValueError(f"kind de card desconhecido: {kind!r}")
-    validated_tags = [normalize_tag(tag) for tag in (extra_tags or [])]
-    if float(duration_sec) <= 0:
-        raise ValueError("duration_sec deve ser > 0")
-    if int(fps) not in (24, 25, 30, 50, 60):
-        raise ValueError("fps deve ser um de (24, 25, 30, 50, 60)")
-    merged = _mcp_card_payload(payload, style_preset, context.repo)
+def _card_alpha_effective(kind: CardKind, merged: Mapping[str, object]) -> bool:
     alpha_effective = bool(merged.get("alpha"))
-    try:
-        validated = info.payload_model.model_validate(merged)
-    except Exception:
-        validated = None
-    if validated is not None:
-        alpha_effective = alpha_effective or bool(
-            getattr(validated, "alpha", False)
-        )
-        style = getattr(validated, "style", None)
-        if isinstance(style, CardStyleConfig):
-            alpha_effective = alpha_effective or bool(style.alpha)
-            if (
-                style.wallpaper is not None
-                and style.wallpaper.mode == "transparent"
-            ):
-                alpha_effective = True
+    info = CARD_REGISTRY.get(kind)
+    if info is not None:
+        try:
+            validated = info.payload_model.model_validate(merged)
+        except Exception:
+            validated = None
+        if validated is not None:
+            alpha_effective = alpha_effective or bool(
+                getattr(validated, "alpha", False)
+            )
+            style = getattr(validated, "style", None)
+            if isinstance(style, CardStyleConfig):
+                alpha_effective = alpha_effective or bool(style.alpha)
+                if (
+                    style.wallpaper is not None
+                    and style.wallpaper.mode == "transparent"
+                ):
+                    alpha_effective = True
     style_raw = merged.get("style")
     if isinstance(style_raw, dict):
         alpha_effective = alpha_effective or bool(style_raw.get("alpha"))
@@ -2102,6 +2144,30 @@ def generate_card_broll(
             and wallpaper_raw.get("mode") == "transparent"
         ):
             alpha_effective = True
+    return alpha_effective
+
+
+def _render_card_asset_record(
+    context: _Context,
+    kind: CardKind,
+    payload: dict[str, object],
+    *,
+    extra_tags: Sequence[str],
+    labels: Sequence[str] = (),
+    duration_sec: float = 5.0,
+    fps: int = 30,
+    aspect_preset: AspectPreset = "landscape_16_9",
+    auto_approve: bool = False,
+) -> AssetRecord:
+    info = CARD_REGISTRY.get(kind)
+    if info is None:
+        raise ValueError(f"kind de card desconhecido: {kind!r}")
+    if float(duration_sec) <= 0:
+        raise ValueError("duration_sec deve ser > 0")
+    if int(fps) not in (24, 25, 30, 50, 60):
+        raise ValueError("fps deve ser um de (24, 25, 30, 50, 60)")
+    validated_tags = [normalize_tag(tag) for tag in extra_tags]
+    alpha_effective = _card_alpha_effective(kind, payload)
     tmp_root = context.settings.tmp_dir or (context.settings.data_dir / "tmp")
     tmp_root.mkdir(parents=True, exist_ok=True)
     work_dir = Path(tempfile.mkdtemp(prefix="mcp-card-", dir=str(tmp_root)))
@@ -2114,7 +2180,7 @@ def generate_card_broll(
         temp_output = work_dir / f"card-{kind}{suffix}"
         render_card(
             kind,
-            merged,
+            payload,
             temp_output,
             RenderOptions(
                 duration_sec=float(duration_sec),
@@ -2133,14 +2199,106 @@ def generate_card_broll(
             stem_hint=f"card-{kind}",
             source_url=None,
             source_type=kind,
-            title=_mcp_card_title(merged, kind),
+            title=_mcp_card_title(payload, kind),
             tags=tags,
+            labels=list(labels),
         )
         if auto_approve and record.status != "approved":
             record = context.repo.set_status(record.id, "approved")
-        return _asset_to_dict(record)
+        return record
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def generate_card_broll(
+    kind: CardKind,
+    payload: dict[str, object],
+    extra_tags: list[str] | None = None,
+    duration_sec: float = 5.0,
+    fps: int = 30,
+    style_preset: str | None = None,
+    aspect_preset: AspectPreset = "landscape_16_9",
+    auto_approve: bool = False,
+) -> dict[str, object]:
+    """Renderiza um card, registra no banco e retorna o asset."""
+    context = _resolve_context()
+    merged = _mcp_card_payload(payload, style_preset, context.repo)
+    record = _render_card_asset_record(
+        context,
+        kind,
+        merged,
+        extra_tags=extra_tags or [],
+        duration_sec=float(duration_sec),
+        fps=int(fps),
+        aspect_preset=aspect_preset,
+        auto_approve=auto_approve,
+    )
+    return _asset_to_dict(record)
+
+
+def generate_card_variants(
+    kind: CardKind,
+    payload: dict[str, object],
+    count: int = 3,
+    style_presets: list[str] | None = None,
+    randomize: bool = True,
+    duration_sec: float = 5.0,
+    fps: int = 30,
+    aspect_preset: AspectPreset = "landscape_16_9",
+    extra_tags: list[str] | None = None,
+    labels: list[str] | None = None,
+    auto_approve: bool = False,
+) -> list[dict[str, object]]:
+    """Gera múltiplas variações de estilo de um card e retorna os assets."""
+    context = _resolve_context()
+    if kind not in CARD_REGISTRY:
+        raise ValueError(f"kind de card desconhecido: {kind!r}")
+    total = int(count)
+    if not (1 <= total <= 6):
+        raise ValueError("count deve estar entre 1 e 6")
+    if float(duration_sec) <= 0:
+        raise ValueError("duration_sec deve ser > 0")
+    if int(fps) not in (24, 25, 30, 50, 60):
+        raise ValueError("fps deve ser um de (24, 25, 30, 50, 60)")
+    resolved_presets = [
+        _resolve_card_preset(name, context.repo) for name in (style_presets or [])
+    ]
+    validated_tags = [normalize_tag(tag) for tag in (extra_tags or [])]
+    cleaned_labels = _clean_labels(labels)
+    used_styles: set[str] = set()
+    records: list[AssetRecord] = []
+    for index in range(total):
+        style: CardStyleConfig | None = None
+        if index < len(resolved_presets):
+            style = resolved_presets[index]
+        elif randomize:
+            offset = 0
+            while True:
+                candidate = randomize_card_style(seed=index + offset)
+                candidate_key = candidate.model_dump_json()
+                if candidate_key not in used_styles or offset >= 64:
+                    style = candidate
+                    break
+                offset += 1
+        elif resolved_presets:
+            style = resolved_presets[index % len(resolved_presets)]
+        merged = dict(payload)
+        if style is not None:
+            used_styles.add(style.model_dump_json())
+            merged["style"] = style.model_dump(mode="json")
+        record = _render_card_asset_record(
+            context,
+            kind,
+            merged,
+            extra_tags=validated_tags,
+            labels=cleaned_labels,
+            duration_sec=float(duration_sec),
+            fps=int(fps),
+            aspect_preset=aspect_preset,
+            auto_approve=auto_approve,
+        )
+        records.append(record)
+    return [_asset_to_dict(record) for record in records]
 
 
 def apply_wallpaper_to_broll(
@@ -2218,6 +2376,7 @@ def extract_news_brief_metadata(url: str) -> dict[str, object]:
 # puras acima (importadas pelos testes) seguem lançando exceções de domínio.
 for _tool_fn in (
     search_broll,
+    search_videos,
     search_broll_batch,
     match_script_brolls,
     suggest_assets_for_script,
@@ -2228,6 +2387,7 @@ for _tool_fn in (
     ingest_sfx,
     export_timeline_fcpxml,
     generate_card_broll,
+    generate_card_variants,
     apply_wallpaper_to_broll,
     extract_news_brief_metadata,
     search_music,
@@ -2237,6 +2397,7 @@ for _tool_fn in (
     generate_broll_from_image,
     extract_images_from_video,
     list_labels,
+    list_related_tags,
     create_label,
     assign_labels,
     copy_tags_between_assets,
@@ -2283,6 +2444,7 @@ __all__ = [
     "extract_news_brief_metadata",
     "generate_broll_from_image",
     "generate_card_broll",
+    "generate_card_variants",
     "get_library_stats",
     "group_urls",
     "health_check",
@@ -2298,6 +2460,7 @@ __all__ = [
     "list_html_templates",
     "list_labels",
     "list_recipes",
+    "list_related_tags",
     "mark_broll_used",
     "mark_music_used",
     "mark_sfx_used",
@@ -2315,6 +2478,7 @@ __all__ = [
     "search_images",
     "search_music",
     "search_sfx",
+    "search_videos",
     "settings",
     "sfx_pipeline",
     "suggest_assets_for_script",

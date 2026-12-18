@@ -1641,10 +1641,7 @@
       }
     });
     window.addEventListener("scroll", function () {
-      var popover = document.getElementById("help-popover");
-      if (popover && !popover.hidden && helpPopoverActiveTarget) {
-        positionHelpPopover(popover, helpPopoverActiveTarget);
-      }
+      hideHelpPopover();
     }, true);
 
     var existingPopover = ensureHelpPopover();
@@ -1759,19 +1756,322 @@
     return container;
   }
 
+  function parseDraggedAssetEvent(event) {
+    var transfer = event && event.dataTransfer;
+    if (!transfer || typeof transfer.getData !== "function") { return null; }
+    var raw = "";
+    try {
+      raw = transfer.getData("application/x-broll-asset") || transfer.getData("text/plain") || "";
+    } catch (e) { raw = ""; }
+    if (!raw) { return null; }
+    try {
+      var parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (e) { return null; }
+  }
+
+  function assignLabelToDraggedAsset(payload, slug, label) {
+    var assetId = Number(
+      payload && (payload.id != null ? payload.id : payload.asset_id)
+    );
+    if (!isFinite(assetId) || assetId <= 0) {
+      toast("Asset inválido no arrasto.", "warn");
+      return Promise.resolve(null);
+    }
+    var cleanSlug = String(slug || "").trim();
+    if (!cleanSlug) { return Promise.resolve(null); }
+    var labelName = label && label.name ? String(label.name) : cleanSlug;
+
+    function save(labels) {
+      var next = [];
+      (Array.isArray(labels) ? labels : []).forEach(function (item) {
+        var value = String(item || "").trim();
+        if (value && next.indexOf(value) === -1) { next.push(value); }
+      });
+      if (next.indexOf(cleanSlug) === -1) { next.push(cleanSlug); }
+      return apiFetch("/api/assets/" + encodeURIComponent(String(assetId)) + "/labels", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ labels: next })
+      }).then(function (response) {
+        return response.json();
+      }).then(function (updated) {
+        toast("Label " + labelName + " atribuída ao asset #" + assetId + ".", "success");
+        document.dispatchEvent(new CustomEvent("broll:asset-labels-updated", {
+          detail: { asset: updated, labelSlug: cleanSlug }
+        }));
+        return updated;
+      }).catch(function (error) {
+        toast(error && error.message ? error.message : String(error), "error");
+        return null;
+      });
+    }
+
+    if (Array.isArray(payload.labels)) { return save(payload.labels); }
+    var mediaType = payload && payload.media_type ? String(payload.media_type) : "";
+    var listPath = "/api/assets?limit=1000&offset=0";
+    if (mediaType && mediaType !== "template" && mediaType !== "html_template") {
+      listPath += "&media_type=" + encodeURIComponent(mediaType);
+    }
+    return apiFetch(listPath).then(function (response) {
+      return response.json();
+    }).then(function (rows) {
+      var found = null;
+      var list = Array.isArray(rows) ? rows : [];
+      for (var index = 0; index < list.length; index += 1) {
+        if (Number(list[index] && list[index].id) === assetId) {
+          found = list[index];
+          break;
+        }
+      }
+      return save(found && Array.isArray(found.labels) ? found.labels : []);
+    }).catch(function (error) {
+      toast(error && error.message ? error.message : String(error), "error");
+      return null;
+    });
+  }
+
+  function activateSidebarLabel(container, slug, label, button) {
+    var cleanSlug = String(slug || "").trim();
+    if (!cleanSlug) { return; }
+    var target = container && container.querySelectorAll
+      ? container
+      : document.getElementById("sidebar-collection-labels");
+    if (target) {
+      target.dataset.selectedSlug = cleanSlug;
+      target.querySelectorAll(".sidebar-sublink[data-label-slug]").forEach(function (node) {
+        var active = node.dataset.labelSlug === cleanSlug;
+        node.classList.toggle("active", active);
+        node.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    }
+    if (button) {
+      button.classList.add("active");
+      button.setAttribute("aria-pressed", "true");
+    }
+    var galleryTab = document.querySelector('[data-tab="gallery"]');
+    if (galleryTab) { galleryTab.click(); }
+    document.dispatchEvent(new CustomEvent("broll:label-select", {
+      detail: { slug: cleanSlug, label: label || null }
+    }));
+    var attempts = 0;
+    function selectGalleryLabel() {
+      var candidates = document.querySelectorAll(
+        "#gallery-label-tree [data-label-slug]"
+      );
+      for (var index = 0; index < candidates.length; index += 1) {
+        if (String(candidates[index].dataset.labelSlug || "") === cleanSlug) {
+          candidates[index].click();
+          return;
+        }
+      }
+      attempts += 1;
+      if (attempts <= 4) { setTimeout(selectGalleryLabel, 80); }
+    }
+    setTimeout(selectGalleryLabel, 0);
+  }
+
+  function renderSidebarLabelSublinks(container, labels, opts) {
+    var options = opts || {};
+    var target = typeof container === "string"
+      ? document.getElementById(container)
+      : container;
+    if (!target) { return null; }
+    target.replaceChildren();
+    var list = Array.isArray(labels) ? labels.slice() : [];
+    var selected = options.selectedSlug || options.selected || "";
+    if (Array.isArray(selected)) { selected = selected[0] || ""; }
+    selected = String(selected || "");
+
+    if (!list.length) {
+      var emptyBtn = el("button", "sidebar-sublink sidebar-sublink-empty", "+ Criar label");
+      emptyBtn.type = "button";
+      emptyBtn.setAttribute(
+        "data-tooltip",
+        "Crie uma Label ou Sublabel em Preferências & Taxonomia"
+      );
+      emptyBtn.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof options.onCreateLabel === "function") {
+          options.onCreateLabel();
+          return;
+        }
+        var prefsTab = document.querySelector('[data-tab="preferences"]');
+        if (prefsTab) { prefsTab.click(); }
+        var nameInput = document.getElementById("label-create-name");
+        if (nameInput) {
+          nameInput.focus();
+          if (typeof nameInput.scrollIntoView === "function") {
+            nameInput.scrollIntoView({ block: "center" });
+          }
+        }
+      });
+      target.appendChild(emptyBtn);
+      return target;
+    }
+
+    var bySlug = {};
+    var order = [];
+    list.forEach(function (item) {
+      if (!item || !item.slug) { return; }
+      var slug = String(item.slug);
+      if (bySlug[slug]) { return; }
+      bySlug[slug] = { label: item, children: [] };
+      order.push(slug);
+    });
+    var roots = [];
+    order.forEach(function (slug) {
+      var node = bySlug[slug];
+      var parent = node.label.parent_slug ? String(node.label.parent_slug) : "";
+      if (parent && bySlug[parent] && parent !== slug) {
+        bySlug[parent].children.push(node);
+      } else {
+        roots.push(node);
+      }
+    });
+    function sortNodes(nodes) {
+      nodes.sort(function (left, right) {
+        var leftName = String(left.label.name || left.label.slug || "");
+        var rightName = String(right.label.name || right.label.slug || "");
+        return leftName.localeCompare(rightName, "pt-BR", { sensitivity: "base" });
+      });
+      nodes.forEach(function (node) { sortNodes(node.children); });
+    }
+    sortNodes(roots);
+    if (!roots.length) { order.forEach(function (slug) { roots.push(bySlug[slug]); }); }
+
+    var visited = {};
+    function renderNode(node, depth) {
+      var label = node.label;
+      var slug = String(label.slug || "");
+      if (!slug || visited[slug]) { return; }
+      visited[slug] = true;
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "sidebar-sublink" + (slug === selected ? " active" : "");
+      button.dataset.labelSlug = slug;
+      button.dataset.depth = String(depth);
+      if (label.full_path) { button.dataset.fullPath = String(label.full_path); }
+      button.style.setProperty("--label-depth", String(depth));
+      var color = /^#[0-9a-fA-F]{6}$/.test(String(label.color || ""))
+        ? String(label.color)
+        : "#4f8cff";
+      button.style.setProperty("--label-color", color);
+      button.setAttribute("aria-pressed", slug === selected ? "true" : "false");
+      button.setAttribute(
+        "data-tooltip",
+        String(label.description || label.name || slug) +
+        " · clique para filtrar a Collection · arraste um card aqui para atribuir"
+      );
+      if (window.__BrollIcons && typeof window.__BrollIcons.svg === "function") {
+        button.appendChild(
+          window.__BrollIcons.svg(depth > 0 ? "sub_folder" : "folder", 14)
+        );
+      }
+      var dot = el("span", "label-dot");
+      dot.style.background = color;
+      button.appendChild(dot);
+      button.appendChild(el("span", "sidebar-sublink-name", String(label.name || slug)));
+      button.appendChild(
+        el("span", "label-tree-count", String(Number(label.asset_count || 0)))
+      );
+      button.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (typeof options.onSelect === "function") {
+          options.onSelect(slug, label, button);
+          return;
+        }
+        activateSidebarLabel(target, slug, label, button);
+      });
+      button.addEventListener("dragover", function (event) {
+        event.preventDefault();
+        if (event.dataTransfer) {
+          try { event.dataTransfer.dropEffect = "copy"; } catch (e) { /* opcional */ }
+        }
+        button.classList.add("drop-target-active");
+      });
+      button.addEventListener("dragenter", function (event) {
+        event.preventDefault();
+        button.classList.add("drop-target-active");
+      });
+      button.addEventListener("dragleave", function (event) {
+        if (!event.relatedTarget || !button.contains(event.relatedTarget)) {
+          button.classList.remove("drop-target-active");
+        }
+      });
+      button.addEventListener("drop", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        button.classList.remove("drop-target-active");
+        var payload = parseDraggedAssetEvent(event);
+        if (!payload) { return; }
+        if (typeof options.onDropLabel === "function") {
+          options.onDropLabel(payload, slug, label);
+          return;
+        }
+        assignLabelToDraggedAsset(payload, slug, label);
+      });
+      target.appendChild(button);
+      node.children.forEach(function (child) {
+        renderNode(child, depth + 1);
+      });
+    }
+    roots.forEach(function (root) { renderNode(root, 0); });
+    order.forEach(function (slug) {
+      if (!visited[slug]) { renderNode(bySlug[slug], 0); }
+    });
+    return target;
+  }
+
+  function initSidebarCollectionLabels() {
+    var container = document.getElementById("sidebar-collection-labels");
+    if (!container) { return Promise.resolve([]); }
+    return loadLabels(true).then(function (labels) {
+      renderSidebarLabelSublinks(container, labels, {});
+      return labels;
+    }).catch(function () {
+      renderSidebarLabelSublinks(container, [], {});
+      return [];
+    });
+  }
+
   function createQuickTagPanel(mediaType, currentTags, onToggle) {
     var mt = String(mediaType || "video");
     var tags = Array.isArray(currentTags) ? currentTags.map(String) : [];
-    var activeCategory = "all";
-    var catalog = [];
+    var activeCategory = "related";
+    var allCatalog = [];
+    var relatedCatalog = [];
     var revision = 0;
     var panel = el("div", "tag-quick-panel");
+    var toolbar = el("div", "tag-quick-toolbar");
+    var searchInput = document.createElement("input");
+    searchInput.type = "search";
+    searchInput.className = "tag-quick-search";
+    searchInput.placeholder = "Filtrar tags...";
+    searchInput.setAttribute("aria-label", "Filtrar tags");
+    searchInput.setAttribute("data-tooltip", "Busca instantânea nas tags deste painel");
     var filtersBox = el("div", "tag-quick-filters");
     var optionsBox = el("div", "tag-quick-options");
     var statusEl = el("div", "muted", "Carregando tags...");
-    panel.appendChild(filtersBox);
+    toolbar.appendChild(searchInput);
+    toolbar.appendChild(filtersBox);
+    panel.appendChild(toolbar);
     panel.appendChild(optionsBox);
     panel.appendChild(statusEl);
+
+    var FILTER_DEFS = [
+      { key: "related", label: "Correlatas" },
+      { key: "all", label: "Todas" },
+      { key: "ent", label: "Entidades" },
+      { key: "tema", label: "Temas" },
+      { key: "src", label: "Origem" },
+      { key: "tecnicas", label: "Técnicas" }
+    ];
+    var TECNICAS_PREFIXES = [
+      "tipo", "uso", "fmt", "orient", "img", "vid", "sfx", "music", "mood"
+    ];
 
     function tagPrefix(tag) {
       var text = String(tag || "");
@@ -1779,38 +2079,78 @@
       return index > 0 ? text.slice(0, index) : "outros";
     }
 
+    function activeCatalog() {
+      return activeCategory === "related" ? relatedCatalog : allCatalog;
+    }
+
+    function categoryMatches(item) {
+      var prefix = tagPrefix(item && item.tag);
+      if (activeCategory === "related" || activeCategory === "all") { return true; }
+      if (activeCategory === "tecnicas") {
+        return TECNICAS_PREFIXES.indexOf(prefix) !== -1;
+      }
+      return prefix === activeCategory;
+    }
+
+    function fetchRelated(force) {
+      var params = new URLSearchParams();
+      params.set("media_type", mt);
+      params.set("limit", "40");
+      tags.forEach(function (tag) {
+        var value = String(tag || "").trim();
+        if (value) { params.append("tags", value); }
+      });
+      return apiFetch("/api/tags/related?" + params.toString())
+        .then(function (response) { return response.json(); })
+        .then(function (rows) {
+          relatedCatalog = normalizeTagCatalog(rows);
+          return relatedCatalog;
+        })
+        .catch(function () {
+          if (!force && relatedCatalog.length) { return relatedCatalog; }
+          relatedCatalog = allCatalog.slice();
+          return relatedCatalog;
+        });
+    }
+
     function render() {
       filtersBox.replaceChildren();
-      filtersBox.hidden = false;
-      var categories = ["all"];
-      catalog.forEach(function (item) {
-        var prefix = tagPrefix(item.tag);
-        if (categories.indexOf(prefix) === -1) { categories.push(prefix); }
-      });
-      if (categories.length <= 2) {
-        filtersBox.hidden = true;
-      } else {
-        categories.forEach(function (category) {
-          var filterBtn = document.createElement("button");
-          filterBtn.type = "button";
-          filterBtn.className = "tag-quick-filter" + (category === activeCategory ? " active" : "");
-          filterBtn.textContent = category === "all" ? "Todos" : category;
-          filterBtn.dataset.category = category;
-          filterBtn.addEventListener("click", function (event) {
-            event.preventDefault();
-            event.stopPropagation();
-            activeCategory = category;
-            render();
-          });
-          filtersBox.appendChild(filterBtn);
+      FILTER_DEFS.forEach(function (def) {
+        var filterBtn = document.createElement("button");
+        filterBtn.type = "button";
+        filterBtn.className = "tag-quick-filter" +
+          (def.key === activeCategory ? " active" : "");
+        filterBtn.textContent = def.label;
+        filterBtn.dataset.category = def.key;
+        filterBtn.setAttribute(
+          "data-tooltip",
+          "Filtro de tags: " + def.label
+        );
+        filterBtn.addEventListener("click", function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+          activeCategory = def.key;
+          render();
         });
-      }
-      optionsBox.replaceChildren();
-      var visible = catalog.filter(function (item) {
-        return activeCategory === "all" || tagPrefix(item.tag) === activeCategory;
+        filtersBox.appendChild(filterBtn);
       });
+      optionsBox.replaceChildren();
+      var query = String(searchInput.value || "").trim().toLowerCase();
+      var visible = activeCatalog().filter(function (item) {
+        if (!categoryMatches(item)) { return false; }
+        if (query && String(item.tag || "").toLowerCase().indexOf(query) === -1) {
+          return false;
+        }
+        return true;
+      }).slice(0, 40);
       if (!visible.length) {
-        optionsBox.appendChild(el("span", "muted", "Nenhuma tag disponível para este tipo."));
+        optionsBox.appendChild(el(
+          "span",
+          "muted",
+          activeCategory === "related"
+            ? "Nenhuma tag correlata para esta classe."
+            : "Nenhuma tag disponível para este filtro."
+        ));
         return;
       }
       visible.forEach(function (item) {
@@ -1875,29 +2215,37 @@
     }
 
     function refresh(force) {
-      return loadTags(mt, force === true)
-        .then(function (rows) {
-          catalog = normalizeTagCatalog(rows);
+      statusEl.textContent = "Carregando tags...";
+      var allPromise = loadTags(mt, force === true)
+        .then(function (rows) { return normalizeTagCatalog(rows); })
+        .catch(function () { return allCatalog.slice(); });
+      var relatedPromise = fetchRelated(force === true);
+      return Promise.all([allPromise, relatedPromise])
+        .then(function (results) {
+          allCatalog = results[0];
+          relatedCatalog = results[1];
           statusEl.textContent = "";
           render();
-          return catalog.slice();
+          return activeCatalog().slice();
         })
         .catch(function () {
-          catalog = [];
           statusEl.textContent = "Não foi possível carregar as tags.";
           render();
           return [];
         });
     }
 
+    searchInput.addEventListener("input", function () { render(); });
     panel.setCurrentTags = function (nextTags) {
       tags = Array.isArray(nextTags) ? nextTags.map(String) : [];
       render();
     };
     panel.getTags = function () { return tags.slice(); };
+    panel.getFilter = function () { return activeCategory; };
     panel.refresh = function (force) { return refresh(force); };
     panel.tagQuickPanel = {
       getTags: panel.getTags,
+      getFilter: panel.getFilter,
       setCurrentTags: panel.setCurrentTags,
       refresh: panel.refresh
     };
@@ -1907,10 +2255,15 @@
     return panel;
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", bindHelpPopovers);
-  } else {
+  function bootUIHelpers() {
     bindHelpPopovers();
+    initSidebarCollectionLabels();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootUIHelpers);
+  } else {
+    bootUIHelpers();
   }
 
   /* Paleta de comandos (Ctrl+K) */
@@ -1961,7 +2314,7 @@
       { label: "Ir para Collection", keywords: "collection galeria assets aprovados", run: function () { cmdActivateTab("gallery"); } },
       { label: "Ir para Ingestão & Criação", keywords: "ingestao urls upload", run: function () { cmdActivateTab("ingest"); } },
       { label: "Ir para Entidades & YouTube", keywords: "entidades youtube descobrir", run: function () { cmdActivateTab("entities"); } },
-      { label: "Ir para Roteiro & FCPXML", keywords: "roteiro script srt fcpxml", run: function () { cmdActivateTab("script"); } },
+      { label: "Ir para Roteiro & Sugestões (Kdenlive/MCP)", keywords: "roteiro script srt kdenlive mcp", run: function () { cmdActivateTab("script"); } },
       { label: "Ir para Diagnóstico & Sistema", keywords: "diagnostico sistema doctor manutencao", run: function () { cmdActivateTab("system"); } },
       { label: "Abrir Estúdio de Cards", keywords: "studio cards criar card manual", run: function () { cmdOpenStudioKind("stat"); } },
       { label: "Organizar links por tipo", keywords: "organizar links tipo agrupar urls", run: function () { cmdActivateTab("ingest"); cmdActivateSubtab("urls"); cmdClickById("ingest-group-btn"); } },
@@ -2080,6 +2433,7 @@
     createGenerateBrollButton: createGenerateBrollButton,
     bindHelpPopovers: bindHelpPopovers,
     renderLabelTree: renderLabelTree,
+    renderSidebarLabelSublinks: renderSidebarLabelSublinks,
     createQuickTagPanel: createQuickTagPanel,
     CmdPalette: {
       open: cmdPaletteOpen,

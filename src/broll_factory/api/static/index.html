@@ -1,8 +1,8 @@
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-<!-- broll-factory WebUI v0.13.3 (design studio, 7 áreas, ícones SVG offline) -->
-<!-- Histórico de versões da UI: v0.11, v0.12, v0.13.0, v0.13.1, v0.13.2, v0.13.3 -->
+<!-- broll-factory WebUI v0.14.0 (design studio, 7 áreas, ícones SVG offline) -->
+<!-- Histórico de versões da UI: v0.11, v0.12, v0.13.0, v0.13.1, v0.13.2, v0.13.3, v0.14.0 -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>broll-factory — Biblioteca de B-rolls & SFX</title>
@@ -15,7 +15,7 @@
     <div class="brand">
       <img src="/static/favicon.svg" class="brand-icon" alt="">
       <span class="brand-word">broll-factory</span>
-      <span class="brand-version">v0.13.3</span>
+      <span class="brand-version">v0.14.0</span>
     </div>
     <div class="status-line">
       <span id="api-status-dot" data-tooltip="Saúde da conexão com a API local (atualizado pela UI)"></span>
@@ -35,6 +35,7 @@
         <svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="7" height="7" rx="1"></rect><rect x="14" y="4" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect></svg>
         <span class="tab-label">Collection</span>
       </button>
+      <div id="sidebar-collection-labels" class="sidebar-sublinks" aria-label="Sublinks de Labels e Sublabels"></div>
       <button type="button" class="tab-btn" data-tab="ingest" data-tooltip="Criação &amp; Ingestão: ingira URLs em lote, envie arquivos locais ou crie cards">
         <svg class="ui-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"></path><path d="M7 10l5 5 5-5"></path><path d="M4 20h16"></path></svg>
         <span class="tab-label">Criação &amp; Ingestão</span>
@@ -74,68 +75,34 @@
           <h2 data-tooltip="Área de Curadoria: revise os assets recém-ingressados e decida o que entra na Collection">Curadoria</h2>
           <button type="button" class="help-tip" data-help="Curadoria: aqui ficam os itens pendentes (inbox). Use A para aprovar, D para rejeitar, Shift+D para rejeitar e apagar os arquivos, J/K para navegar e T para editar tags. Itens aprovados seguem para a Collection." aria-label="Ajuda">?</button>
         </div>
-        <p>Revise o que acabou de entrar: aprove ou rejeite com <kbd>A</kbd>/<kbd>D</kbd>, navegue com <kbd>J</kbd>/<kbd>K</kbd> e ajuste as tags no inspetor ao lado.</p>
+        <p>Revise o que acabou de entrar em cards grandes de largura total: aprove ou rejeite com <kbd>A</kbd>/<kbd>D</kbd>, navegue com <kbd>J</kbd>/<kbd>K</kbd> e arraste cards para Labels/Sublabels na sidebar.</p>
       </div>
-      <div class="inbox-split">
-        <div class="inbox-main">
-          <div class="row" role="group" aria-label="Tipo de mídia do inbox">
-            <button type="button" class="mode-btn" data-media-type="video" data-tooltip="Fila de vídeos recém-ingresados">Vídeos</button>
-            <button type="button" class="mode-btn secondary" data-media-type="image" data-tooltip="Imagens recém-enviadas aguardando curadoria">Imagens</button>
-            <button type="button" class="mode-btn secondary" data-media-type="sfx" data-tooltip="Efeitos sonoros curtos (one-shots) no inbox">Efeitos Sonoros (SFX)</button>
-            <button type="button" class="mode-btn secondary" data-media-type="music" data-tooltip="Músicas de fundo (BGM) no inbox">Músicas (BGM)</button>
-          </div>
-          <div class="row" data-endpoint="/api/assets/batch-status">
-            <label class="check"><input type="checkbox" id="select-all-assets" class="batch-select-all" data-tooltip="Ajuste o campo select-all-assets"> Selecionar todos</label>
-            <span id="inbox-selected-count" class="muted">0 selecionado(s)</span>
-            <button type="button" id="batch-approve-btn" data-endpoint="/api/assets/batch-status" data-tooltip="Aprova em lote todos os itens marcados">Aprovar Selecionados</button>
-            <button type="button" id="batch-reject-btn" class="danger" data-endpoint="/api/assets/batch-status" data-tooltip="Rejeita em lote os itens marcados (sem apagar os arquivos)">Rejeitar Selecionados</button>
-            <button type="button" id="batch-delete-btn" class="danger secondary" data-tooltip="Rejeita e apaga mídia e thumbnail dos itens marcados (pede confirmação)">Rejeitar e Apagar Selecionados</button>
-          </div>
-          <div id="queue-label" class="muted">Fila do inbox</div>
-          <div class="spacer"></div>
-          <div id="queue"></div>
+      <div class="inbox-toolbar surface">
+        <div class="row" role="group" aria-label="Tipo de mídia da Curadoria">
+          <button type="button" class="mode-btn" data-media-type="video" data-tooltip="Fila de vídeos recém-ingressados"><span data-icon="video" data-icon-size="16"></span>Vídeos</button>
+          <button type="button" class="mode-btn secondary" data-media-type="image" data-tooltip="Imagens recém-enviadas aguardando curadoria"><span data-icon="image" data-icon-size="16"></span>Imagens</button>
+          <button type="button" class="mode-btn secondary" data-media-type="sfx" data-tooltip="Efeitos sonoros curtos (one-shots) na Curadoria"><span data-icon="sfx" data-icon-size="16"></span>Efeitos Sonoros (SFX)</button>
+          <button type="button" class="mode-btn secondary" data-media-type="music" data-tooltip="Músicas de fundo (BGM) na Curadoria"><span data-icon="music" data-icon-size="16"></span>Músicas (BGM)</button>
         </div>
-        <aside class="inbox-inspector" aria-label="Inspetor do item ativo">
-          <h3 data-tooltip="Ajuda sobre Item ativo">Item ativo</h3>
-          <p id="inspector-title">Nenhum item selecionado</p>
-          <div id="inspector-meta" class="muted">Passe o mouse ou use J/K para trocar de item.</div>
-          <div id="inspector-chips" class="chips"></div>
-          <h3 data-tooltip="Ajuda sobre Editar tags do item ativo">Editar tags do item ativo</h3>
-          <div class="prefixes">
-            <span class="prefix-group-label">Entidade</span>
-            <button type="button" class="secondary prefix-btn" data-prefix="ent:" data-tooltip="Quem aparece: ent:nome-da-pessoa (ex.: ent:sam-altman)">ent:</button>
-            <span class="prefix-group-label">Tipo</span>
-            <button type="button" class="secondary prefix-btn" data-prefix="tipo:" data-tooltip="Formato do asset: tipo:footage, tipo:tweet, tipo:sfx...">tipo:</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="tema:" data-tooltip="Tema/assunto do clipe: tema:tech, tema:esporte...">tema:</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="uso:" data-tooltip="Como o clipe é usado na edição: uso:fullscreen, uso:bgm...">uso:</button>
-            <span class="prefix-group-label">SFX</span>
-            <button type="button" class="secondary prefix-btn" data-prefix="sfx:" data-tooltip="Categoria do efeito sonoro">sfx:</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="sfx:whoosh" data-tooltip="Executa a ação: sfx:whoosh">sfx:whoosh</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="sfx:pop" data-tooltip="Executa a ação: sfx:pop">sfx:pop</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="sfx:click" data-tooltip="Executa a ação: sfx:click">sfx:click</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="sfx:impact" data-tooltip="Executa a ação: sfx:impact">sfx:impact</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="sfx:riser" data-tooltip="Executa a ação: sfx:riser">sfx:riser</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="sfx:glitch" data-tooltip="Executa a ação: sfx:glitch">sfx:glitch</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="sfx:typing" data-tooltip="Executa a ação: sfx:typing">sfx:typing</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="sfx:notification" data-tooltip="Executa a ação: sfx:notification">sfx:notification</button>
-            <span class="prefix-group-label">Música/Mood</span>
-            <button type="button" class="secondary prefix-btn" data-prefix="music:" data-tooltip="Gênero/estilo da trilha: music:tech, music:lo-fi...">music:</button>
-            <button type="button" class="secondary prefix-btn" data-prefix="mood:" data-tooltip="Clima da trilha: mood:calm, mood:tense, mood:epic...">mood:</button>
-          </div>
-          <label class="field-label" for="tags-input">Tags (formato prefixo:slug, separadas por vírgula)
-            <input type="text" id="tags-input" placeholder="ent:exemplo, tipo:footage" data-tooltip="Taxonomia obrigatória: ent:, tipo:, tema:, uso:, sfx:, music: ou mood: seguidos de slug">
-          </label>
-          <div id="tags-error" class="field-error" role="alert"></div>
-          <button type="button" id="tags-save" data-tooltip="Salva as tags do item ativo no banco">Salvar tags</button>
-        </aside>
+        <div class="row icon-toolbar" data-endpoint="/api/assets/batch-status">
+          <label class="check"><input type="checkbox" id="select-all-assets" class="batch-select-all" data-tooltip="Seleciona todos os cards visíveis na fila da Curadoria"> Selecionar todos</label>
+          <span id="inbox-selected-count" class="muted">0 selecionado(s)</span>
+          <button type="button" id="batch-approve-btn" data-endpoint="/api/assets/batch-status" data-tooltip="Aprova em lote todos os itens marcados"><span data-icon="approve" data-icon-size="16"></span>Aprovar Selecionados</button>
+          <button type="button" id="batch-reject-btn" class="danger secondary" data-endpoint="/api/assets/batch-status" data-tooltip="Rejeita em lote os itens marcados (sem apagar os arquivos)"><span data-icon="reject" data-icon-size="16"></span>Rejeitar Selecionados</button>
+          <button type="button" id="batch-delete-btn" class="danger secondary" data-tooltip="Rejeita e apaga mídia e thumbnail dos itens marcados (pede confirmação)"><span data-icon="trash" data-icon-size="16"></span>Rejeitar e Apagar Selecionados</button>
+          <button type="button" class="help-tip" data-help="Curadoria: cards em largura total e ícones por classe. Arraste um card para uma Label/Sublabel na sidebar ou para outro card da mesma classe para copiar tags. Use A/D, J/K e ? para ajuda." aria-label="Ajuda">?</button>
+        </div>
       </div>
+      <div id="queue-label" class="muted">Fila da Curadoria</div>
+      <div class="spacer"></div>
+      <div id="queue"></div>
     </section>
 
     <section id="tab-gallery" class="tab-panel">
       <div class="page-header">
         <div class="page-header-title">
           <h2 data-tooltip="Collection: somente assets aprovados, com busca livre, abas por classe e Labels/Sublabels">Collection</h2>
-          <button type="button" class="help-tip" data-help="Collection: reúne apenas assets aprovados. Use a busca livre, troque entre as abas de classe (Vídeos, Imagens, Efeitos, Músicas) e organize por Labels e Sublabels hierárquicas. Administração de tags e labels fica em Preferências &amp; Taxonomia." aria-label="Ajuda">?</button>
+          <button type="button" class="help-tip" data-help="Collection: reúne apenas assets aprovados. Use a busca livre, troque entre as 5 abas de classe (Vídeos, Imagens, Efeitos, Músicas e Templates &amp; Overlays HTML) e organize por Labels e Sublabels hierárquicas pelos sublinks da sidebar. Administração de tags e labels fica em Preferências &amp; Taxonomia." aria-label="Ajuda">?</button>
         </div>
         <p>Somente recursos aprovados para produção: busque livremente no topo, separe por tipo de recurso e organize com Labels (pastas) e Sublabels.</p>
       </div>
@@ -152,11 +119,12 @@
       </div>
       <div class="surface">
         <div class="gallery-type-tabs" role="tablist" aria-label="Tipo de recurso na Collection">
-          <button type="button" class="gallery-type-tab active" data-gallery-type="" data-tooltip="Mostra todos os recursos aprovados">Todos</button>
-          <button type="button" class="gallery-type-tab" data-gallery-type="video" data-tooltip="Vídeos aprovados">Vídeos</button>
-          <button type="button" class="gallery-type-tab" data-gallery-type="image" data-tooltip="Imagens aprovadas (recursos estáticos e fontes de B-roll)">Imagens</button>
-          <button type="button" class="gallery-type-tab" data-gallery-type="sfx" data-tooltip="Efeitos sonoros aprovados">Efeitos (SFX)</button>
-          <button type="button" class="gallery-type-tab" data-gallery-type="music" data-tooltip="Músicas de fundo aprovadas">Músicas (BGM)</button>
+          <button type="button" class="gallery-type-tab active" data-gallery-type="" data-tooltip="Mostra todos os recursos aprovados"><span data-icon="collection" data-icon-size="16"></span>Todos</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="video" data-tooltip="Vídeos aprovados"><span data-icon="video" data-icon-size="16"></span>Vídeos</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="image" data-tooltip="Imagens aprovadas (recursos estáticos e fontes de B-roll)"><span data-icon="image" data-icon-size="16"></span>Imagens</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="sfx" data-tooltip="Efeitos sonoros aprovados"><span data-icon="sfx" data-icon-size="16"></span>Efeitos (SFX)</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="music" data-tooltip="Músicas de fundo aprovadas"><span data-icon="music" data-icon-size="16"></span>Músicas (BGM)</button>
+          <button type="button" class="gallery-type-tab" data-gallery-type="template" data-tooltip="Templates &amp; Overlays HTML aprovados com preview inline"><span data-icon="template" data-icon-size="16"></span>Templates &amp; Overlays HTML</button>
         </div>
         <div class="row label-bar-row">
           <span class="muted">Labels (Pastas):</span>
@@ -172,6 +140,7 @@
               <option value="image">Imagens</option>
               <option value="sfx">SFX</option>
               <option value="music">Músicas (BGM)</option>
+              <option value="template">Templates &amp; Overlays HTML</option>
             </select>
           </label>
           <label class="field-label" for="gallery-orientation">Orientação
@@ -227,10 +196,10 @@
         <p>Três caminhos para alimentar a biblioteca: URLs em lote, arquivos locais (arraste e solte) ou cards criados no Estúdio.</p>
       </div>
       <nav class="subtabs" aria-label="Sub-abas de ingestão">
-        <button type="button" class="subtab-btn active" data-subtab="urls" data-tooltip="Ingere várias URLs em uma fila com progresso">URLs em Lote</button>
-        <button type="button" class="subtab-btn" data-subtab="upload" data-tooltip="Envia arquivos locais por upload ou arraste e solte">Upload Local</button>
-        <button type="button" class="subtab-btn" data-subtab="studio" data-tooltip="Cria cards de Tweet, Manchete ou Citação com preview">Estúdio de Cards</button>
-        <button type="button" class="subtab-btn" data-subtab="templates" data-tooltip="Gerencia templates HTML como assets, com preview Lorem Ipsum e geração de B-roll animado">Templates HTML</button>
+        <button type="button" class="subtab-btn active" data-subtab="urls" data-tooltip="Ingere várias URLs em uma fila com progresso"><span data-icon="link" data-icon-size="16"></span>URLs em Lote</button>
+        <button type="button" class="subtab-btn" data-subtab="upload" data-tooltip="Envia arquivos locais por upload ou arraste e solte"><span data-icon="upload" data-icon-size="16"></span>Upload Local</button>
+        <button type="button" class="subtab-btn" data-subtab="studio" data-tooltip="Cria cards de Tweet, Manchete ou Citação com preview"><span data-icon="sparkles" data-icon-size="16"></span>Estúdio de Cards</button>
+        <button type="button" class="subtab-btn" data-subtab="templates" data-tooltip="Gerencia templates HTML como assets, com preview Lorem Ipsum e geração de B-roll animado"><span data-icon="frame" data-icon-size="16"></span>Templates HTML</button>
       </nav>
 
       <div id="subtab-urls" class="subtab-panel active">
@@ -270,7 +239,9 @@
             <span class="muted">Labels (Pastas) do lote:</span>
             <div id="ingest-labels-picker" class="label-picker-wrap"></div>
           </div>
-          <div class="surface" aria-label="Opções de Sites e Vídeos">
+          <details class="surface accordion advanced-accordion" aria-label="Ajustes avançados de Sites e Vídeos" open>
+            <summary data-tooltip="Ajustes avançados de câmera, scroll, zoom, viewport, wallpaper e efeitos"><span data-icon="filter" data-icon-size="16"></span>Ajustes avançados de Sites &amp; Vídeos</summary>
+            <div class="advanced-section-body">
             <h4 style="margin-top:0" data-tooltip="Ajuda sobre Opções de Sites &amp; Vídeos">Opções de Sites &amp; Vídeos</h4>
             <div class="row">
               <span class="badge web-session-badge" id="web-session-badge" data-tooltip="Status da sessão web salva (perfil/CDP/storage_state) usada em sites com login ou Cloudflare">sessão web: verificando…</span>
@@ -470,13 +441,14 @@
                 </select>
               </label>
             </div>
-          </div>
+            </div>
+          </details>
           <div class="row">
-            <button type="button" id="ingest-group-btn" class="secondary" data-tooltip="Analisa os links por tipo, prevê criação/reúso/duplicados e permite escolher a receita individual de cada link sem baixar nada">Analisar &amp; Pré-visualizar Links</button>
+            <button type="button" id="ingest-group-btn" class="secondary" data-tooltip="Analisa os links por tipo, prevê criação/reúso/duplicados e permite escolher a receita individual de cada link sem baixar nada"><span data-icon="search" data-icon-size="16"></span>Analisar &amp; Pré-visualizar Links</button>
           </div>
           <p class="muted">Regra de páginas: por passagem (#:~:text=) é o padrão (cada trecho distinto gera 1 B-roll e links repetidos com a mesma âncora são reutilizados); por página única ignora âncoras e gera 1 B-roll por página.</p>
           <div id="ingest-groups" aria-live="polite"></div>
-          <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest" data-tooltip="Enfileira a ingestão em segundo plano e mostra o progresso">Ingerir em lote</button>
+          <button type="button" id="ingest-btn" data-endpoint="/api/jobs/ingest" data-tooltip="Enfileira a ingestão em segundo plano e mostra o progresso"><span data-icon="play" data-icon-size="16"></span>Ingerir em lote</button>
           <div id="job-progress-wrap" style="display:none">
             <div id="job-progress-bar"></div>
           </div>
@@ -493,6 +465,7 @@
         <div class="surface">
           <h3 data-tooltip="Ajuda sobre Upload Local">Upload Local</h3>
           <div id="upload-dropzone" class="dropzone" data-tooltip="Arraste arquivos para cá ou clique para escolher">
+            <span data-icon="upload" data-icon-size="26"></span><br>
             Arraste arquivos aqui ou clique para selecionar
           </div>
           <input type="file" id="upload-file" multiple data-tooltip="Ajuste o campo upload-file">
@@ -1054,7 +1027,7 @@
               <input type="number" id="discover-max-sec" value="7200" min="0" data-tooltip="Ajuste o campo discover-max-sec">
             </label>
           </div>
-          <button type="button" id="discover-btn" data-tooltip="Busca vídeos do YouTube sem baixar nada">Descobrir vídeos</button>
+          <button type="button" id="discover-btn" data-tooltip="Busca vídeos do YouTube sem baixar nada"><span data-icon="search" data-icon-size="16"></span>Descobrir vídeos</button>
           <div id="discover-results"></div>
         </div>
         <div class="surface">
@@ -1080,7 +1053,7 @@
             </label>
             <label class="check"><input type="checkbox" id="slice-approve" data-tooltip="Ajuste o campo slice-approve"> Aprovar clipes</label>
           </div>
-          <button type="button" id="slice-submit-btn" data-endpoint="/api/jobs/slice-entity" data-tooltip="Fatia o vídeo em segundo plano e mostra o progresso">Fatiar Entidade</button>
+          <button type="button" id="slice-submit-btn" data-endpoint="/api/jobs/slice-entity" data-tooltip="Fatia o vídeo em segundo plano e mostra o progresso"><span data-icon="layers" data-icon-size="16"></span>Fatiar Entidade</button>
           <div id="slice-progress-wrap" class="progress-wrap" style="display:none">
             <div id="slice-progress-bar" class="progress-bar"></div>
           </div>
@@ -1096,6 +1069,9 @@
           <button type="button" class="help-tip" data-help="Roteiro &amp; Sugestões: cole um roteiro em texto livre ou SRT, gere sugestões separadas por classe (Vídeos, Imagens, SFX, Músicas) e copie caminhos para Kdenlive ou JSON para MCP/API." aria-label="Ajuda">?</button>
         </div>
         <p>Cole o roteiro (texto livre ou SRT), gere sugestões multi-asset separadas por classe e leve para o Kdenlive ou para o fluxo MCP/API.</p>
+      </div>
+      <div id="script-explainer" class="surface script-explainer" role="note" data-tooltip="Resumo de uso do Roteiro &amp; Sugestões no Kdenlive e via MCP/API">
+        <strong>Como usar no Kdenlive e via MCP/API:</strong> cole o roteiro em texto livre (uma cena por linha) ou SRT, clique em <strong>Planejar B-rolls</strong> para descobrir múltiplos candidatos aprovados de vídeo, imagem, SFX e música por trecho, copie o caminho de cada sugestão para a timeline do <strong>Kdenlive</strong> e use <strong>Copiar JSON (MCP/API)</strong> ou <strong>Baixar JSON</strong> para integrar com agentes MCP e automações locais.
       </div>
       <div class="two-col">
         <div class="surface">

@@ -223,10 +223,12 @@ def test_ui_v7_e2e_journey(tmp_path: Path) -> None:
             )
             assert dom_state == {"connected": True, "checked": True}
 
-            # Inspetor fixo: salvar tag e remover via chip contra a API real.
-            assert page.locator("#tags-input").is_visible()
-            page.locator("#tags-input").fill("ent:teste")
-            page.locator("#tags-save").click()
+            # Editor inline do card: salvar tag e remover via chip contra a API real.
+            active_card = page.locator(f'.card[data-asset-id="{second}"]')
+            tag_input = active_card.locator(".tag-chip-editor-input")
+            assert tag_input.is_visible()
+            tag_input.fill("ent:teste")
+            tag_input.press("Enter")
             deadline = time.time() + 10.0
             while time.time() < deadline:
                 record = repo.get_asset(second)
@@ -236,8 +238,8 @@ def test_ui_v7_e2e_journey(tmp_path: Path) -> None:
             record = repo.get_asset(second)
             assert record is not None and "ent:teste" in record.tags
 
-            chip_locator = page.locator(
-                "#inspector-chips span", has_text="ent:teste"
+            chip_locator = active_card.locator(
+                ".tag-chip-editor-chips .tag-chip", has_text="ent:teste"
             ).first
             chip_locator.locator("button.chip-remove").click()
             deadline = time.time() + 10.0

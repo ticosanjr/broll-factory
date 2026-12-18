@@ -4,7 +4,7 @@ cd /d "%~dp0"
 set "UV_HTTP_TIMEOUT=120"
 set "PIP_DISABLE_PIP_VERSION_CHECK=1"
 set "PIP_NO_INPUT=1"
-set "LAUNCHER_VERSION=0.13.3"
+set "LAUNCHER_VERSION=0.14.0"
 if not "%~1"=="" set "CLI_MODE=1"
 if /I "%~1"=="mcp" goto :mode_mcp
 if /I "%~1"=="install" goto :mode_install_full

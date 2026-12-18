@@ -4,10 +4,27 @@ Plataforma local, custo 0, para construir, buscar e montar uma biblioteca de
 B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 (RTX 3060 com fallback CPU; também roda em Linux/macOS):
 
-- **Versão atual: `v0.13.3`** — arquitetura realinhada por classes de asset
-  (`video`, `image`, `sfx`, `music` e templates/overlays HTML), com **Curadoria**
-  (antigo Inbox), **Collection** com Sublabels hierárquicas, conversão
-  bidirecional **Imagem ↔ Vídeo** (`generate-broll` e `extract-images`),
+- **Versão atual: `v0.14.0`** — engenharia completa de UI/UX, drag-and-drop e
+  MCP/CLI: Curadoria em grade responsiva de 1/2/3 colunas (sem inspetor
+  lateral), sidebar com sublinks hierárquicos de Labels/Sublabels aceitando
+  drop de cards, Collection com 5 classes (Vídeos, Imagens, Efeitos SFX,
+  Músicas BGM e **Templates & Overlays HTML** com thumbnails inline), cópia e
+  colagem de tags via clipboard interno + propagação próxima/selecionados,
+  drag-and-drop card→card (mesma classe) e card→Label/Sublabel, animação de
+  imagem → vídeo com **Ken Burns / 3D Orbit / 3D Tilt / 3D Zoom + alpha +
+  wallpaper**, tags correlatas por classe (`list_related_tags`), geração de
+  **3 variações de estilo de cards** (`generate-variants`/`--variants`),
+  Estúdio com auto-preview imediato, `Gerar 3 Variações`, ícones SVG nos 13
+  tipos e tooltips em todos os controles, Templates HTML com `schemaFields`
+  corrigido, preview inline e drop de `.html`, Smart Dropzone unificada
+  (vídeo/imagem/SFX/música/`.html`), YouTube embed inline no card, Roteiro
+  100% Kdenlive + JSON MCP/API com `Baixar JSON`, logs com contadores e
+  filtros por categoria, tooltips `?` universais e busca estritamente
+  separada por classe (`search_videos` e demais tools MCP); arquitetura
+  realinhada por classes de asset (`video`, `image`, `sfx`, `music` e
+  templates/overlays HTML), com **Curadoria** (antigo Inbox), **Collection**
+  com Sublabels hierárquicas, conversão bidirecional **Imagem ↔ Vídeo**
+  (`generate-broll`, `extract-images` e `ingest-image --animation-mode`),
   rejeição com deleção automática e logs verbosos de curadoria (`curation`);
   launcher Windows `broll-factory.bat` com `stop`/menu `[8]` para encerrar
   qualquer servidor que esteja ocupando a porta e iniciar sempre a versão atual
@@ -16,12 +33,18 @@ B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
   existentes no banco por `media_type` (`match_existing_tags`) e taxonomia
   `ent:`, `tipo:`, `tema:`, `uso:`, `sfx:`, `music:`, `mood:`, `fmt:`,
   `orient:`, `src:`, `img:`, `vid:`
-- WebUI **v0.13.3** com 7 áreas (`Curadoria`, `Collection`, `Criação & Ingestão`,
+- WebUI **v0.14.0** com 7 áreas (`Curadoria`, `Collection`, `Criação & Ingestão`,
   `Entidades & YouTube`, `Roteiro & Sugestões`, `Preferências & Taxonomia` e
-  `Diagnóstico & Logs`), biblioteca offline de ícones SVG (`icons.js`),
-  componente unificado de card (`curation_ui.js`), tooltips/ajuda `?`
-  universais, acordeão de detalhes, painel clicável de tags, propagação de tags
-  (`Mesclar`/`Substituir`), árvore de Labels/Sublabels e logs expansíveis
+  `Diagnóstico & Logs`), redesign visual de alto contraste com cores por classe
+  de asset, biblioteca offline de ícones SVG (`icons.js`), componente unificado
+  de card (`curation_ui.js`) com ícones/tooltips em todos os botões e badges,
+  sublinks hierárquicos de Labels/Sublabels na sidebar, drag-and-drop de cards
+  para Labels e entre cards da mesma classe, clipboard interno de tags
+  (`Copiar tags`, `Colar: Mesclar/Substituir`) e propagação (`→ Próx. Mesclar/
+  Substituir`, `→ Selecionados`), painel clicável de tags correlatas por classe,
+  seletor de animação 3D/Ken Burns + alpha no card de imagem, tooltips/ajuda `?`
+  universais, acordeão de detalhes e logs expansíveis com contadores por nível/
+  categoria
 - **Criação & Ingestão multi-estilo/aleatória**: receitas 1-clique, seleção de
   múltiplos estilos (`style_variants`), `randomize_styles` por URL com seed
   determinística, Estúdio de Cards e Templates HTML com auto-preview imediato
@@ -60,7 +83,7 @@ B-rolls, imagens, efeitos sonoros (SFX) e músicas de fundo (BGM) — Windows 11
 
 ## Instalação (Windows 11, 1 clique)
 
-Baixe `broll-factory-0.13.3-windows-installer.zip` da página de releases,
+Baixe `broll-factory-0.14.0-windows-installer.zip` da página de releases,
 descompacte e execute **`broll-factory.bat`**:
 
 - Menu `[1]` Instalar Completo (com IA SigLIP / GPU NVIDIA CUDA)
@@ -88,7 +111,7 @@ continue servindo a UI antiga. Há fallback embutido no `.bat` via
 
 O launcher também valida versões para nunca abrir a UI errada por engano:
 
-- O menu exibe `broll-factory v0.13.3` e a pasta atual (`%CD%`); se você não
+- O menu exibe `broll-factory v0.14.0` e a pasta atual (`%CD%`); se você não
   vir o item `[8]` nem a versão nova, está executando o `.bat` de uma pasta
   antiga (extraia/execute o `broll-factory.bat` da pasta do release atual).
 - `open` compara a versão do launcher com `broll_factory.__version__` do
@@ -138,7 +161,8 @@ broll-factory ingest "https://example.com" --recipe site_elegant_3d --page-zoom 
 broll-factory ingest --urls-file links.txt --site-duration 12 --site-camera gentle_orbit --site-scroll down --dedup-mode per_anchor --slice-long
 broll-factory ingest "https://example.com" --scroll-easing slow_fast_slow --camera-easing ease_in_out_cubic --zoom-easing ease_in_out_sine --zoom-start 1.0 --zoom-end 1.06 --viewport-mode mobile --site-aspect portrait_9_16 --no-chrome --wallpaper-preset sunset_warm
 broll-factory ingest "https://example.com" --style-variant site_elegant_3d --style-variant site_distant_wallpaper --randomize-styles
-broll-factory ingest-image ./foto.png --label canal-a --source-url "https://example.com/foto" --generate-broll --approve --json
+broll-factory ingest-image ./foto.png --label canal-a --source-url "https://example.com/foto" --generate-broll --animation-mode 3d_orbit --wallpaper-preset sunset_warm --alpha --approve --json
+broll-factory card stat --payload-json '{"label":"Usuários","value":1234}' --variants 3 --duration 1.5 --fps 30 --json
 broll-factory extract-images 42 --count 4 --label canal-a --tag tema:frame --auto-approve --json
 broll-factory inspect-template stat --json
 broll-factory inspect-template meu-template-html --json
@@ -180,7 +204,7 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
 
 ## API, UI e MCP
 
-- `broll-factory serve` sobe a API FastAPI + WebUI **v0.13.3** em 7 abas:
+- `broll-factory serve` sobe a API FastAPI + WebUI **v0.14.0** em 7 abas:
   **Curadoria** (antigo Inbox) com cards grandes, preview inline, edição rápida
   de título/tags/Labels, acordeão de detalhes, propagação de tags e rejeição
   com deleção automática; **Collection** somente com aprovados, busca livre,
@@ -198,7 +222,8 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
   `/api/assets/batch-status`, `/api/assets/batch-tags`,
   `/api/assets/batch-labels`, `/api/assets/copy-tags`,
   `/api/assets/{id}/tags`, `/api/assets/{id}/labels`,
-  `/api/assets/{id}/generate-broll`, `/api/assets/{id}/extract-images`,
+  `/api/assets/{id}/generate-broll` (com `animation_mode`, `wallpaper`,
+  `alpha` e `easing`), `/api/assets/{id}/extract-images`,
   `/api/assets/{id}/apply-wallpaper`, `/api/assets/{id}/approve`,
   `/api/assets/{id}/reject` (deleção automática por padrão),
   `/api/labels` (`GET`/`POST`/`PATCH`/`DELETE`, com `parent_slug`),
@@ -206,7 +231,9 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
   `/api/wallpapers` (`GET`/`POST`/`DELETE`), `/wallpapers/{name}`,
   `/api/templates` (`GET`/`POST`/`PUT`/`DELETE`, `/preview`, `/render`),
   `/api/templates/catalog`, `/api/templates/{slug}/schema`,
-  `/api/cards/{kind}/schema`, `/api/cards/extract-news-meta`, `/api/cards/*`,
+  `/api/templates/{slug}/thumb`, `/api/tags/related`,
+  `/api/cards/{kind}/schema`, `/api/cards/extract-news-meta`,
+  `/api/cards/generate-variants`, `/api/cards/*`,
   `/api/recipes` (`GET`/`POST`/`DELETE`), `/api/ingest/preview-urls`,
   `/api/jobs/ingest` (`default_recipe`/`url_recipes`/`labels`/
   `style_variants`/`randomize_styles`), `/api/jobs/slice-entity`,
@@ -214,19 +241,22 @@ broll-factory mcp-config       # JSON pronto para clientes MCP
   `/api/upload/*`, `/api/discover`, `/api/stats`, `/api/match-script`,
   `/api/export/fcpxml`, `/api/doctor`, `/api/logs`, `/api/search/batch`.
 - Servidor MCP (stdio) com separação estrita por classe nas buscas:
-  `search_broll` (só `video`), `search_images` (só `image`), `search_sfx`
-  (só `sfx`) e `search_music` (só `music`), todas com `status="approved"` e
-  filtro `labels` com `include_sublabels=True`; além de `search_broll_batch`,
-  `search_all_resources`, `health_check`, `mark_broll_used`, `list_entities`,
+  `search_broll`/`search_videos` (só `video`), `search_images` (só `image`),
+  `search_sfx` (só `sfx`) e `search_music` (só `music`), todas com
+  `status="approved"` e filtro `labels` com `include_sublabels=True`; além de
+  `search_broll_batch`, `search_all_resources`, `list_related_tags`,
+  `health_check`, `mark_broll_used`, `list_entities`,
   `mark_sfx_used`, `ingest_sfx`, `mark_music_used`, `ingest_music`,
-  `ingest_image`, `generate_broll_from_image`, `extract_images_from_video`,
+  `ingest_image`, `generate_broll_from_image` (com `animation_mode`,
+  `wallpaper`, `alpha` e `easing`), `extract_images_from_video`,
   `get_library_stats`, `list_labels`, `create_label` (com `parent_slug`),
   `assign_labels`, `copy_tags_between_assets`, `list_recipes`,
   `list_html_templates`, `list_available_templates`, `inspect_template_schema`,
   `render_html_template_broll`, `match_script_brolls`,
   `suggest_assets_for_script`, `export_timeline_fcpxml`,
   `list_card_types_and_effects`, `preview_card_broll`, `generate_card_broll`,
-  `apply_wallpaper_to_broll`, `extract_news_brief_metadata` e `ingest_urls`
+  `generate_card_variants`, `apply_wallpaper_to_broll`,
+  `extract_news_brief_metadata` e `ingest_urls`
   (`recipe`/`url_recipes`/`labels`/`style_variants`/`randomize_styles`). Todas
   registradas com `@tool_guard` (`ok`/`error_code`/`message`/`fix_hint`).
   Gere a configuração com `broll-factory mcp-config` (aponta para
@@ -239,7 +269,21 @@ ruff check . && mypy src tests && pytest -q
 python scripts/pack_repomix.py   # gera repomix-broll-factory-v<versão>.md
 ```
 
-Release atual: `v0.13.3` (correção crítica do launcher Windows nos comandos
+Release atual: `v0.14.0` (redesign visual completo da WebUI com cores por
+classe, ícones SVG e tooltips `?` universais; Curadoria em grade responsiva de
+2–3 colunas sem inspetor lateral; sidebar com sublinks hierárquicos de
+Labels/Sublabels e drag-and-drop; clipboard de tags + propagação;
+drag-and-drop entre cards da mesma classe; Collection com 5 classes incluindo
+Templates & Overlays HTML com thumbnails inline; Estúdio de Cards com
+auto-preview imediato, ícones nos 13 tipos, `Estilo Aleatório` e **Gerar 3
+Variações**; correção do `schemaFields` em templates HTML; smart dropzone de
+vídeo/imagem/SFX/música/`.html`; seletor 3D/Ken Burns + alpha na imagem;
+YouTube embed inline; Roteiro Kdenlive/MCP com `Baixar JSON`; logs com
+contadores e categorias; MCP/CLI com `search_videos`, `list_related_tags`,
+`generate_card_variants`, parâmetros 3D/alpha/wallpaper em
+`generate_broll_from_image` e flags `--animation-mode`/`--wallpaper-preset`/
+`--alpha`/`--variants`; instalador Windows `0.14.0`).
+Antes (`v0.13.3`): correção crítica do launcher Windows nos comandos
 `for /f` que chamavam `.venv\Scripts\python.exe`: as aspas externas em volta
 do executável relativo faziam o `cmd` remover as aspas erradas e quebrar a
 linha com `'.venv\Scripts\python.exe" -c "from' is not recognized`, deixando a

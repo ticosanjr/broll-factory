@@ -138,14 +138,15 @@ def test_ui_e2e_hover_preserves_dom_and_keyboard_guard(tmp_path: Path) -> None:
             )
             assert dom_state == {"connected": True, "checked": True}
 
-            page.locator("#tags-input").fill("ent:teste")
             page.evaluate(
                 "() => { const node = document.querySelector("
                 f"'.card[data-asset-id=\"{second}\"]');"
                 " if (node) { node.dispatchEvent("
                 "new MouseEvent('mouseenter', { bubbles: false })); } }"
             )
-            assert page.locator("#tags-input").input_value() == "ent:teste"
+            assert page.evaluate(
+                "() => document.querySelector('.card.active')?.dataset.assetId"
+            ) == str(second)
 
             page.locator('[data-tab="gallery"]').click()
             page.wait_for_timeout(300)

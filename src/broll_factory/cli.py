@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from broll_factory.config import Settings
 from broll_factory.db import (
     AssetNotFoundError,
+    AssetRecord,
     AssetRepository,
     normalize_tag,
 )
@@ -73,6 +74,7 @@ from broll_factory.pipeline.matcher import (
 from broll_factory.pipeline.music import MusicIngestPipeline
 from broll_factory.pipeline.recipes import (
     list_all_recipes,
+    randomize_card_style,
     randomize_site_config,
     resolve_recipe,
 )
@@ -1565,10 +1567,104 @@ def _cmd_card_catalog(args: argparse.Namespace) -> int:
     return 0
 
 
+def _card_alpha_effective(
+    kind: str,
+    payload: dict[str, object],
+    requested_alpha: bool,
+) -> bool:
+    alpha_effective = bool(requested_alpha) or bool(payload.get("alpha"))
+    info = CARD_REGISTRY.get(cast(Any, kind))
+    if info is not None:
+        try:
+            validated = info.payload_model.model_validate(payload)
+        except Exception:
+            validated = None
+        if validated is not None:
+            alpha_effective = alpha_effective or bool(
+                getattr(validated, "alpha", False)
+            )
+            style = getattr(validated, "style", None)
+            if isinstance(style, CardStyleConfig):
+                alpha_effective = alpha_effective or bool(style.alpha)
+                if (
+                    style.wallpaper is not None
+                    and style.wallpaper.mode == "transparent"
+                ):
+                    alpha_effective = True
+    style_raw = payload.get("style")
+    if isinstance(style_raw, dict):
+        alpha_effective = alpha_effective or bool(style_raw.get("alpha"))
+        wallpaper_raw = style_raw.get("wallpaper")
+        if (
+            isinstance(wallpaper_raw, dict)
+            and wallpaper_raw.get("mode") == "transparent"
+        ):
+            alpha_effective = True
+    return alpha_effective
+
+
+def _render_card_variant_record(
+    *,
+    kind: str,
+    payload: dict[str, object],
+    settings: Settings,
+    repo: AssetRepository,
+    pipeline: IngestPipeline,
+    tags: list[str],
+    work_dir: Path,
+    index: int,
+    total: int,
+    duration: float,
+    fps: int,
+    aspect_preset: str,
+    requested_alpha: bool,
+    approve: bool,
+) -> AssetRecord:
+    alpha_effective = _card_alpha_effective(kind, payload, requested_alpha)
+    suffix = (
+        f".{settings.default_alpha_format}" if alpha_effective else ".mp4"
+    )
+    filename = f"card-{kind}" + (f"-{index}" if total > 1 else "") + suffix
+    temp_output = work_dir / filename
+    render_card(
+        cast(Any, kind),
+        payload,
+        temp_output,
+        RenderOptions(
+            duration_sec=float(duration),
+            fps=int(fps),
+            alpha=alpha_effective,
+            alpha_format=settings.default_alpha_format,
+            encoder=settings.video_encoder,
+        ),
+        aspect_preset=cast(Any, aspect_preset),
+        wallpapers_dir=settings.wallpapers_dir,
+    )
+    uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
+    merged_tags = list(
+        dict.fromkeys([CARD_REGISTRY[cast(Any, kind)].default_tag, uso_tag, *tags])
+    )
+    record = pipeline._register_file(
+        temp_file=temp_output,
+        stem_hint=f"card-{kind}",
+        source_url=None,
+        source_type=kind,
+        title=_card_title(payload, kind),
+        tags=merged_tags,
+    )
+    if approve and record.status != "approved":
+        record = repo.set_status(record.id, "approved")
+    return record
+
+
 def _cmd_card(args: argparse.Namespace) -> int:
     kind = str(args.kind)
     if float(args.duration) <= 0:
         print("duration deve ser > 0", file=sys.stderr)
+        return 2
+    variants = int(getattr(args, "variants", 1) or 1)
+    if not (1 <= variants <= 6):
+        print("variants deve estar entre 1 e 6", file=sys.stderr)
         return 2
     try:
         tags = _validate_tags(list(args.tag or []))
@@ -1632,67 +1728,47 @@ def _cmd_card(args: argparse.Namespace) -> int:
     tmp_root.mkdir(parents=True, exist_ok=True)
     work_dir = Path(tempfile.mkdtemp(prefix="card-", dir=str(tmp_root)))
     try:
-        alpha_effective = bool(args.alpha)
-        info = CARD_REGISTRY.get(cast(Any, kind))
-        if info is not None:
-            try:
-                validated = info.payload_model.model_validate(payload)
-            except Exception:
-                validated = None
-            if validated is not None:
-                alpha_effective = alpha_effective or bool(
-                    getattr(validated, "alpha", False)
+        records: list[AssetRecord] = []
+        used_styles: set[str] = set()
+        for index in range(variants):
+            variant_payload = dict(payload)
+            style: CardStyleConfig | None = None
+            if variants > 1 and not (index == 0 and payload.get("style") is not None):
+                offset = 0
+                while True:
+                    candidate_style = randomize_card_style(seed=index + offset)
+                    style_key = candidate_style.model_dump_json()
+                    if style_key not in used_styles or offset >= 64:
+                        style = candidate_style
+                        break
+                    offset += 1
+            if style is not None:
+                used_styles.add(style.model_dump_json())
+                variant_payload["style"] = style.model_dump(mode="json")
+            elif isinstance(variant_payload.get("style"), dict):
+                used_styles.add(
+                    json.dumps(
+                        variant_payload["style"], sort_keys=True, ensure_ascii=False
+                    )
                 )
-                style = getattr(validated, "style", None)
-                if isinstance(style, CardStyleConfig):
-                    alpha_effective = alpha_effective or bool(style.alpha)
-                    if (
-                        style.wallpaper is not None
-                        and style.wallpaper.mode == "transparent"
-                    ):
-                        alpha_effective = True
-        style_raw = payload.get("style")
-        if isinstance(style_raw, dict):
-            wallpaper_raw = style_raw.get("wallpaper")
-            if (
-                isinstance(wallpaper_raw, dict)
-                and wallpaper_raw.get("mode") == "transparent"
-            ):
-                alpha_effective = True
-        suffix = (
-            f".{settings.default_alpha_format}" if alpha_effective else ".mp4"
-        )
-        temp_output = work_dir / f"card-{kind}{suffix}"
-        render_card(
-            cast(Any, kind),
-            payload,
-            temp_output,
-            RenderOptions(
-                duration_sec=float(args.duration),
-                fps=int(args.fps),
-                alpha=alpha_effective,
-                alpha_format=settings.default_alpha_format,
-                encoder=settings.video_encoder,
-            ),
-            aspect_preset=cast(Any, args.aspect_preset),
-            wallpapers_dir=settings.wallpapers_dir,
-        )
-        uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
-        tags = list(
-            dict.fromkeys(
-                [CARD_REGISTRY[cast(Any, kind)].default_tag, uso_tag, *tags]
+            records.append(
+                _render_card_variant_record(
+                    kind=kind,
+                    payload=variant_payload,
+                    settings=settings,
+                    repo=repo,
+                    pipeline=pipeline,
+                    tags=tags,
+                    work_dir=work_dir,
+                    index=index,
+                    total=variants,
+                    duration=float(args.duration),
+                    fps=int(args.fps),
+                    aspect_preset=str(args.aspect_preset),
+                    requested_alpha=bool(args.alpha),
+                    approve=bool(args.approve),
+                )
             )
-        )
-        record = pipeline._register_file(
-            temp_file=temp_output,
-            stem_hint=f"card-{kind}",
-            source_url=None,
-            source_type=kind,
-            title=_card_title(payload, kind),
-            tags=tags,
-        )
-        if bool(args.approve) and record.status != "approved":
-            record = repo.set_status(record.id, "approved")
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -1702,9 +1778,21 @@ def _cmd_card(args: argparse.Namespace) -> int:
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
     if getattr(args, "json", False):
-        print(record.model_dump_json())
+        if variants == 1:
+            print(records[0].model_dump_json())
+        else:
+            print(
+                json.dumps(
+                    [record.model_dump(mode="json") for record in records],
+                    ensure_ascii=False,
+                )
+            )
+    elif variants == 1:
+        print(str(records[0].file_path))
     else:
-        print(str(record.file_path))
+        print(f"variações geradas: {len(records)}")
+        for record in records:
+            print(f"#{record.id} {record.file_path}")
     return 0
 
 
@@ -1893,27 +1981,94 @@ def _cmd_ingest_image(args: argparse.Namespace) -> int:
             if resolved_source_url is not None
             else ""
         )
-        records = pipeline.ingest_image_file(
-            input_path,
-            title=title_value,
-            description=str(getattr(args, "description", "") or ""),
-            source_url=source_url_value or None,
-            extra_tags=tags,
-            labels=labels,
-            auto_approve=bool(getattr(args, "approve", False)),
-            generate_broll=bool(getattr(args, "generate_broll", False)),
-            motion=cast(
-                Any, getattr(args, "motion", "zoom_in") or "zoom_in"
-            ),
-            duration_sec=duration_sec,
-            look_effect=cast(
-                Any, getattr(args, "look_effect", "none") or "none"
-            ),
-            transition_effect=cast(
-                Any,
-                getattr(args, "transition_effect", "none") or "none",
-            ),
+        generate_broll_flag = bool(getattr(args, "generate_broll", False))
+        animation_mode = str(
+            getattr(args, "animation_mode", "ken_burns") or "ken_burns"
         )
+        if animation_mode not in ("ken_burns", "3d_orbit", "3d_tilt", "3d_zoom"):
+            print(
+                f"animation-mode inválido: {animation_mode!r}",
+                file=sys.stderr,
+            )
+            return 2
+        alpha_flag = bool(getattr(args, "alpha", False))
+        wallpaper_config: WallpaperConfig | None = None
+        if getattr(args, "wallpaper_preset", None):
+            try:
+                wallpaper_config = _ingest_wallpaper_from_args(args)
+            except (ValidationError, ValueError) as exc:
+                print(f"wallpaper inválido: {exc}", file=sys.stderr)
+                return 2
+        motion_value = str(getattr(args, "motion", "zoom_in") or "zoom_in")
+        look_effect_value = str(
+            getattr(args, "look_effect", "none") or "none"
+        )
+        transition_effect_value = str(
+            getattr(args, "transition_effect", "none") or "none"
+        )
+        approve_flag = bool(getattr(args, "approve", False))
+        ingest_kwargs: dict[str, object] = {
+            "title": title_value,
+            "description": str(getattr(args, "description", "") or ""),
+            "source_url": source_url_value or None,
+            "extra_tags": tags,
+            "labels": labels,
+            "auto_approve": approve_flag,
+            "generate_broll": False,
+            "motion": cast(Any, motion_value),
+            "duration_sec": duration_sec,
+            "look_effect": cast(Any, look_effect_value),
+            "transition_effect": cast(Any, transition_effect_value),
+        }
+        ingest_fn = pipeline.ingest_image_file
+        supports_conversion_kwargs = all(
+            _accepts_keyword(ingest_fn, key)
+            for key in ("animation_mode", "wallpaper", "alpha")
+        )
+        if supports_conversion_kwargs:
+            ingest_kwargs.update(
+                {
+                    "generate_broll": generate_broll_flag,
+                    "animation_mode": animation_mode,
+                    "wallpaper": wallpaper_config,
+                    "alpha": alpha_flag,
+                }
+            )
+            records = cast(
+                list[AssetRecord],
+                cast(Any, ingest_fn)(input_path, **ingest_kwargs),
+            )
+        elif generate_broll_flag:
+            records = cast(
+                list[AssetRecord],
+                cast(Any, ingest_fn)(input_path, **ingest_kwargs),
+            )
+            generate_fn = getattr(pipeline, "generate_broll_from_image", None)
+            if not callable(generate_fn):
+                ingest_kwargs["generate_broll"] = True
+                records = cast(
+                    list[AssetRecord],
+                    cast(Any, ingest_fn)(input_path, **ingest_kwargs),
+                )
+            elif records:
+                cast(Any, generate_fn)(
+                    int(records[0].id),
+                    motion=cast(Any, motion_value),
+                    duration_sec=duration_sec,
+                    encoder=settings.video_encoder,
+                    look_effect=cast(Any, look_effect_value),
+                    transition_effect=cast(Any, transition_effect_value),
+                    animation_mode=animation_mode,
+                    wallpaper=wallpaper_config,
+                    alpha=alpha_flag,
+                    extra_tags=tags,
+                    auto_approve=approve_flag,
+                )
+        else:
+            records = cast(
+                list[AssetRecord],
+                cast(Any, ingest_fn)(input_path, **ingest_kwargs),
+            )
         if not records:
             print("ingest-image não retornou asset", file=sys.stderr)
             return 1
@@ -2439,6 +2594,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_card.add_argument("--tag", action="append", default=[])
     p_card.add_argument("--approve", action="store_true")
     p_card.add_argument("--preview-out", dest="preview_out", default=None)
+    p_card.add_argument("--variants", type=int, default=1)
     p_card.add_argument("--no-embed", action="store_true")
     p_card.add_argument("--json", action="store_true")
     p_card.set_defaults(handler=_cmd_card)
@@ -2691,6 +2847,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest_image.add_argument("--title", default=None)
     p_ingest_image.add_argument("--description", default="")
     p_ingest_image.add_argument("--generate-broll", action="store_true")
+    p_ingest_image.add_argument(
+        "--animation-mode",
+        choices=["ken_burns", "3d_orbit", "3d_tilt", "3d_zoom"],
+        default="ken_burns",
+    )
+    p_ingest_image.add_argument(
+        "--wallpaper-preset",
+        choices=list(WALLPAPER_PRESETS),
+        default=None,
+    )
+    p_ingest_image.add_argument("--alpha", action="store_true")
     p_ingest_image.add_argument("--motion", default="zoom_in")
     p_ingest_image.add_argument("--duration", type=float, default=5.0)
     p_ingest_image.add_argument("--look-effect", default="none")

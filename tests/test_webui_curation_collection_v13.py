@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import socket
 import subprocess
@@ -12,7 +13,7 @@ import wave
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -315,7 +316,7 @@ def test_curation_collection_preferences_v13_e2e(tmp_path: Path) -> None:
 
             # Propagar tags: Mesclar e Substituir preservando metadados.
             source_card.get_by_role(
-                "button", name="Aplicar no próximo (Mesclar)"
+                "button", name="→ Próx. Mesclar"
             ).click()
             _wait_until(
                 lambda: source_tags <= set(_wait_repo_asset(repo, target_id).tags or []),
@@ -330,7 +331,7 @@ def test_curation_collection_preferences_v13_e2e(tmp_path: Path) -> None:
             page.wait_for_timeout(250)
             source_card = page.locator(f'.card[data-asset-id="{source_id}"]')
             source_card.get_by_role(
-                "button", name="Aplicar no próximo (Substituir)"
+                "button", name="→ Próx. Substituir"
             ).click()
             _wait_until(
                 lambda: set(_wait_repo_asset(repo, target_id).tags or [])
@@ -346,7 +347,7 @@ def test_curation_collection_preferences_v13_e2e(tmp_path: Path) -> None:
             page.wait_for_timeout(250)
             target_card = page.locator(f'.card[data-asset-id="{target_id}"]')
             target_card.get_by_role(
-                "button", name="Aplicar no próximo (Mesclar)"
+                "button", name="→ Próx. Mesclar"
             ).click()
             expect(page.locator("#toast")).to_contain_text(
                 "Não há próximo item na fila.", timeout=5000
@@ -729,6 +730,516 @@ def test_entities_youtube_and_script_suggestions_v13_e2e(
             ).first.get_by_role(
                 "button", name="Copiar caminho (Kdenlive)"
             ).click()
+            assert errors == [], errors
+        finally:
+            browser.close()
+
+
+def test_curation_v14_icons_clipboard_dnd_image_controls_and_autosave(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import expect, sync_playwright
+
+    _settings, repo, app = _make_app(tmp_path)
+    repo.create_label("Canal DnD", slug="canal-dnd")
+    repo.create_label("Sub DnD", slug="sub-dnd", parent_slug="canal-dnd")
+
+    video_a = _register_asset(
+        repo,
+        _write_video(tmp_path / "a.mp4", "red"),
+        "video-a-v14",
+        title="Vídeo A v14",
+        description="Descrição A",
+        source_url="https://example.com/a",
+        tags=["tema:origem", "ent:ana"],
+    )
+    video_b = _register_asset(
+        repo,
+        _write_video(tmp_path / "b.mp4", "blue"),
+        "video-b-v14",
+        title="Vídeo B v14",
+        description="Descrição B",
+        source_url="https://example.com/b",
+        tags=["tema:destino"],
+    )
+    image_c = _register_asset(
+        repo,
+        _write_png(tmp_path / "c.png", (220, 120, 20)),
+        "image-c-v14",
+        media_type="image",
+        title="Imagem C v14",
+        tags=["tipo:image"],
+        source_url="https://example.com/imagem-c",
+    )
+    approved_video = _register_asset(
+        repo,
+        _write_video(tmp_path / "aprovado.mp4", "green"),
+        "aprovado-v14",
+        title="Aprovado v14",
+        status="approved",
+        tags=["tema:aprovado"],
+        labels=["canal-dnd"],
+    )
+    approved_image = _register_asset(
+        repo,
+        _write_png(tmp_path / "aprovado-img.png", (80, 150, 40)),
+        "aprovado-image-v14",
+        media_type="image",
+        title="Aprovado Imagem v14",
+        status="approved",
+        tags=["tipo:image"],
+    )
+
+    errors: list[str] = []
+    with _running_server(app) as base, sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 950})
+            page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
+            page.on(
+                "console",
+                lambda message: errors.append(f"console: {message.text}")
+                if message.type == "error" and "favicon" not in message.text
+                else None,
+            )
+            page.goto(base + "/")
+            card_a = page.locator(f'.card[data-asset-id="{video_a}"]')
+            card_a.wait_for(timeout=15000)
+            page.locator(f'.card[data-asset-id="{video_b}"]').wait_for(timeout=10000)
+
+            # Todos os botões/badges dos cards têm ícone SVG e data-tooltip.
+            page.wait_for_function(
+                """() => {
+                    const cards = Array.from(document.querySelectorAll(
+                        '.asset-card-v13'
+                    ));
+                    if (cards.length < 2) { return false; }
+                    const buttons = cards.flatMap(
+                        card => Array.from(card.querySelectorAll('button'))
+                    );
+                    const badges = cards.flatMap(
+                        card => Array.from(card.querySelectorAll(
+                            '.badge, .class-badge, .card-id-chip'
+                        ))
+                    );
+                    return buttons.length > 0
+                        && buttons.every(btn => btn.querySelector('svg.ui-icon'))
+                        && buttons.every(btn => btn.getAttribute('data-tooltip'))
+                        && badges.every(badge => badge.querySelector('svg.ui-icon'))
+                        && badges.every(badge => badge.getAttribute('data-tooltip'));
+                }""",
+                timeout=15000,
+            )
+            assert card_a.get_attribute("draggable") == "true"
+
+            # Copiar tags no clipboard interno e colar mesclando/substituindo.
+            card_a.get_by_role("button", name="Copiar tags").click()
+            clipboard = page.evaluate("() => window.__BrollTagClipboard")
+            assert clipboard is not None
+            assert clipboard["sourceId"] == video_a
+            assert clipboard["mediaType"] == "video"
+            assert set(clipboard["tags"]) == {"tema:origem", "ent:ana"}
+            card_a = page.locator(f'.card[data-asset-id="{video_a}"]')
+            card_b = page.locator(f'.card[data-asset-id="{video_b}"]')
+            assert card_a.get_by_role("button", name="Colar: Mesclar").is_disabled()
+            assert card_b.get_by_role("button", name="Colar: Mesclar").is_enabled()
+            card_b.get_by_role("button", name="Colar: Mesclar").click()
+            _wait_until(
+                lambda: {"tema:origem", "ent:ana", "tema:destino"}
+                <= set(_wait_repo_asset(repo, video_b).tags or []),
+                message="colar mesclar não aplicou tags no card de destino",
+            )
+            merged_b = _wait_repo_asset(repo, video_b)
+            assert merged_b.title == "Vídeo B v14"
+            assert merged_b.description == "Descrição B"
+            assert merged_b.source_url == "https://example.com/b"
+
+            page.locator(
+                f'.card[data-asset-id="{video_b}"] .tag-chip',
+                has_text="tema:origem",
+            ).wait_for(timeout=5000)
+            with httpx.Client(timeout=5.0) as client:
+                response = client.put(
+                    base + f"/api/assets/{video_b}/tags",
+                    json={"tags": ["tema:extra"]},
+                )
+                assert response.status_code == 200
+            page.locator(
+                f'.card[data-asset-id="{video_b}"]'
+            ).get_by_role("button", name="Colar: Substituir").click()
+            _wait_until(
+                lambda: set(_wait_repo_asset(repo, video_b).tags or [])
+                == {"tema:origem", "ent:ana"},
+                message="colar substituir não substituiu as tags do destino",
+            )
+            replaced_b = _wait_repo_asset(repo, video_b)
+            assert replaced_b.title == "Vídeo B v14"
+            assert replaced_b.source_url == "https://example.com/b"
+
+            # Drag and drop card -> card (mesma classe) mescla tags.
+            with httpx.Client(timeout=5.0) as client:
+                response = client.put(
+                    base + f"/api/assets/{video_b}/tags",
+                    json={"tags": ["tema:extra"]},
+                )
+                assert response.status_code == 200
+            drag_result = page.evaluate(
+                """({sourceId, targetId}) => {
+                    const source = document.querySelector(
+                        '.card[data-asset-id="' + sourceId + '"]'
+                    );
+                    const target = document.querySelector(
+                        '.card[data-asset-id="' + targetId + '"]'
+                    );
+                    const dt = new DataTransfer();
+                    const opts = {
+                        bubbles: true, cancelable: true, dataTransfer: dt
+                    };
+                    source.dispatchEvent(new DragEvent('dragstart', opts));
+                    const raw = dt.getData('application/x-broll-asset');
+                    target.dispatchEvent(new DragEvent('dragover', opts));
+                    const highlighted = target.classList.contains(
+                        'drop-target-active'
+                    );
+                    target.dispatchEvent(new DragEvent('drop', opts));
+                    return {
+                        payload: JSON.parse(raw),
+                        highlighted,
+                        afterDrop: target.classList.contains(
+                            'drop-target-active'
+                        )
+                    };
+                }""",
+                {"sourceId": video_a, "targetId": video_b},
+            )
+            assert drag_result == {
+                "payload": {"id": video_a, "media_type": "video"},
+                "highlighted": True,
+                "afterDrop": False,
+            }
+            _wait_until(
+                lambda: {"tema:origem", "ent:ana", "tema:extra"}
+                <= set(_wait_repo_asset(repo, video_b).tags or []),
+                message="drop card->card não mesclou tags",
+            )
+
+            # Drop em sublink da sidebar atribui a Label/Sublabel.
+            sublink = page.locator(
+                '#sidebar-collection-labels '
+                '.sidebar-sublink[data-label-slug="sub-dnd"]'
+            )
+            sublink.wait_for(timeout=10000)
+            sublink_drop = page.evaluate(
+                """({sourceId}) => {
+                    const source = document.querySelector(
+                        '.card[data-asset-id="' + sourceId + '"]'
+                    );
+                    const target = document.querySelector(
+                        '#sidebar-collection-labels '
+                        + '.sidebar-sublink[data-label-slug="sub-dnd"]'
+                    );
+                    const dt = new DataTransfer();
+                    const opts = {
+                        bubbles: true, cancelable: true, dataTransfer: dt
+                    };
+                    source.dispatchEvent(new DragEvent('dragstart', opts));
+                    target.dispatchEvent(new DragEvent('dragover', opts));
+                    const highlighted = target.classList.contains(
+                        'drop-target-active'
+                    );
+                    target.dispatchEvent(new DragEvent('drop', opts));
+                    return highlighted;
+                }""",
+                {"sourceId": video_a},
+            )
+            assert sublink_drop is True
+            _wait_until(
+                lambda: "sub-dnd" in (_wait_repo_asset(repo, video_a).labels or []),
+                message="drop na sidebar não atribuiu a subgroup label",
+            )
+
+            # Collection: drop de card em botão da árvore de Labels.
+            page.locator('[data-tab="gallery"]').click()
+            gallery_card = page.locator(
+                f'.gallery-card[data-asset-id="{approved_video}"]'
+            )
+            gallery_card.wait_for(timeout=15000)
+            approved_image_card = page.locator(
+                f'.gallery-card[data-asset-id="{approved_image}"]'
+            )
+            approved_image_card.wait_for(timeout=10000)
+            # Classe diferente: ignora com toast warn e preserva tags.
+            page.evaluate(
+                """({sourceId, targetId}) => {
+                    const source = document.querySelector(
+                        '.gallery-card[data-asset-id="' + sourceId + '"]'
+                    );
+                    const target = document.querySelector(
+                        '.gallery-card[data-asset-id="' + targetId + '"]'
+                    );
+                    const dt = new DataTransfer();
+                    const opts = {
+                        bubbles: true, cancelable: true, dataTransfer: dt
+                    };
+                    source.dispatchEvent(new DragEvent('dragstart', opts));
+                    target.dispatchEvent(new DragEvent('drop', opts));
+                }""",
+                {"sourceId": approved_video, "targetId": approved_image},
+            )
+            expect(page.locator("#toast")).to_contain_text(
+                "Só é possível copiar tags entre assets da mesma classe.",
+                timeout=5000,
+            )
+            assert set(_wait_repo_asset(repo, approved_image).tags or []) == {
+                "tipo:image"
+            }
+            tree_button = page.locator(
+                '#gallery-label-tree '
+                '.label-tree-item[data-label-slug="sub-dnd"]'
+            )
+            tree_button.wait_for(timeout=10000)
+            page.evaluate(
+                """({sourceId}) => {
+                    const source = document.querySelector(
+                        '.gallery-card[data-asset-id="' + sourceId + '"]'
+                    );
+                    const target = document.querySelector(
+                        '#gallery-label-tree '
+                        + '.label-tree-item[data-label-slug="sub-dnd"]'
+                    );
+                    const dt = new DataTransfer();
+                    const opts = {
+                        bubbles: true, cancelable: true, dataTransfer: dt
+                    };
+                    source.dispatchEvent(new DragEvent('dragstart', opts));
+                    target.dispatchEvent(new DragEvent('drop', opts));
+                }""",
+                {"sourceId": approved_video},
+            )
+            _wait_until(
+                lambda: "sub-dnd"
+                in (_wait_repo_asset(repo, approved_video).labels or []),
+                message="drop na árvore da Collection não atribuiu a label",
+            )
+
+            # Auto-save do título em Enter e blur.
+            page.locator('[data-tab="inbox"]').click()
+            card_a = page.locator(f'.card[data-asset-id="{video_a}"]')
+            card_a.wait_for(timeout=15000)
+            title_input = card_a.locator(".inline-title-input")
+            title_input.fill("Título Salvo Enter")
+            title_input.press("Enter")
+            _wait_until(
+                lambda: _wait_repo_asset(repo, video_a).title
+                == "Título Salvo Enter",
+                message="título não foi salvo ao pressionar Enter",
+            )
+            title_input = page.locator(
+                f'.card[data-asset-id="{video_a}"] .inline-title-input'
+            )
+            title_input.fill("Título Salvo Blur")
+            title_input.blur()
+            _wait_until(
+                lambda: _wait_repo_asset(repo, video_a).title
+                == "Título Salvo Blur",
+                message="título não foi salvo no blur",
+            )
+
+            # Card de imagem: seletor de animação + alpha no payload.
+            page.locator('.mode-btn[data-media-type="image"]').click()
+            image_card = page.locator(f'.card[data-asset-id="{image_c}"]')
+            image_card.wait_for(timeout=15000)
+            assert image_card.get_by_role(
+                "button", name="Colar: Mesclar"
+            ).is_disabled()
+            details = image_card.locator("details.card-details")
+            details.locator("summary").click()
+            assert details.evaluate("node => node.open") is True
+            animation_select = image_card.locator(".image-animation-mode")
+            options = animation_select.locator("option").evaluate_all(
+                "els => els.map(el => el.value)"
+            )
+            assert options == ["ken_burns", "3d_orbit", "3d_tilt", "3d_zoom"]
+            animation_select.select_option("3d_orbit")
+            image_card.locator(".image-animation-alpha").check()
+            captured_broll: list[dict[str, object]] = []
+
+            def _capture_broll(route: Any) -> None:
+                request = route.request
+                post_data = str(getattr(request, "post_data", "") or "{}")
+                captured_broll.append(json.loads(post_data))
+                route.fulfill(
+                    status=201,
+                    content_type="application/json",
+                    body=json.dumps({"id": 999999, "media_type": "video"}),
+                )
+
+            page.route(
+                f"**/api/assets/{image_c}/generate-broll",
+                _capture_broll,
+            )
+            image_card.get_by_role(
+                "button", name="Gerar B-roll (Vídeo)"
+            ).click()
+            _wait_until(
+                lambda: bool(captured_broll),
+                message="payload de generate-broll não foi enviado",
+            )
+            payload = captured_broll[0]
+            assert payload["animation_mode"] == "3d_orbit"
+            assert payload["alpha"] is True
+            assert errors == [], errors
+        finally:
+            browser.close()
+
+
+def test_collection_templates_script_download_and_logs_summary_v14_e2e(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("playwright.sync_api")
+    from playwright.sync_api import expect, sync_playwright
+
+    settings, repo, app = _make_app(tmp_path)
+    assert settings.templates_dir is not None
+    repo.create_label("Templates v14", slug="tpl-label")
+    thumb_bytes = _write_png(
+        tmp_path / "tpl-thumb.png", (20, 140, 180)
+    ).read_bytes()
+    errors: list[str] = []
+    with _running_server(app) as base, sync_playwright() as pw:
+        with httpx.Client(timeout=10.0) as client:
+            created = client.post(
+                base + "/api/templates",
+                json={
+                    "name": "Template Collection v14",
+                    "slug": "tpl-collection-v14",
+                    "description": "Card inline na Collection v14",
+                    "html_content": '<div><h1 data-slot="title"></h1></div>',
+                    "sample_data": {"title": "Olá v14"},
+                    "tags": ["tipo:template", "tema:ui"],
+                    "labels": ["tpl-label"],
+                },
+            )
+            assert created.status_code == 201, created.text
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 1440, "height": 950})
+            page.route(
+                "**/api/templates/*/thumb*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="image/png",
+                    body=thumb_bytes,
+                ),
+            )
+            page.on("pageerror", lambda exc: errors.append(f"pageerror: {exc}"))
+            page.on(
+                "console",
+                lambda message: errors.append(f"console: {message.text}")
+                if message.type == "error" and "favicon" not in message.text
+                else None,
+            )
+            page.goto(base + "/")
+            page.locator('[data-tab="gallery"]').click()
+            page.locator(
+                '.gallery-type-tab[data-gallery-type="template"]'
+            ).click()
+            page.locator(".template-collection-card").first.wait_for(
+                timeout=15000
+            )
+            assert page.locator(".template-collection-card").count() >= 2
+            first_thumb = page.locator(
+                ".template-collection-card img.template-card-thumb"
+            ).first
+            assert "/api/templates/" in (first_thumb.get_attribute("src") or "")
+            page.locator("#gallery-q").fill("Template Collection v14")
+            page.wait_for_function(
+                "() => document.querySelectorAll("
+                "'.template-collection-card').length === 1",
+                timeout=10000,
+            )
+            custom_card = page.locator(
+                ".template-collection-card"
+                '[data-template-slug="tpl-collection-v14"]'
+            )
+            custom_card.wait_for(timeout=10000)
+            assert page.locator(".template-collection-card").count() == 1
+            thumb = custom_card.locator("img.template-card-thumb")
+            assert "/api/templates/tpl-collection-v14/thumb" in (
+                thumb.get_attribute("src") or ""
+            )
+            page.wait_for_function(
+                "() => { const img = document.querySelector("
+                "'.template-collection-card img.template-card-thumb');"
+                " return Boolean(img && img.complete && img.naturalWidth > 0); }",
+                timeout=10000,
+            )
+            assert custom_card.get_by_role(
+                "button", name="Abrir no Editor de Templates"
+            ).count() == 1
+            schema_btn = custom_card.get_by_role(
+                "button", name="Copiar Schema (MCP)"
+            )
+            assert schema_btn.count() == 1
+            assert schema_btn.locator("svg.ui-icon").count() == 1
+            schema_btn.click()
+            expect(page.locator("#toast")).to_contain_text(
+                "Schema", timeout=5000
+            )
+
+            custom_card.get_by_role(
+                "button", name="Abrir no Editor de Templates"
+            ).click()
+            page.wait_for_function(
+                "() => document.getElementById('tab-ingest')"
+                ".classList.contains('active')"
+                " && document.querySelector("
+                "'#tab-ingest .subtab-btn[data-subtab=\"templates\"]')"
+                ".classList.contains('active')",
+                timeout=10000,
+            )
+            _wait_until(
+                lambda: page.locator("#tpl-name").input_value()
+                == "Template Collection v14",
+                timeout=10000,
+                message="template não foi aberto no editor",
+            )
+
+            # Roteiro: barra superior com Copiar JSON e Baixar JSON.
+            page.locator('[data-tab="script"]').click()
+            assert page.locator("#script-export-btn").inner_text().strip() == (
+                "Copiar JSON (MCP/API)"
+            )
+            download_btn = page.locator("#script-download-btn")
+            assert download_btn.count() == 1
+            assert download_btn.inner_text().strip() == "Baixar JSON"
+            assert download_btn.locator("svg.ui-icon").count() == 1
+            page.locator("#script-srt").fill("gato fofo roteiro")
+            page.locator("#script-match-btn").click()
+            page.locator("#script-summary").filter(
+                has_text="Trechos:"
+            ).wait_for(timeout=15000)
+            with page.expect_download(timeout=10000) as download_info:
+                download_btn.click()
+            download = download_info.value
+            assert download.suggested_filename == "broll-script-plan.json"
+            download_path = tmp_path / "script-plan.json"
+            download.save_as(str(download_path))
+            payload = json.loads(download_path.read_text(encoding="utf-8"))
+            assert payload["project_name"] == "broll_plan"
+            assert payload["fps"] == 30
+            assert "report" in payload
+            assert "FCPXML" not in page.locator("#tab-script").inner_text()
+
+            # Logs: resumo com contadores e filtro de categoria.
+            page.locator('[data-tab="system"]').click()
+            summary = page.locator("#logs-summary")
+            summary.wait_for(timeout=15000)
+            expect(summary).to_contain_text("Total:", timeout=10000)
+            assert int(summary.get_attribute("data-total") or "0") >= 1
+            assert page.locator("#logs-logger-filter").count() == 1
+            assert "Categorias:" in summary.inner_text()
             assert errors == [], errors
         finally:
             browser.close()

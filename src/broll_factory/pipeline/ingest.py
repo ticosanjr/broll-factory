@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -86,7 +86,11 @@ from broll_factory.render.renderer import (
     render_tweet_card,
     resolve_site_wallpaper_payload,
 )
-from broll_factory.render.styles_config import resolve_aspect_dimensions
+from broll_factory.render.styles_config import (
+    EasingCurve,
+    resolve_aspect_dimensions,
+)
+from broll_factory.render.wallpapers import WallpaperConfig
 from broll_factory.search.embedder import Embedder, SemanticSearchEngine
 
 UrlKind = Literal[
@@ -882,10 +886,18 @@ class IngestPipeline:
         encoder: VideoEncoder | None = None,
         look_effect: VideoLookEffect = "none",
         transition_effect: VideoTransitionEffect = "none",
+        animation_mode: Literal[
+            "ken_burns", "3d_orbit", "3d_tilt", "3d_zoom"
+        ] = "ken_burns",
+        wallpaper: WallpaperConfig | None = None,
+        alpha: bool = False,
+        easing: EasingCurve = "slow_fast_slow",
         extra_tags: Sequence[str] = (),
         auto_approve: bool = False,
     ) -> AssetRecord:
         """Gera B-roll ``video`` filho de um asset ``image`` sem destruir o original."""
+        if animation_mode not in ("ken_burns", "3d_orbit", "3d_tilt", "3d_zoom"):
+            raise ValueError(f"animation_mode inválido: {animation_mode!r}")
         image_record = self.repo.get_asset(int(image_asset_id))
         if image_record is None:
             raise ValueError(f"asset não encontrado: {image_asset_id}")
@@ -895,21 +907,101 @@ class IngestPipeline:
         if not image_path.exists():
             raise FileNotFoundError(f"arquivo de imagem ausente: {image_path}")
         resolved_encoder: VideoEncoder = encoder or self.settings.video_encoder
+        use_3d = animation_mode != "ken_burns"
+        alpha_effective = bool(
+            use_3d
+            and (
+                alpha
+                or (
+                    wallpaper is not None
+                    and wallpaper.mode == "transparent"
+                )
+            )
+        )
+        uso_tag = "uso:alpha" if alpha_effective else "uso:fullscreen"
         work_dir = self._work_dir()
         try:
-            temp_output = work_dir / "image_broll.mp4"
-            image_to_ken_burns(
-                image_path,
-                temp_output,
-                duration_sec=float(duration_sec),
-                encoder=resolved_encoder,
-                motion=motion,
-                look_effect=look_effect,
-                transition_effect=transition_effect,
-            )
-            tags = _merged_tags(
-                ["tipo:kenburns", "uso:fullscreen"], list(extra_tags)
-            )
+            if use_3d:
+                resolved_wallpaper = resolve_site_wallpaper_payload(
+                    wallpaper, self.settings.wallpapers_dir
+                )
+                resolved_wallpaper_model = wallpaper
+                if (
+                    wallpaper is not None
+                    and isinstance(resolved_wallpaper, Mapping)
+                ):
+                    resolved_uri = resolved_wallpaper.get("image_data_uri")
+                    if (
+                        isinstance(resolved_uri, str)
+                        and resolved_uri
+                        and wallpaper.image_data_uri != resolved_uri
+                    ):
+                        resolved_wallpaper_model = wallpaper.model_copy(
+                            update={"image_data_uri": resolved_uri}
+                        )
+                camera_presets: dict[str, SiteCameraPreset] = {
+                    "3d_orbit": "gentle_orbit",
+                    "3d_tilt": "tilt_left",
+                    "3d_zoom": "zoom_in",
+                }
+                alpha_format = self.settings.default_alpha_format
+                suffix = alpha_format if alpha_effective else "mp4"
+                temp_output = work_dir / f"image_3d.{suffix}"
+                site_payload = Site3DPayload(
+                    screenshot_path=image_path,
+                    title=image_record.title or image_path.stem,
+                    url_label=image_record.source_url or image_path.name,
+                    scroll_start_pct=0.0,
+                    scroll_end_pct=0.0,
+                    tilt_x_deg=3.5,
+                    tilt_y_deg=-6.0,
+                    camera_preset=camera_presets[animation_mode],
+                    alpha=alpha_effective,
+                    scroll_mode="none",
+                    window_fit="fill",
+                    animated=True,
+                    enable_3d=True,
+                    enable_scroll=False,
+                    scroll_easing=easing,
+                    camera_easing=easing,
+                    zoom_easing=easing,
+                    zoom_start=1.0,
+                    zoom_end=1.06,
+                    viewport_mode="desktop",
+                    aspect_preset="landscape_16_9",
+                    show_chrome=False,
+                    wallpaper=resolved_wallpaper_model,
+                    page_zoom=1.08,
+                    window_distance="close",
+                    window_scale=None,
+                )
+                render_w, render_h = resolve_aspect_dimensions(
+                    site_payload.aspect_preset
+                )
+                render_options = RenderOptions(
+                    width=render_w,
+                    height=render_h,
+                    duration_sec=float(duration_sec),
+                    fps=30,
+                    alpha=alpha_effective,
+                    alpha_format=alpha_format,
+                    encoder=resolved_encoder,
+                )
+                render_site_3d(site_payload, temp_output, render_options)
+                base_tags = ["tipo:site3d", uso_tag]
+            else:
+                temp_output = work_dir / "image_broll.mp4"
+                image_to_ken_burns(
+                    image_path,
+                    temp_output,
+                    duration_sec=float(duration_sec),
+                    encoder=resolved_encoder,
+                    motion=motion,
+                    look_effect=look_effect,
+                    transition_effect=transition_effect,
+                )
+                base_tags = ["tipo:kenburns", uso_tag]
+            tags = _merged_tags(base_tags, list(extra_tags))
             record = self._register_file(
                 temp_file=temp_output,
                 stem_hint=f"broll_{image_path.stem}",
@@ -939,6 +1031,12 @@ class IngestPipeline:
                     "title": record.title,
                     "tags": list(record.tags),
                     "duration_sec": float(record.duration_sec),
+                    "animation_mode": animation_mode,
+                    "alpha": bool(alpha_effective),
+                    "easing": str(easing),
+                    "wallpaper_mode": (
+                        str(wallpaper.mode) if wallpaper is not None else None
+                    ),
                 },
             )
             return record

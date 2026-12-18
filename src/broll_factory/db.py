@@ -1786,6 +1786,69 @@ class AssetRepository:
             for row in rows
         ]
 
+    def list_related_tags(
+        self,
+        media_type: MediaType,
+        current_tags: Sequence[str] = (),
+        limit: int = 24,
+    ) -> list[dict[str, object]]:
+        """Lista tags co-ocorrentes (e complementares) na mesma classe de asset."""
+        self._validate_media_type_filter(media_type)
+        if int(limit) < 0:
+            raise ValueError("limit deve ser >= 0")
+        if int(limit) == 0:
+            return []
+        cleaned_current: list[str] = []
+        for raw_tag in current_tags:
+            text = str(raw_tag or "").strip()
+            if not text:
+                continue
+            normalized = normalize_tag(text)
+            if normalized not in cleaned_current:
+                cleaned_current.append(normalized)
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT at.asset_id AS asset_id, t.name AS tag "
+                "FROM asset_tags at "
+                "JOIN tags t ON t.id = at.tag_id "
+                "JOIN assets a ON a.id = at.asset_id "
+                "WHERE a.media_type = ?",
+                (media_type,),
+            ).fetchall()
+        assets_by_tag: dict[str, set[int]] = {}
+        for row in rows:
+            tag = str(row["tag"])
+            asset_id = int(row["asset_id"])
+            assets_by_tag.setdefault(tag, set()).add(asset_id)
+        if not assets_by_tag:
+            return []
+        current_set = set(cleaned_current)
+        related_asset_ids: set[int] = set()
+        for tag in current_set:
+            related_asset_ids.update(assets_by_tag.get(tag, set()))
+        scored: list[tuple[int, int, str]] = []
+        for tag, asset_ids in assets_by_tag.items():
+            if tag in current_set:
+                continue
+            total_count = len(asset_ids)
+            co_count = (
+                len(asset_ids & related_asset_ids)
+                if current_set and related_asset_ids
+                else 0
+            )
+            scored.append((co_count, total_count, tag))
+        scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        return [
+            {
+                "tag": tag,
+                "count": total_count,
+                "related_score": co_count,
+                "prefix": tag.split(":", 1)[0] if ":" in tag else "",
+                "media_type": str(media_type),
+            }
+            for co_count, total_count, tag in scored[: int(limit)]
+        ]
+
     def rename_tag(
         self,
         old_tag: str,
